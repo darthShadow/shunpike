@@ -14,7 +14,7 @@ On a clean, short path, a transfer over Shunpike should cost as close as possibl
 
 | Package | What it does |
 |---|---|
-| `engine` | Wraps one Tailscale magicsock bind behind a `net.PacketConn` that quic-go can use. `Engine.SetPeers` replaces the peer graph, `Engine.Ready` waits for direct evidence in both directions, and `Engine.Path` reports each peer's path class. Relayed data stays denied unless `Config.RelayedDataAllowed` permits the peer. |
+| `engine` | Wraps one Tailscale magicsock bind behind a `net.PacketConn` that quic-go can use. `Engine.SetPeers` replaces the peer graph, `Engine.SetStaticEndpoints` replaces the explicitly configured endpoints the engine registers, `Engine.Ready` waits for direct evidence in both directions, and `Engine.Path` reports each peer's path class. Relayed data stays denied unless `Config.RelayedDataAllowed` permits the peer. |
 | `engine` probes | `ProbeCapabilities` reads local UDP socket facilities and sends no packets. `CheckNAT` observes the NAT through the STUN servers you supply. `ProbePortMapping` discovers UPnP, NAT-PMP and PCP without creating a mapping. Each probe runs only when called and disables Tailscale network namespace binding. |
 | `engine/n4` | Serves and dials HTTP/3 over an engine's packet connection. A server closes connections that have no live peer lease and checks the lease again on every request. A client authenticates the peer by a pinned SPKI SHA-256 digest. `Policy` sets the loss profile and receive credit. |
 | `engine/coordclient` | `Run` keeps an engine registered with a coordination service and follows its netmap. |
@@ -31,7 +31,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 
 ### quic-go
 
-[github.com/darthShadow/quic-go](https://github.com/darthShadow/quic-go) patches `v0.64.1`.
+[github.com/darthShadow/quic-go](https://github.com/darthShadow/quic-go) patches `v0.66.0`.
 
 - An opt-in BBRv3 congestion sender, chosen with `Config.CongestionControl`. The zero value keeps upstream's sender. Per-connection loss settings select the loss policy.
 - A BBRv3 pacer that releases 0.5 ms lumps per wakeup, capped by one GSO buffer and a quarter of the congestion window. The default sender keeps upstream's pacer.
@@ -44,7 +44,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 
 ### Tailscale
 
-[github.com/darthShadow/tailscale](https://github.com/darthShadow/tailscale) patches `v1.104.2`.
+[github.com/darthShadow/tailscale](https://github.com/darthShadow/tailscale) patches `v1.106.1`.
 
 - `Options.RelayedDataAllowed` decides for each peer whether non-disco data may go over DERP, and `Conn.DERPDataSuppressed` counts refused copies.
 - `Options.QUICDontFragment` sets Don't Fragment on every UDP bind, including the socket that replaces one after a rebind.
@@ -58,9 +58,9 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 A consumer module must add the same two `replace` lines to its own `go.mod`. Go ignores `replace` directives in a dependency's `go.mod`, so the lines in this repository do not reach the consumer.
 
 ```
-replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.64.1-shunpike.2
+replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.1
 
-replace tailscale.com => github.com/darthShadow/tailscale v1.104.2-shunpike.2
+replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.1
 ```
 
 ## Versions and Tags

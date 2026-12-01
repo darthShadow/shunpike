@@ -490,10 +490,9 @@ func TestTransportReturnsConnectedFailureAtOnce(t *testing.T) {
 	a, b := testEngine(t, privateKey(t), 0), testEngine(t, privateKey(t), 0)
 	pair(t, a, b)
 	tc, pin := testTLS(t)
-	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// HTTP/3 forbids this field; the client refuses the response.
-		w.Header().Set("Transfer-Encoding", "chunked")
-		_, _ = w.Write([]byte("body"))
+	h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		// Aborting the handler resets the request stream on a live connection.
+		panic(http.ErrAbortHandler)
 	})
 	startServer(t, a, NewServer(a, tc, DefaultServerPolicy(), h))
 	tr := transportFor(t, b, a.PublicKey(), pin)
@@ -508,10 +507,10 @@ func TestTransportReturnsConnectedFailureAtOnce(t *testing.T) {
 	elapsed := time.Since(start)
 	if err == nil {
 		_ = res.Body.Close()
-		t.Fatal("response with a forbidden header was accepted")
+		t.Fatal("request on an aborted stream succeeded")
 	}
-	if !strings.Contains(err.Error(), "transfer-encoding") {
-		t.Fatalf("error = %v, want the refused header", err)
+	if _, dialFailed := errors.AsType[*dialError](err); dialFailed {
+		t.Fatalf("error = %v, want a failure on a live connection, not a dial failure", err)
 	}
 	if elapsed > time.Second {
 		t.Fatalf("error took %v, want it returned at once", elapsed)

@@ -65,6 +65,15 @@ type NATReport struct {
 	GlobalV4            netip.AddrPort
 	GlobalV6            netip.AddrPort
 	MappingVariesByDest Tri
+	// IPv4Sent and IPv6Sent report netcheck's IPv4CanSend and IPv6CanSend
+	// from the returned report: a probe in that family was sent, or a reply
+	// in it arrived, before netcheck took the report.
+	IPv4Sent bool
+	IPv6Sent bool
+	// HaveV4 and HaveV6 report whether the host had an address in that
+	// family when the check ran (netmon interface state).
+	HaveV4 bool
+	HaveV6 bool
 }
 
 // PortMappingReport records discovered router services without creating a mapping.

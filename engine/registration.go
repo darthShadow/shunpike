@@ -10,9 +10,9 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
-// Registration returns at most 64 endpoints, preferring STUN and port mappings,
-// then IPv4 and IPv6. It includes at most 64 live confirmations, the first by
-// peer key, or returns net.ErrClosed.
+// Registration returns at most 64 endpoints, preferring explicitly configured,
+// STUN and port-mapped addresses, then IPv4, then IPv6. It includes at most 64
+// live confirmations, the first by peer key, or returns net.ErrClosed.
 func (e *Engine) Registration() (protocol.Registration, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()

@@ -30,7 +30,8 @@ func CheckNAT(ctx context.Context, log *slog.Logger, stunServers []string) (NATR
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	mon := netmon.NewStatic()
-	if mon.InterfaceState() == nil {
+	state := mon.InterfaceState()
+	if state == nil {
 		return NATReport{}, errors.New("read network interface state for STUN")
 	}
 	client := &netcheck.Client{NetMon: mon, Logf: probeLogf(ctx, log)}
@@ -47,6 +48,10 @@ func CheckNAT(ctx context.Context, log *slog.Logger, stunServers []string) (NATR
 		IPv6:     result.IPv6,
 		GlobalV4: result.GlobalV4,
 		GlobalV6: result.GlobalV6,
+		IPv4Sent: result.IPv4CanSend,
+		IPv6Sent: result.IPv6CanSend,
+		HaveV4:   state.HaveV4,
+		HaveV6:   state.HaveV6,
 	}
 	if varies, ok := result.MappingVariesByDestIP.Get(); ok {
 		report.MappingVariesByDest = TriNo

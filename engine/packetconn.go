@@ -75,17 +75,74 @@ type packetConn struct {
 	pool          sync.Pool
 }
 
-// newPacketConn consumes UDP4, UDP6 and DERP. Close owns the bind.
-func newPacketConn(b conn.Bind, fns []conn.ReceiveFunc, allow func(protocol.NodeKey) bool) *packetConn {
+// receiveKind says which transport a bind receive function reads.
+type receiveKind uint8
+
+const (
+	receiveUDP4 receiveKind = iota
+	receiveUDP6
+	receiveDERP
+)
+
+// receiveKinds maps the receive function names magicsock reports through
+// ReceiveNames to a kind each. It accepts exactly one ReceiveIPv4, one
+// ReceiveIPv6 and one ReceiveDERP, in any order, and refuses every other
+// set, so that a bind with several sockets per family, or a name it does not
+// know, fails closed instead of being classified by position.
+func receiveKinds(names []string) ([]receiveKind, error) {
+	kinds := make([]receiveKind, len(names))
+	var seen [3]bool
+	for i, name := range names {
+		var kind receiveKind
+		switch name {
+		case "ReceiveIPv4":
+			kind = receiveUDP4
+		case "ReceiveIPv6":
+			kind = receiveUDP6
+		case "ReceiveDERP":
+			kind = receiveDERP
+		default:
+			return nil, fmt.Errorf("bind receive function %q is unknown; want ReceiveIPv4, ReceiveIPv6 and ReceiveDERP once each", name)
+		}
+		if seen[kind] {
+			return nil, fmt.Errorf("bind receive function %q appears twice; want ReceiveIPv4, ReceiveIPv6 and ReceiveDERP once each", name)
+		}
+		seen[kind] = true
+		kinds[i] = kind
+	}
+	if len(names) != len(seen) {
+		return nil, fmt.Errorf("bind has %d receive functions %q; want ReceiveIPv4, ReceiveIPv6 and ReceiveDERP once each", len(names), names)
+	}
+	return kinds, nil
+}
+
+// newNamedPacketConn consumes the bind's receive functions, each classified by
+// the name at the same index of names. The relayed-data gate applies to the
+// function named ReceiveDERP, wherever it sits. It refuses names that are not
+// exactly one of each of the three. Close owns the bind.
+func newNamedPacketConn(b conn.Bind, fns []conn.ReceiveFunc, names []string, allow func(protocol.NodeKey) bool) (*packetConn, error) {
+	if len(fns) != len(names) {
+		return nil, fmt.Errorf("bind has %d receive functions and %d names", len(fns), len(names))
+	}
+	kinds, err := receiveKinds(names)
+	if err != nil {
+		return nil, err
+	}
+	return startPacketConn(b, fns, kinds, allow), nil
+}
+
+// startPacketConn starts one receive worker per function, reading the kind
+// from kinds at the same index.
+func startPacketConn(b conn.Bind, fns []conn.ReceiveFunc, kinds []receiveKind, allow func(protocol.NodeKey) bool) *packetConn {
 	p := &packetConn{bind: b, relayedDataAllowed: allow, peers: map[key.NodePublic]conn.Endpoint{}, reverse: map[conn.Endpoint]net.Addr{}, queue: make(chan *incomingBatch), readErrors: make(chan error, 1), closed: make(chan struct{}), wake: make(chan struct{})}
 	p.pool.New = func() any { b := make([]byte, 65535+8); return &b }
-	for kind, fn := range fns {
+	for i, fn := range fns {
 		p.workers.Add(1)
-		go p.receive(kind, fn)
+		go p.receive(kinds[i], fn)
 	}
 	return p
 }
-func (p *packetConn) receive(kind int, fn conn.ReceiveFunc) {
+func (p *packetConn) receive(kind receiveKind, fn conn.ReceiveFunc) {
 	defer p.workers.Done()
 	// The reader accepts a new batch only after copying its current batch.
 	// Once a send on the unbuffered queue completes, this worker's previous
@@ -120,11 +177,11 @@ func (p *packetConn) receive(kind int, fn conn.ReceiveFunc) {
 				continue
 			}
 			switch kind {
-			case 0:
+			case receiveUDP4:
 				p.counts.UDP4++
-			case 1:
+			case receiveUDP6:
 				p.counts.UDP6++
-			case 2:
+			case receiveDERP:
 				p.counts.DERP++
 			}
 			addr, known := p.reverse[packet.Endpoint]
@@ -133,11 +190,8 @@ func (p *packetConn) receive(kind int, fn conn.ReceiveFunc) {
 				p.counts.LazyDrops++
 				drop = true
 			}
-			if kind == 2 && (p.relayedDataAllowed == nil || !p.relayedDataAllowed(addrKey(addr))) {
+			if kind == receiveDERP && (p.relayedDataAllowed == nil || !p.relayedDataAllowed(addrKey(addr))) {
 				p.counts.DERPDrops++
-				drop = true
-			}
-			if kind >= 3 {
 				drop = true
 			}
 			if !drop {

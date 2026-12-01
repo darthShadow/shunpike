@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -86,6 +87,37 @@ func TestConfirmationProbeConcurrencyIsBounded(t *testing.T) {
 		<-done
 		if got := len(started); got != 32 {
 			t.Fatalf("probes after cancellation=%d, want 32", got)
+		}
+	})
+}
+
+func TestLiveConfirmationsKeepEveryPeerAndItsPongTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const peers = 65
+		e, keys := confirmationEngine(peers)
+		endpoint := netip.MustParseAddrPort("192.0.2.1:41641")
+		pongAt := map[protocol.NodeKey]time.Time{}
+		var last time.Time
+		for _, k := range keys {
+			e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: endpoint.String()})
+			last = time.Now()
+			pongAt[nodeKey(k)] = last
+			time.Sleep(10 * time.Millisecond)
+		}
+		got := e.LiveConfirmations()
+		if len(got) != peers {
+			t.Fatalf("LiveConfirmations() holds %d entries, want %d", len(got), peers)
+		}
+		for _, c := range got {
+			want, ok := pongAt[c.Peer]
+			if !ok || !c.LastPong.Equal(want) || c.Endpoint != endpoint {
+				t.Fatalf("LiveConfirmations() entry peer=%x endpoint=%v lastPong=%v, want endpoint %v and the pong at %v", c.Peer, c.Endpoint, c.LastPong, endpoint, want)
+			}
+			delete(pongAt, c.Peer)
+		}
+		time.Sleep(time.Until(last.Add(confirmationLifetime)))
+		if got := e.LiveConfirmations(); len(got) != 0 {
+			t.Fatalf("LiveConfirmations() holds %d entries 1 s after the last pong, want none", len(got))
 		}
 	})
 }

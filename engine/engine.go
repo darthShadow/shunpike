@@ -199,14 +199,20 @@ func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 	if err := e.checkPort(true); err != nil {
 		return nil, err
 	}
-	fns, _, err := e.magic.Bind().Open(0)
+	bind := e.magic.Bind()
+	fns, _, err := bind.Open(0)
 	if err != nil {
 		return nil, err
 	}
-	if len(fns) != 3 {
-		return nil, fmt.Errorf("pinned magicsock receive order changed: %d functions", len(fns))
+	// ReceiveNames reads the opened bind, so it follows Open.
+	named, ok := bind.(interface{ ReceiveNames() []string })
+	if !ok {
+		return nil, errors.New("pinned magicsock bind does not name its receive functions")
 	}
-	e.packets = newPacketConn(e.magic.Bind(), fns, e.relayedDataAllowed)
+	e.packets, err = newNamedPacketConn(bind, fns, named.ReceiveNames(), e.relayedDataAllowed)
+	if err != nil {
+		return nil, fmt.Errorf("pinned magicsock receive functions: %w", err)
+	}
 	e.packets.SetGSO(c.GSO)
 	e.magic.SetNetworkUp(true)
 	if err := e.magic.SetPrivateKey(c.PrivateKey.private()); err != nil {

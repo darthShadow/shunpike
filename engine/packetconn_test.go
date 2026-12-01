@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -378,6 +379,102 @@ func TestPacketConnReceiveBatchCounters(t *testing.T) {
 	}
 	if counts["receive_batches"] != float64(2) || counts["mean_datagrams_per_receive_batch"] != 1.5 {
 		t.Fatalf("counters=%s, want receive_batches=2 and mean_datagrams_per_receive_batch=1.5", data)
+	}
+}
+
+// newPacketConn starts a packet conn whose receive functions are classified by
+// position, in the order ReceiveIPv4, ReceiveIPv6, ReceiveDERP. It takes at most
+// three functions. Production code classifies by name (newNamedPacketConn).
+func newPacketConn(b conn.Bind, fns []conn.ReceiveFunc, allow func(protocol.NodeKey) bool) *packetConn {
+	return startPacketConn(b, fns, []receiveKind{receiveUDP4, receiveUDP6, receiveDERP}[:len(fns)], allow)
+}
+
+func TestReceiveFunctionsClassifiedByName(t *testing.T) {
+	// The names come in another order than magicsock's, with ReceiveDERP first.
+	names := []string{"ReceiveDERP", "ReceiveIPv4", "ReceiveIPv6"}
+	// receiveAt starts a packet conn over those names, makes the function at
+	// index deliver one packet from a known peer while the relayed-data check
+	// refuses every peer, and returns the conn once its counters show the packet.
+	receiveAt := func(t *testing.T, index int) *packetConn {
+		t.Helper()
+		b := &fixtureBind{closed: make(chan struct{})}
+		blocked := func([]byte, []conn.ReceivedPacket) (int, error) { <-b.closed; return 0, net.ErrClosed }
+		ready := make(chan struct{})
+		ep := fixtureEndpoint{}
+		sent := false
+		fns := []conn.ReceiveFunc{blocked, blocked, blocked}
+		fns[index] = func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
+			<-ready
+			if sent {
+				return blocked(slab, packets)
+			}
+			sent = true
+			packets[0] = conn.ReceivedPacket{Size: copy(slab, "data"), Endpoint: ep}
+			return 1, nil
+		}
+		p, err := newNamedPacketConn(b, fns, names, func(protocol.NodeKey) bool { return false })
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		p.setPeers(map[key.NodePublic]conn.Endpoint{key.NewNode().Public(): ep})
+		close(ready)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		poll(t, ctx, func() bool { c := p.Counters(); return c.UDP4+c.UDP6+c.DERP == 1 })
+		return p
+	}
+	for _, tc := range []struct {
+		index int
+		gated bool
+	}{{0, true}, {1, false}, {2, false}} {
+		t.Run(names[tc.index], func(t *testing.T) {
+			p := receiveAt(t, tc.index)
+			c := p.Counters()
+			where := fmt.Sprintf("function named %s at index %d", names[tc.index], tc.index)
+			wantDrops := uint64(0)
+			if tc.gated {
+				wantDrops = 1
+			}
+			if c.DERPDrops != wantDrops {
+				t.Errorf("%s: DERPDrops=%d, want %d", where, c.DERPDrops, wantDrops)
+			}
+			if gotDERP := c.DERP == 1; gotDERP != tc.gated {
+				t.Errorf("%s: DERP counter=%d, UDP4=%d, UDP6=%d", where, c.DERP, c.UDP4, c.UDP6)
+			}
+			if tc.gated {
+				_ = p.SetReadDeadline(time.Now().Add(-time.Second))
+				if _, _, err := p.ReadFrom(make([]byte, 64)); !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Errorf("%s: refused datagram was delivered, ReadFrom error=%v", where, err)
+				}
+				return
+			}
+			_ = p.SetReadDeadline(time.Now().Add(time.Second))
+			if n, _, err := p.ReadFrom(make([]byte, 64)); err != nil || n != len("data") {
+				t.Errorf("%s: ReadFrom n=%d error=%v, want the datagram", where, n, err)
+			}
+		})
+	}
+	for name, got := range map[string][]string{
+		"unknown name":   {"ReceiveIPv4", "ReceiveIPv6", "ReceiveOther"},
+		"repeated name":  {"ReceiveIPv4", "ReceiveIPv4", "ReceiveDERP"},
+		"missing family": {"ReceiveIPv4", "ReceiveDERP"},
+	} {
+		t.Run("refuses "+name, func(t *testing.T) {
+			b := &fixtureBind{closed: make(chan struct{})}
+			blocked := func([]byte, []conn.ReceivedPacket) (int, error) { <-b.closed; return 0, net.ErrClosed }
+			fns := make([]conn.ReceiveFunc, len(got))
+			for i := range fns {
+				fns[i] = blocked
+			}
+			p, err := newNamedPacketConn(b, fns, got, func(protocol.NodeKey) bool { return true })
+			if p != nil {
+				_ = p.Close()
+			}
+			if err == nil || p != nil {
+				t.Fatalf("receive names %v: error=%v, conn=%v, want a refusal and no conn", got, err, p != nil)
+			}
+		})
 	}
 }
 

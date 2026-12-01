@@ -20,9 +20,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
-	"reflect"
-	"runtime"
-	"strings"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -35,11 +33,14 @@ import (
 	"tailscale.com/disco"
 	"tailscale.com/health"
 	"tailscale.com/net/memnet"
+	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/wsconn"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/opt"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/usermetric"
 	"tailscale.com/wgengine/magicsock"
@@ -226,13 +227,24 @@ func TestBindReceiveFunctionOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = magic.Bind().Close() }()
-	if len(fns) != 3 {
-		t.Fatalf("receive functions=%d, want 3", len(fns))
+	named, ok := magic.Bind().(interface{ ReceiveNames() []string })
+	if !ok {
+		t.Fatal("bind does not name its receive functions")
 	}
-	for i, network := range []string{"udp4", "udp6"} {
-		address := net.IPv4(127, 0, 0, 1)
-		if i == 1 {
-			address = net.IPv6loopback
+	names := named.ReceiveNames()
+	if want := []string{"ReceiveDERP", "ReceiveIPv4", "ReceiveIPv6"}; len(fns) != len(names) || !slices.Equal(slices.Sorted(slices.Values(names)), want) {
+		t.Fatalf("receive functions=%d, names=%q, want one function for each of %q", len(fns), names, want)
+	}
+	for i, name := range names {
+		var network string
+		var address net.IP
+		switch name {
+		case "ReceiveIPv4":
+			network, address = "udp4", net.IPv4(127, 0, 0, 1)
+		case "ReceiveIPv6":
+			network, address = "udp6", net.IPv6loopback
+		default:
+			continue
 		}
 		c, err := net.DialUDP(network, nil, &net.UDPAddr{IP: address, Port: int(magic.LocalPort())})
 		if err != nil {
@@ -250,11 +262,116 @@ func TestBindReceiveFunctionOrder(t *testing.T) {
 		n, err := fns[i](slab, packets)
 		timer.Stop()
 		if err != nil || n != 1 || !bytes.Equal(packets[0].Bytes(slab), payload) {
-			t.Fatalf("receive index %d (%s): n=%d err=%v", i, network, n, err)
+			t.Fatalf("receive function %s at index %d (%s): n=%d err=%v", name, i, network, n, err)
 		}
 	}
-	if name := runtime.FuncForPC(reflect.ValueOf(fns[2]).Pointer()).Name(); !strings.Contains(name, "receiveDERP") {
-		t.Fatalf("receive index 2=%s, want receiveDERP", name)
+}
+
+// holdsWithin reports whether cond becomes true within d, polling each
+// millisecond. Unlike poll, it leaves the failure message to the caller.
+func holdsWithin(d time.Duration, cond func() bool) bool {
+	deadline := time.NewTimer(d)
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for !cond() {
+		select {
+		case <-deadline.C:
+			return cond()
+		case <-tick.C:
+		}
+	}
+	return true
+}
+
+func TestStaticEndpointsReachRegistration(t *testing.T) {
+	e := testEngine(t, Config{})
+	registered := func(ep netip.AddrPort) bool {
+		r, err := e.Registration()
+		if err != nil {
+			t.Error(err)
+			return false
+		}
+		return slices.Contains(r.Endpoints, ep)
+	}
+	static := netip.MustParseAddrPort("203.0.113.9:50000")
+	if err := e.SetStaticEndpoints([]netip.AddrPort{static}); err != nil {
+		t.Fatal(err)
+	}
+	if !holdsWithin(5*time.Second, func() bool { return registered(static) }) {
+		t.Fatalf("Registration endpoints never held %v", static)
+	}
+	other := netip.MustParseAddrPort("203.0.113.10:50000")
+	for _, refused := range [][]netip.AddrPort{
+		{netip.MustParseAddrPort("0.0.0.0:5")},
+		{netip.MustParseAddrPort("[ff02::1]:5")},
+		{netip.MustParseAddrPort("203.0.113.9:0")},
+		// One bad entry refuses the whole list, valid entries included.
+		{other, netip.MustParseAddrPort("0.0.0.0:5")},
+	} {
+		if err := e.SetStaticEndpoints(refused); !errors.Is(err, protocol.ErrInvalid) {
+			t.Fatalf("SetStaticEndpoints(%v) error=%v, want protocol.ErrInvalid", refused, err)
+		}
+		if !registered(static) {
+			t.Fatalf("refused list %v removed %v from Registration", refused, static)
+		}
+		for _, ep := range refused {
+			if registered(ep) {
+				t.Fatalf("refused entry %v reached Registration", ep)
+			}
+		}
+	}
+	if err := e.SetStaticEndpoints(nil); err != nil {
+		t.Fatal(err)
+	}
+	if !holdsWithin(5*time.Second, func() bool { return !registered(static) }) {
+		t.Fatalf("Registration endpoints still held %v after the list was cleared", static)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SetStaticEndpoints([]netip.AddrPort{static}); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("SetStaticEndpoints after Close error=%v, want net.ErrClosed", err)
+	}
+	// A closed engine answers net.ErrClosed for an invalid list too.
+	if err := e.SetStaticEndpoints([]netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:5")}); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("SetStaticEndpoints with an invalid entry after Close error=%v, want net.ErrClosed", err)
+	}
+}
+
+func TestSTUNEndpointsReadsTheLastNetcheck(t *testing.T) {
+	e := testEngine(t, Config{})
+	if got := e.STUNEndpoints(); len(got) != 0 {
+		t.Fatalf("STUNEndpoints before the first report = %v, want none", got)
+	}
+	best := netip.MustParseAddrPort("203.0.113.5:41641")
+	report := &netcheck.Report{
+		GlobalV4: best,
+		GlobalV4Counters: map[netip.AddrPort]int{
+			best: 2,
+			netip.MustParseAddrPort("203.0.113.8:41641"): 2,
+			netip.MustParseAddrPort("203.0.113.6:41641"): 2,
+		},
+		MappingVariesByDestIP: opt.NewBool(true),
+	}
+	want := []netip.AddrPort{best, netip.MustParseAddrPort("203.0.113.6:41641"), netip.MustParseAddrPort("203.0.113.8:41641")}
+	var got []netip.AddrPort
+	// A netcheck the engine runs itself can replace the stored report, so
+	// record this one again until it is the one STUNEndpoints reads.
+	holdsWithin(5*time.Second, func() bool {
+		report.Now = time.Now().Add(time.Hour)
+		e.magic.AddNetcheckReportForTest(&tailcfg.DERPMap{}, report, time.Now())
+		got = e.STUNEndpoints()
+		return slices.Equal(got, want)
+	})
+	if !slices.Equal(got, want) {
+		t.Fatalf("STUNEndpoints() = %v, want %v", got, want)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.STUNEndpoints(); len(got) != 0 {
+		t.Fatalf("STUNEndpoints after Close = %v, want none", got)
 	}
 }
 
