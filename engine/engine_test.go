@@ -322,6 +322,72 @@ func TestRegistrationCapsEndpoints(t *testing.T) {
 			t.Fatalf("endpoint %d=%s, want %s", i, ep, want)
 		}
 	}
+	assertEndpointsMatchRegistration(t, e)
+}
+
+// assertEndpointsMatchRegistration checks that Endpoints returns the addresses
+// Registration registers, in the same order, and returns them.
+func assertEndpointsMatchRegistration(t *testing.T, e *Engine) []Endpoint {
+	t.Helper()
+	r, err := e.Registration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.Endpoints()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(r.Endpoints) {
+		t.Fatalf("Endpoints returned %d entries, want %d", len(got), len(r.Endpoints))
+	}
+	for i, ep := range got {
+		if ep.Addr != r.Endpoints[i] {
+			t.Fatalf("Endpoints entry %d=%s, want %s", i, ep.Addr, r.Endpoints[i])
+		}
+	}
+	return got
+}
+
+func TestEndpointsTypesTheRegisteredList(t *testing.T) {
+	e, _ := confirmationEngine(0)
+	// The expected source of each address is a literal, so a wrong mapping
+	// cannot hide behind the code that computes it. The list's order is the
+	// fork's and is not restated here.
+	want := map[netip.AddrPort]EndpointSource{}
+	for _, tc := range []struct {
+		typ  tailcfg.EndpointType
+		addr string
+		want EndpointSource
+	}{
+		{tailcfg.EndpointUnknownType, "192.0.2.1:41641", SourceUnknown},
+		{tailcfg.EndpointLocal, "192.0.2.2:41641", SourceLocal},
+		{tailcfg.EndpointSTUN, "192.0.2.3:41641", SourceSTUN},
+		{tailcfg.EndpointPortmapped, "192.0.2.4:41641", SourcePortMapped},
+		{tailcfg.EndpointSTUN4LocalPort, "192.0.2.5:41641", SourceSTUNLocalPort},
+		{tailcfg.EndpointExplicitConf, "192.0.2.6:41641", SourceAdvertised},
+		{tailcfg.EndpointType(99), "192.0.2.7:41641", SourceUnknown},
+	} {
+		ap := netip.MustParseAddrPort(tc.addr)
+		e.endpoints = append(e.endpoints, tailcfg.Endpoint{Addr: ap, Type: tc.typ})
+		want[ap] = tc.want
+	}
+	got := assertEndpointsMatchRegistration(t, e)
+	if len(got) != len(want) {
+		t.Fatalf("Endpoints returned %d entries, want %d", len(got), len(want))
+	}
+	for _, ep := range got {
+		if ep.Source != want[ep.Addr] {
+			t.Errorf("source of %s=%d, want %d", ep.Addr, ep.Source, want[ep.Addr])
+		}
+	}
+}
+
+func TestEndpointsAfterClose(t *testing.T) {
+	e, _ := confirmationEngine(0)
+	e.closed = true
+	if _, err := e.Endpoints(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Endpoints after close: error=%v, want net.ErrClosed", err)
+	}
 }
 
 func TestNilRelayedDataPolicyDenies(t *testing.T) {
