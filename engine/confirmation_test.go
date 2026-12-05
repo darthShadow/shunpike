@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -117,7 +118,7 @@ func TestLiveConfirmationsKeepEveryPeerAndItsPongTime(t *testing.T) {
 		}
 		time.Sleep(time.Until(last.Add(confirmationLifetime)))
 		if got := e.LiveConfirmations(); len(got) != 0 {
-			t.Fatalf("LiveConfirmations() holds %d entries 1 s after the last pong, want none", len(got))
+			t.Fatalf("LiveConfirmations() holds %d entries %v after the last pong, want none", len(got), confirmationLifetime)
 		}
 	})
 }
@@ -146,9 +147,9 @@ func TestConfirmationExpiresByAge(t *testing.T) {
 				e, keys := confirmationEngine(1)
 				k := keys[0]
 				e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"})
-				time.Sleep(999 * time.Millisecond)
+				time.Sleep(confirmationLifetime - time.Millisecond)
 				if confirmationStatus(e, k).Pong == nil {
-					t.Fatal("confirmation expired before its 1 second lifetime")
+					t.Fatalf("confirmation expired before its %v lifetime", confirmationLifetime)
 				}
 				<-e.endpointChanged
 				time.Sleep(time.Millisecond)
@@ -258,6 +259,109 @@ func TestConfirmationRevokesLostReplies(t *testing.T) {
 			})
 		})
 	}
+}
+
+// scriptedProbes runs the engine's real probe loop against one peer on the
+// direct path. Ping n, counted from 0, is answered after rtt(n); a negative
+// round trip loses the ping or its pong. It returns the time of the latest
+// pong and a stop function.
+func scriptedProbes(t *testing.T, e *Engine, k key.NodePublic, rtt func(n int) time.Duration) (lastPong func() time.Time, stop func()) {
+	t.Helper()
+	const endpoint = "192.0.2.20:41641"
+	var mu sync.Mutex
+	var pings int
+	var last time.Time
+	d := e.disco.(*confirmationDisco)
+	d.status = func(sb *ipnstate.StatusBuilder) {
+		sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: endpoint})
+	}
+	d.ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
+		mu.Lock()
+		n := pings
+		pings++
+		mu.Unlock()
+		r := rtt(n)
+		if r < 0 {
+			return
+		}
+		time.AfterFunc(r, func() {
+			mu.Lock()
+			last = time.Now()
+			mu.Unlock()
+			cb(&ipnstate.PingResult{Endpoint: endpoint})
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); e.probeLoop(ctx) }()
+	lastPong = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return last
+	}
+	stop = func() {
+		cancel()
+		<-done
+	}
+	return lastPong, stop
+}
+
+// One lost probe must not clear a direct confirmation, even when the pong
+// after the loss takes longer than the last good one. The loop probes every
+// probePeriod, so a lost probe leaves 2*probePeriod between two pongs plus
+// the change in round trip; the sampler reads the path every 20 ms.
+func TestConfirmationSurvivesOneLostProbeWithRoundTrip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, keys := confirmationEngine(1)
+		k := keys[0]
+		_, stop := scriptedProbes(t, e, k, func(n int) time.Duration {
+			switch n {
+			case 4:
+				return -1
+			case 5:
+				return 60 * time.Millisecond
+			}
+			return 10 * time.Millisecond
+		})
+		defer stop()
+		time.Sleep(probePeriod + 100*time.Millisecond)
+		const sample = 20 * time.Millisecond
+		for at := time.Duration(0); at < 6*time.Second; at += sample {
+			if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
+				t.Fatalf("path=%q at %v after sampling began, want direct across one lost probe", got, at)
+			}
+			time.Sleep(sample)
+		}
+	})
+}
+
+// Real loss of every reply still clears the confirmation: no earlier than its
+// lifetime and within the 2 seconds TestConfirmationRevokesLostReplies states.
+func TestConfirmationClearsWhenRepliesStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, keys := confirmationEngine(1)
+		k := keys[0]
+		lastPong, stop := scriptedProbes(t, e, k, func(n int) time.Duration {
+			if n < 4 {
+				return 10 * time.Millisecond
+			}
+			return -1
+		})
+		defer stop()
+		time.Sleep(probePeriod + 100*time.Millisecond)
+		const sample = 20 * time.Millisecond
+		for at := time.Duration(0); at < 5*time.Second; at += sample {
+			if confirmationStatus(e, k).ObservedPath() != "direct" {
+				lapse := time.Since(lastPong())
+				if lapse < confirmationLifetime || lapse > 2*time.Second {
+					t.Fatalf("path cleared %v after the last pong, want within [%v, 2s]", lapse, confirmationLifetime)
+				}
+				return
+			}
+			time.Sleep(sample)
+		}
+		t.Fatal("path stayed direct for 5 s after every reply stopped")
+	})
 }
 
 func TestConfirmationRejectsStaleCallbacks(t *testing.T) {

@@ -14,9 +14,44 @@ import (
 )
 
 const (
-	probeConcurrency     = 32
-	confirmationLifetime = time.Second
+	probeConcurrency = 32
+	// probePeriod is the time between probe rounds; probeTimeout is how long one
+	// ping waits for its pong. A pong that arrives later is still recorded.
+	probePeriod  = 500 * time.Millisecond
+	probeTimeout = 500 * time.Millisecond
+	// confirmationLifetime is how long a direct pong keeps its confirmation. After
+	// a pong at t, ping k+1 (t + probePeriod) can be lost, and ping k+2 (t +
+	// 2*probePeriod) is answered up to probeTimeout later, so a lifetime of
+	// 2*probePeriod + probeTimeout keeps one lost probe from clearing the path
+	// for any round trip the engine counts as an answer, while each probe round
+	// finishes within probePeriod (at most probeConcurrency peers waiting on a
+	// timeout). A lifetime of exactly 2*probePeriod leaves no margin: the pong
+	// after a loss lands late whenever its round trip exceeds the last good one.
+	// Real loss still clears the confirmation by this bound.
+	confirmationLifetime = 2*probePeriod + probeTimeout
 )
+
+// probeLoop probes every peer each probePeriod, and at once when probeChanged
+// fires, until ctx ends.
+func (e *Engine) probeLoop(ctx context.Context) {
+	tick := time.NewTicker(probePeriod)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		case <-e.probeChanged:
+		}
+		e.mu.RLock()
+		keys := make([]key.NodePublic, 0, len(e.peers))
+		for k := range e.peers {
+			keys = append(keys, k)
+		}
+		e.mu.RUnlock()
+		e.probePeers(ctx, keys)
+	}
+}
 
 func (e *Engine) probePeers(ctx context.Context, keys []key.NodePublic) {
 	jobs := make(chan key.NodePublic)
@@ -27,7 +62,7 @@ func (e *Engine) probePeers(ctx context.Context, keys []key.NodePublic) {
 				if ctx.Err() != nil {
 					return
 				}
-				pingCtx, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+				pingCtx, stop := context.WithTimeout(ctx, probeTimeout)
 				_, _ = e.ping(pingCtx, k)
 				stop()
 			}

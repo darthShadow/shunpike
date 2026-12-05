@@ -232,25 +232,7 @@ func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 	})
 	e.monitor.Start()
 	e.workers.Go(e.expiryLoop)
-	e.workers.Go(func() {
-		tick := time.NewTicker(500 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-			case <-e.probeChanged:
-			}
-			e.mu.RLock()
-			keys := make([]key.NodePublic, 0, len(e.peers))
-			for k := range e.peers {
-				keys = append(keys, k)
-			}
-			e.mu.RUnlock()
-			e.probePeers(ctx, keys)
-		}
-	})
+	e.workers.Go(func() { e.probeLoop(ctx) })
 	return e, nil
 }
 
