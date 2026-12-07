@@ -9,6 +9,41 @@ import (
 // CheckFrame counts a connection's bytes against BudgetLimits.ConnectionBytes.
 const ConnectionWindowMillis = 90000
 
+// The DERP frame types and sizes CheckFrame reads. They mirror tailscale.com/derp,
+// which this package does not import: protocol uses only the standard library.
+const (
+	frameClientInfo byte = 2
+	frameSendPacket byte = 4
+	framePreferred  byte = 7
+	framePing       byte = 18
+	framePong       byte = 19
+
+	// frameHeaderBytes is the frame type byte and the 4-byte length.
+	frameHeaderBytes = 5
+	// keyBytes is a node key, and the destination key a send-packet body starts with.
+	keyBytes = 32
+	// minClientInfoBytes is a client key and the nonce of its sealed ClientInfo.
+	minClientInfoBytes = 72
+	// minDiscoBytes and maxDiscoBytes bound the discovery packet in a send-packet body.
+	minDiscoBytes = 78
+	maxDiscoBytes = 1280
+	// pingBytes is the body of a ping or pong frame.
+	pingBytes = 8
+	// pairOverrunsToClose is the count of consecutive refused frames on a pair
+	// that turns a drop into a close.
+	pairOverrunsToClose = 3
+
+	// The defaults of BudgetLimits.
+	defaultPairFrameBurst  = 20
+	defaultPairFrameRate   = 5
+	defaultPairByteBurst   = 25600
+	defaultPairByteRate    = 6400
+	defaultConnectionBytes = 1 << 20
+)
+
+// discoMagic starts every discovery packet.
+var discoMagic = []byte{'T', 'S', 0xf0, 0x9f, 0x92, 0xac}
+
 // BudgetLimits sets the numbers CheckFrame enforces. A field that is zero or
 // negative uses its default, so the zero value selects every default.
 type BudgetLimits struct {
@@ -34,19 +69,19 @@ type BudgetLimits struct {
 // withDefaults returns l with each unset field replaced by its default.
 func (l BudgetLimits) withDefaults() BudgetLimits {
 	if l.PairFrameBurst <= 0 {
-		l.PairFrameBurst = 20
+		l.PairFrameBurst = defaultPairFrameBurst
 	}
 	if l.PairFrameRate <= 0 {
-		l.PairFrameRate = 5
+		l.PairFrameRate = defaultPairFrameRate
 	}
 	if l.PairByteBurst <= 0 {
-		l.PairByteBurst = 25600
+		l.PairByteBurst = defaultPairByteBurst
 	}
 	if l.PairByteRate <= 0 {
-		l.PairByteRate = 6400
+		l.PairByteRate = defaultPairByteRate
 	}
 	if l.ConnectionBytes <= 0 {
-		l.ConnectionBytes = 1 << 20
+		l.ConnectionBytes = defaultConnectionBytes
 	}
 	return l
 }
@@ -105,12 +140,12 @@ func CheckFrame(frameType byte, body []byte, senderDisco []byte, first bool, cli
 		connection.connectionAt = nowMillis
 		connection.connectionBytes = 0
 	}
-	connection.connectionBytes += len(body) + 5
+	connection.connectionBytes += len(body) + frameHeaderBytes
 	if connection.connectionBytes > limits.ConnectionBytes && (b.ConnectionLimit == nil || connection.connectionBytes > b.ConnectionLimit()) {
 		return Verdict{Action: "close", Reason: "connection_budget"}
 	}
-	if first || frameType == 2 {
-		if !first || frameType != 2 || len(body) < 72 {
+	if first || frameType == frameClientInfo {
+		if !first || frameType != frameClientInfo || len(body) < minClientInfoBytes {
 			return Verdict{Action: "close", Reason: "client_info"}
 		}
 		var fields struct {
@@ -125,26 +160,26 @@ func CheckFrame(frameType byte, body []byte, senderDisco []byte, first bool, cli
 		return Verdict{Action: "accept"}
 	}
 	switch frameType {
-	case 4:
-		if len(body) < 32 || len(body) > 32+1280 {
+	case frameSendPacket:
+		if len(body) < keyBytes || len(body) > keyBytes+maxDiscoBytes {
 			return Verdict{Action: "close", Reason: "size"}
 		}
-		packet := body[32:]
-		if len(packet) < 78 || !bytes.Equal(packet[:6], []byte{'T', 'S', 0xf0, 0x9f, 0x92, 0xac}) {
+		packet := body[keyBytes:]
+		if len(packet) < minDiscoBytes || !bytes.Equal(packet[:len(discoMagic)], discoMagic) {
 			return Verdict{Action: "close", Reason: "disco"}
 		}
 		if !pairLive {
 			return Verdict{Action: "drop", Reason: "pair"}
 		}
-		if !bytes.Equal(packet[6:38], senderDisco) {
+		if !bytes.Equal(packet[len(discoMagic):len(discoMagic)+keyBytes], senderDisco) {
 			return Verdict{Action: "drop", Reason: "sender"}
 		}
-	case 7:
+	case framePreferred:
 		if len(body) != 1 || body[0] > 1 {
 			return Verdict{Action: "close", Reason: "preferred"}
 		}
-	case 18, 19:
-		if len(body) != 8 {
+	case framePing, framePong:
+		if len(body) != pingBytes {
 			return Verdict{Action: "close", Reason: "ping"}
 		}
 	default:
@@ -161,15 +196,15 @@ func CheckFrame(frameType byte, body []byte, senderDisco []byte, first bool, cli
 	pair.frames = min(limits.PairFrameBurst, pair.frames+elapsed*limits.PairFrameRate)
 	pair.bytes = min(limits.PairByteBurst, pair.bytes+elapsed*limits.PairByteRate)
 	pair.at = nowMillis
-	if pair.frames < 1 || pair.bytes < float64(len(body)+5) {
+	if pair.frames < 1 || pair.bytes < float64(len(body)+frameHeaderBytes) {
 		pair.overruns++
-		if pair.overruns >= 3 {
+		if pair.overruns >= pairOverrunsToClose {
 			return Verdict{Action: "close", Reason: "budget"}
 		}
 		return Verdict{Action: "drop", Reason: "budget"}
 	}
 	pair.frames--
-	pair.bytes -= float64(len(body) + 5)
+	pair.bytes -= float64(len(body) + frameHeaderBytes)
 	pair.overruns = 0
 	return Verdict{Action: "accept"}
 }

@@ -69,7 +69,7 @@ func assertHeld(t *testing.T, ch <-chan netmapResult) {
 	synctest.Wait()
 	select {
 	case r := <-ch:
-		t.Fatalf("netmap returned before Hold: %+v %v", r.m, r.err)
+		t.Fatalf("netmap returned before HoldTimeout: %+v %v", r.m, r.err)
 	default:
 	}
 }
@@ -272,7 +272,7 @@ func TestPutHostWakesOnlyOnChange(t *testing.T) {
 func TestServerOptionsHoldBelowClientTimeout(t *testing.T) {
 	for _, hold := range []time.Duration{25 * time.Second, 34 * time.Second, 35 * time.Second, 36 * time.Second} {
 		t.Run(hold.String(), func(t *testing.T) {
-			_, err := New(Options{Store: NewMemoryStore(), Hold: hold})
+			_, err := New(Options{Store: NewMemoryStore(), HoldTimeout: hold})
 			if hold < protocol.NetmapRequestTimeout && err != nil {
 				t.Fatalf("valid hold refused: %v", err)
 			}

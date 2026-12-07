@@ -12,16 +12,23 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
-const directoryReadTimeout = 2 * time.Second
+const (
+	directoryReadTimeout = 2 * time.Second
+
+	// The defaults of DirectoryOptions.
+	defaultMaxEntries               = 4096
+	defaultMissTTL                  = 2 * time.Second
+	defaultDirectoryRefreshInterval = 10 * time.Second
+)
 
 // DirectoryOptions sets the cache bound, negative-cache lifetime and refresh
 // period. Zero selects 4096 entries, 2 s misses and 10 s refresh; nil Clock uses
 // time.Now. Nonpositive explicit limits use those defaults as well.
 type DirectoryOptions struct {
-	MaxEntries int
-	MissTTL    time.Duration
-	Refresh    time.Duration
-	Clock      func() time.Time
+	MaxEntries      int
+	MissTTL         time.Duration
+	RefreshInterval time.Duration
+	Clock           func() time.Time
 }
 
 // PeerEntry is a live device or host view. Device Policy is opaque; hosts have
@@ -63,13 +70,13 @@ type Directory struct {
 // I/O.
 func NewDirectory(st Store, o DirectoryOptions) *Directory {
 	if o.MaxEntries <= 0 {
-		o.MaxEntries = 4096
+		o.MaxEntries = defaultMaxEntries
 	}
 	if o.MissTTL <= 0 {
-		o.MissTTL = 2 * time.Second
+		o.MissTTL = defaultMissTTL
 	}
-	if o.Refresh <= 0 {
-		o.Refresh = 10 * time.Second
+	if o.RefreshInterval <= 0 {
+		o.RefreshInterval = defaultDirectoryRefreshInterval
 	}
 	if o.Clock == nil {
 		o.Clock = time.Now
@@ -182,6 +189,52 @@ func (d *Directory) Lookup(ctx context.Context, k protocol.NodeKey) (PeerEntry, 
 	d.mu.Unlock()
 	return PeerEntry{}, false
 }
+
+// LookupWait returns the entry for k after waiting for the one coalesced read
+// that Lookup started or joined. It leaves Changed to its single reader and
+// never retries an unavailable read. A cache hit returns at once. It returns
+// ErrUnauthorized for a key the store does not hold, ErrUnavailable when the
+// read did not finish or failed, and the context's error when ctx ends first.
+func (d *Directory) LookupWait(ctx context.Context, k protocol.NodeKey) (PeerEntry, error) {
+	if p, ok := d.Lookup(ctx, k); ok {
+		return p, nil
+	}
+	d.mu.Lock()
+	if read := d.pending[k]; read != nil {
+		if read.done == nil {
+			read.done = make(chan struct{})
+		}
+		done := read.done
+		d.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return PeerEntry{}, ctx.Err()
+		case <-done:
+		}
+		d.mu.Lock()
+	}
+	defer d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return PeerEntry{}, err
+	}
+	// A shared read can finish at the deadline before ctx.Err is published.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return PeerEntry{}, context.DeadlineExceeded
+	}
+	now := d.o.Clock()
+	if e := d.entries[k]; e != nil {
+		entry := e.Value.(*cacheEntry)
+		if entry.peer != nil && now.Before(entry.peer.Expires) {
+			d.lru.MoveToFront(e)
+			return clonePeer(*entry.peer), nil
+		}
+		if entry.peer == nil && now.Before(entry.missUntil) {
+			return PeerEntry{}, ErrUnauthorized
+		}
+	}
+	return PeerEntry{}, ErrUnavailable
+}
+
 func (d *Directory) read(ctx context.Context, k protocol.NodeKey, now time.Time) (PeerEntry, bool, error) {
 	device, err := d.st.DeviceByNodeKey(ctx, k, now)
 	if err == nil {
@@ -347,10 +400,10 @@ func (d *Directory) refresh(ctx context.Context) {
 }
 
 // Run refreshes held devices in one batch per account and held hosts in one
-// scan every Refresh. Failed reads retain entries only until their own expiry.
+// scan every RefreshInterval. Failed reads retain entries only until their own expiry.
 // Cancellation returns nil; it does not clear the cache or close Changed.
 func (d *Directory) Run(ctx context.Context) error {
-	ticker := time.NewTicker(d.o.Refresh)
+	ticker := time.NewTicker(d.o.RefreshInterval)
 	defer ticker.Stop()
 	for {
 		select {

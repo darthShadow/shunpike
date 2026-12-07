@@ -1,4 +1,4 @@
-package server
+package signaling
 
 import (
 	"bytes"
@@ -20,6 +20,7 @@ import (
 	"tailscale.com/net/wsconn"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
+	"github.com/darthShadow/shunpike/coordination/server"
 	"github.com/darthShadow/shunpike/engine"
 )
 
@@ -84,8 +85,8 @@ func TestRegionOverWebSocket(t *testing.T) {
 	var mu sync.Mutex
 	principal := f.p
 	credential := "initial"
-	accepted := make(chan Principal, 16)
-	finished := make(chan Principal, 16)
+	accepted := make(chan server.Principal, 16)
+	finished := make(chan server.Principal, 16)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		mu.Lock()
 		p, want := principal, credential
@@ -143,7 +144,7 @@ func TestRegionOverWebSocket(t *testing.T) {
 	requireNoError(t, f.s.Register(ctx, f.p, reg))
 	f.d.Invalidate(f.p.NodeKey)
 	f.warm(t, f.p.NodeKey)
-	requireNoError(t, f.st.PutHost(ctx, HostEntry{Label: "host", NodeKey: host.PublicKey(), DiscoKey: host.DiscoKey(), PresenceExpires: time.Now().Add(time.Hour)}, time.Now()))
+	requireNoError(t, f.st.PutHost(ctx, server.HostEntry{Label: "host", NodeKey: host.PublicKey(), DiscoKey: host.DiscoKey(), PresenceExpires: time.Now().Add(time.Hour)}, time.Now()))
 	f.d.Invalidate(host.PublicKey())
 	f.warm(t, host.PublicKey())
 	for _, pair := range [][2]*engine.Engine{{host, device}, {device, host}} {

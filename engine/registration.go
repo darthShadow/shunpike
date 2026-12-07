@@ -11,9 +11,6 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
-// maxRegisteredEndpoints is the most endpoints Registration and Endpoints return.
-const maxRegisteredEndpoints = 64
-
 // Endpoint is one address the engine registers, with the source that found it.
 type Endpoint struct {
 	Addr   netip.AddrPort
@@ -46,7 +43,7 @@ func (e *Engine) Endpoints() ([]Endpoint, error) {
 	if e.closed {
 		return nil, net.ErrClosed
 	}
-	capped := magicsock.CapEndpoints(e.endpoints, maxRegisteredEndpoints)
+	capped := magicsock.CapEndpoints(e.endpoints, protocol.MaxEndpoints)
 	out := make([]Endpoint, 0, len(capped))
 	for _, ep := range capped {
 		out = append(out, Endpoint{Addr: ep.Addr, Source: endpointSource(ep.Type)})
@@ -80,7 +77,7 @@ func (e *Engine) Registration() (protocol.Registration, error) {
 		return protocol.Registration{}, net.ErrClosed
 	}
 	r := protocol.Registration{NodeKey: e.PublicKey(), DiscoKey: e.DiscoKey(), Endpoints: []netip.AddrPort{}}
-	for _, ep := range magicsock.CapEndpoints(e.endpoints, maxRegisteredEndpoints) {
+	for _, ep := range magicsock.CapEndpoints(e.endpoints, protocol.MaxEndpoints) {
 		r.Endpoints = append(r.Endpoints, ep.Addr)
 	}
 	for k := range e.pongs {
@@ -89,7 +86,7 @@ func (e *Engine) Registration() (protocol.Registration, error) {
 		}
 	}
 	slices.SortFunc(r.Confirmations, func(a, b protocol.Confirmation) int { return slices.Compare(a.Peer[:], b.Peer[:]) })
-	// The wire limit is 64 confirmations; keep the first 64 by peer key.
-	r.Confirmations = r.Confirmations[:min(len(r.Confirmations), 64)]
+	// The wire limit is protocol.MaxConfirmations; keep the first ones by peer key.
+	r.Confirmations = r.Confirmations[:min(len(r.Confirmations), protocol.MaxConfirmations)]
 	return r, nil
 }

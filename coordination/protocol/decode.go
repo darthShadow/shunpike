@@ -7,12 +7,17 @@ import (
 	"io"
 )
 
+const (
+	maxRegistrationBytes = 64 << 10
+	maxNetmapBytes       = 1 << 20
+)
+
 // DecodeRegistration reads one registration object, capped at 64 KiB.
 // It refuses unknown fields and trailing data, then validates the fields.
 // Failures wrap ErrTooLarge, ErrInvalid or an underlying reader error.
 func DecodeRegistration(r io.Reader) (Registration, error) {
 	var value Registration
-	if err := decodeObject(r, 64<<10, &value); err != nil {
+	if err := decodeObject(r, maxRegistrationBytes, &value); err != nil {
 		return Registration{}, err
 	}
 	if err := value.Validate(); err != nil {
@@ -26,7 +31,7 @@ func DecodeRegistration(r io.Reader) (Registration, error) {
 // ErrInvalid or an underlying reader error.
 func DecodeNetmap(r io.Reader) (Netmap, error) {
 	var value Netmap
-	if err := decodeObject(r, 1<<20, &value); err != nil {
+	if err := decodeObject(r, maxNetmapBytes, &value); err != nil {
 		return Netmap{}, err
 	}
 	if err := value.Validate(); err != nil {

@@ -3,7 +3,7 @@
 package engine_test
 
 // This file measures how much relay (DERP) signaling traffic one device and
-// host pair sends, so that RegionOptions.Budget limits can be set from data.
+// host pair sends, so that signaling.RegionOptions.Budget limits can be set from data.
 // It runs the in-process lab with the region's caps off and records every
 // client-to-region DERP frame. A device's frames are stamped where the region
 // reads them, by wrapping the connection the region accepts, so bursts are
@@ -274,7 +274,7 @@ func (c *arrivalConn) Read(p []byte) (int, error) {
 }
 
 // feed appends bytes to the stream and records each frame they complete. The
-// header is a type byte and a big-endian body length, as in region.go's reader.
+// header is a type byte and a big-endian body length, as in coordination/signaling/region.go's reader.
 // The caller holds r.mu.
 func (r *discoRecorder) feed(s *discoStream, p []byte, at int64, stamp, skip string, into *[]discoFrame) {
 	s.pending = append(s.pending, p...)
@@ -1067,7 +1067,7 @@ func discoBody(f discoFrame) []byte {
 	return b
 }
 
-// discoReplay feeds frames to protocol.CheckFrame the way region.go does: one
+// discoReplay feeds frames to protocol.CheckFrame the way coordination/signaling/region.go does: one
 // Budget per connection, and one per pair for SendPacket frames. A close ends
 // its connection; later frames of it are not replayed.
 func discoReplay(frames []discoFrame, lim protocol.BudgetLimits) discoResult {

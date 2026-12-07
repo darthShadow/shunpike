@@ -1,4 +1,4 @@
-package server
+package signaling
 
 import (
 	"bufio"
@@ -22,9 +22,25 @@ import (
 	"tailscale.com/types/key"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
+	"github.com/darthShadow/shunpike/coordination/server"
 )
 
-const admissionWait = 2 * time.Second
+const (
+	admissionWait = 2 * time.Second
+
+	// localPipeBuffer is the buffer, in bytes, of the in-memory connection DialLocal returns.
+	localPipeBuffer = 256 << 10
+	// maxFrameBody is the largest frame body Read accepts from a client.
+	maxFrameBody = 256 << 10
+	// frameKeyBytes is a node key, and the destination key a send-packet body starts with.
+	frameKeyBytes = 32
+	// maxDiscoBytes bounds the discovery packet in a send-packet body, and a delivered payload.
+	maxDiscoBytes = 1280
+	// minDiscoBytes is the smallest discovery packet.
+	minDiscoBytes = 78
+	// minClientInfoBytes is a client key and the nonce of its sealed ClientInfo.
+	minClientInfoBytes = 72
+)
 
 // RegionOptions supplies the shared coordinator and peer directory. A zero
 // PrivateKey generates a new identity. Budget.Limits sets the envelope numbers
@@ -39,8 +55,8 @@ const admissionWait = 2 * time.Second
 // limit. Clock nil uses time.Now and Logger nil discards logs. Keys stay
 // in process.
 type RegionOptions struct {
-	Server                      *Server
-	Directory                   *Directory
+	Server                      *server.Server
+	Directory                   *server.Directory
 	PrivateKey                  [32]byte
 	Budget                      protocol.Budget
 	LocalConnectionBytes        int
@@ -163,7 +179,7 @@ type regionConn struct {
 	r       *Region
 	ctx     context.Context
 	cancel  context.CancelFunc
-	p       Principal
+	p       server.Principal
 	local   bool
 	source  protocol.NodeKey
 	pending []byte
@@ -181,11 +197,11 @@ type regionConn struct {
 // or credential expiry. ClientInfo must prove p.NodeKey. It owns and closes conn;
 // authorization and envelope failures are returned to the caller. The directory
 // read for admission waits at most 2 seconds, independently of cache lifetimes.
-func (r *Region) Serve(ctx context.Context, conn net.Conn, p Principal) error {
+func (r *Region) Serve(ctx context.Context, conn net.Conn, p server.Principal) error {
 	return r.serve(ctx, conn, p, false)
 }
 
-func (r *Region) serve(ctx context.Context, conn net.Conn, p Principal, local bool) error {
+func (r *Region) serve(ctx context.Context, conn net.Conn, p server.Principal, local bool) error {
 	defer func() { _ = conn.Close() }()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -235,8 +251,8 @@ func (r *Region) DialLocal(ctx context.Context) (net.Conn, error) {
 	if r.closed {
 		return nil, net.ErrClosed
 	}
-	a, b := memnet.NewConn("region-local", 256<<10)
-	go func() { _ = r.serve(ctx, b, Principal{}, true) }()
+	a, b := memnet.NewConn("region-local", localPipeBuffer)
+	go func() { _ = r.serve(ctx, b, server.Principal{}, true) }()
 	return a, nil
 }
 
@@ -264,12 +280,12 @@ func (c *regionConn) refuse(reason string, err error) error {
 func (c *regionConn) admit(source protocol.NodeKey) error {
 	ctx, cancel := context.WithTimeout(c.ctx, admissionWait)
 	defer cancel()
-	peer, err := c.r.o.Directory.lookupAdmission(ctx, source)
+	peer, err := c.r.o.Directory.LookupWait(ctx, source)
 	if err != nil {
 		return c.refuse("client_info", fmt.Errorf("region admission: %w", err))
 	}
 	if peer.IsHost != c.local {
-		return c.refuse("client_info", ErrUnauthorized)
+		return c.refuse("client_info", server.ErrUnauthorized)
 	}
 	if !c.local {
 		if _, err := c.r.o.Server.Authorize(ctx, c.p); err != nil {
@@ -295,7 +311,7 @@ func (c *regionConn) admit(source protocol.NodeKey) error {
 	return nil
 }
 
-func (r *Region) pair(ctx context.Context, src, dst protocol.NodeKey) (PeerEntry, PeerEntry, bool) {
+func (r *Region) pair(ctx context.Context, src, dst protocol.NodeKey) (server.PeerEntry, server.PeerEntry, bool) {
 	a, aok := r.o.Directory.Lookup(ctx, src)
 	b, bok := r.o.Directory.Lookup(ctx, dst)
 	return a, b, aok && bok && src != dst && a.IsHost != b.IsHost
@@ -303,7 +319,7 @@ func (r *Region) pair(ctx context.Context, src, dst protocol.NodeKey) (PeerEntry
 
 // pairBudget is called under mu after authorization; it never allocates state
 // for an unknown pair. Both directions and replacement connections share it.
-func (r *Region) pairBudget(a, b PeerEntry, now time.Time) *protocol.Budget {
+func (r *Region) pairBudget(a, b server.PeerEntry, now time.Time) *protocol.Budget {
 	id := regionPair{a.NodeKey, b.NodeKey}
 	if bytes.Compare(id.a[:], id.b[:]) > 0 {
 		id.a, id.b = id.b, id.a
@@ -354,7 +370,7 @@ func (c *regionConn) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		ft, size := header[0], binary.BigEndian.Uint32(header[1:])
-		if size > 256<<10 || ft == byte(derp.FrameSendPacket) && (size < 32 || size > 32+1280) {
+		if size > maxFrameBody || ft == byte(derp.FrameSendPacket) && (size < frameKeyBytes || size > frameKeyBytes+maxDiscoBytes) {
 			return 0, c.refuse("size", fmt.Errorf("%w: region frame size", protocol.ErrTooLarge))
 		}
 		body := make([]byte, size)
@@ -364,22 +380,22 @@ func (c *regionConn) Read(p []byte) (int, error) {
 		first := c.source.IsZero()
 		info := ""
 		var source protocol.NodeKey
-		if first && ft == byte(derp.FrameClientInfo) && len(body) >= 72 {
-			copy(source[:], body[:32])
+		if first && ft == byte(derp.FrameClientInfo) && len(body) >= minClientInfoBytes {
+			copy(source[:], body[:frameKeyBytes])
 			if source.IsZero() || !c.local && source != c.p.NodeKey {
-				return 0, c.refuse("client_info", ErrUnauthorized)
+				return 0, c.refuse("client_info", server.ErrUnauthorized)
 			}
-			plain, ok := c.r.openClientInfo(regionTransportKey(source), body[32:])
+			plain, ok := c.r.openClientInfo(regionTransportKey(source), body[frameKeyBytes:])
 			if !ok {
-				return 0, c.refuse("client_info", ErrUnauthorized)
+				return 0, c.refuse("client_info", server.ErrUnauthorized)
 			}
 			info = string(plain)
 		}
-		var a, b PeerEntry
+		var a, b server.PeerEntry
 		live := true
 		if ft == byte(derp.FrameSendPacket) && !first {
 			var dst protocol.NodeKey
-			copy(dst[:], body[:32])
+			copy(dst[:], body[:frameKeyBytes])
 			a, b, live = c.r.pair(c.ctx, c.source, dst)
 		}
 		r := c.r
@@ -467,7 +483,7 @@ func (r *Region) Deliver(src, dst protocol.NodeKey, payload []byte) error {
 	}
 	reason := ""
 	switch {
-	case len(payload) > 1280 || len(payload) < 78:
+	case len(payload) > maxDiscoBytes || len(payload) < minDiscoBytes:
 		reason = "size"
 	case a.NodeKey.IsZero():
 		reason = "unbound_sender"
@@ -475,9 +491,9 @@ func (r *Region) Deliver(src, dst protocol.NodeKey, payload []byte) error {
 		reason = "unknown_pair"
 	}
 	if reason == "" {
-		body := make([]byte, 32+len(payload))
+		body := make([]byte, frameKeyBytes+len(payload))
 		copy(body, dst[:])
-		copy(body[32:], payload)
+		copy(body[frameKeyBytes:], payload)
 		now := r.o.Clock()
 		// Only the pair state is shared here; one device cannot spend another's
 		// connection allowance through the process-wide delivery transport.
@@ -537,46 +553,4 @@ func (r *Region) Close() error {
 		<-r.deliveryDone
 	})
 	return r.closeErr
-}
-
-// lookupAdmission waits for the one coalesced read started or joined by Lookup.
-// It leaves Changed to its single reader and never retries an unavailable read.
-func (d *Directory) lookupAdmission(ctx context.Context, k protocol.NodeKey) (PeerEntry, error) {
-	if p, ok := d.Lookup(ctx, k); ok {
-		return p, nil
-	}
-	d.mu.Lock()
-	if read := d.pending[k]; read != nil {
-		if read.done == nil {
-			read.done = make(chan struct{})
-		}
-		done := read.done
-		d.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return PeerEntry{}, ctx.Err()
-		case <-done:
-		}
-		d.mu.Lock()
-	}
-	defer d.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return PeerEntry{}, err
-	}
-	// A shared read can finish at the deadline before ctx.Err is published.
-	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
-		return PeerEntry{}, context.DeadlineExceeded
-	}
-	now := d.o.Clock()
-	if e := d.entries[k]; e != nil {
-		entry := e.Value.(*cacheEntry)
-		if entry.peer != nil && now.Before(entry.peer.Expires) {
-			d.lru.MoveToFront(e)
-			return clonePeer(*entry.peer), nil
-		}
-		if entry.peer == nil && now.Before(entry.missUntil) {
-			return PeerEntry{}, ErrUnauthorized
-		}
-	}
-	return PeerEntry{}, ErrUnavailable
 }

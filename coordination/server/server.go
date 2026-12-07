@@ -13,21 +13,31 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
+// The defaults of Options.
+const (
+	defaultMaxDevicesPerAccount  = 32
+	defaultPresenceTTL           = 90 * time.Second
+	defaultNetmapRefreshInterval = 30 * time.Second
+	defaultLeaseDuration         = 90 * time.Second
+	defaultHoldTimeout           = 25 * time.Second
+	defaultReconcileInterval     = 5 * time.Second
+)
+
 // Options configures storage, regions and independent lease/presence deadlines.
 // Zero durations select the documented defaults; Clock nil uses time.Now.
 // Logger nil discards logs. MaxDevicesPerAccount zero selects 32.
-// Hold must stay below protocol.NetmapRequestTimeout.
+// HoldTimeout must stay below protocol.NetmapRequestTimeout.
 type Options struct {
 	Store                Store
 	Regions              []protocol.Region
 	Clock                func() time.Time
 	Logger               *slog.Logger
 	MaxDevicesPerAccount int
-	Presence             time.Duration
-	Refresh              time.Duration
-	Lease                time.Duration
-	Hold                 time.Duration
-	Reconcile            time.Duration
+	PresenceTTL          time.Duration
+	RefreshInterval      time.Duration
+	LeaseDuration        time.Duration
+	HoldTimeout          time.Duration
+	ReconcileInterval    time.Duration
 }
 
 type netmapWaiters struct {
@@ -57,28 +67,28 @@ func New(o Options) (*Server, error) {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	if o.MaxDevicesPerAccount == 0 {
-		o.MaxDevicesPerAccount = 32
+		o.MaxDevicesPerAccount = defaultMaxDevicesPerAccount
 	}
-	if o.Presence == 0 {
-		o.Presence = 90 * time.Second
+	if o.PresenceTTL == 0 {
+		o.PresenceTTL = defaultPresenceTTL
 	}
-	if o.Refresh == 0 {
-		o.Refresh = 30 * time.Second
+	if o.RefreshInterval == 0 {
+		o.RefreshInterval = defaultNetmapRefreshInterval
 	}
-	if o.Lease == 0 {
-		o.Lease = 90 * time.Second
+	if o.LeaseDuration == 0 {
+		o.LeaseDuration = defaultLeaseDuration
 	}
-	if o.Hold == 0 {
-		o.Hold = 25 * time.Second
+	if o.HoldTimeout == 0 {
+		o.HoldTimeout = defaultHoldTimeout
 	}
-	if o.Reconcile == 0 {
-		o.Reconcile = 5 * time.Second
+	if o.ReconcileInterval == 0 {
+		o.ReconcileInterval = defaultReconcileInterval
 	}
-	if o.MaxDevicesPerAccount < 1 || o.Presence < 0 || o.Refresh < 0 || o.Lease < 0 || o.Hold < 0 || o.Hold >= protocol.NetmapRequestTimeout || o.Reconcile < 0 {
+	if o.MaxDevicesPerAccount < 1 || o.PresenceTTL < 0 || o.RefreshInterval < 0 || o.LeaseDuration < 0 || o.HoldTimeout < 0 || o.HoldTimeout >= protocol.NetmapRequestTimeout || o.ReconcileInterval < 0 {
 		return nil, fmt.Errorf("%w: coordination option bounds", protocol.ErrInvalid)
 	}
 	o.Regions = slices.Clone(o.Regions)
-	if err := (protocol.Netmap{LeaseSeconds: int(o.Lease / time.Second), RefreshSeconds: int(o.Refresh / time.Second), Regions: o.Regions}).Validate(); err != nil {
+	if err := (protocol.Netmap{LeaseSeconds: int(o.LeaseDuration / time.Second), RefreshSeconds: int(o.RefreshInterval / time.Second), Regions: o.Regions}).Validate(); err != nil {
 		return nil, err
 	}
 	return &Server{o: o, waiters: make(map[DeviceRef]*netmapWaiters)}, nil
@@ -130,7 +140,7 @@ func (s *Server) Authorize(ctx context.Context, p Principal) (Device, error) {
 }
 
 // Register validates the body and principal identity, then stores independent
-// presence for Presence. It never creates an enrollment and wakes this device.
+// presence for PresenceTTL. It never creates an enrollment and wakes this device.
 func (s *Server) Register(ctx context.Context, p Principal, reg protocol.Registration) error {
 	if err := reg.Validate(); err != nil {
 		return err
@@ -142,7 +152,7 @@ func (s *Server) Register(ctx context.Context, p Principal, reg protocol.Registr
 		return ErrUnauthorized
 	}
 	now := s.o.Clock()
-	err := s.o.Store.PutRegistration(ctx, p.Ref, reg, now.Add(s.o.Presence), now)
+	err := s.o.Store.PutRegistration(ctx, p.Ref, reg, now.Add(s.o.PresenceTTL), now)
 	if errors.Is(err, ErrNotFound) {
 		return ErrUnauthorized
 	}
@@ -186,7 +196,7 @@ func (s *Server) view(ctx context.Context, p Principal) (protocol.Netmap, error)
 	if err != nil {
 		return protocol.Netmap{}, fmt.Errorf("read confirmations: %w", err)
 	}
-	m := protocol.Netmap{LeaseSeconds: int(s.o.Lease / time.Second), RefreshSeconds: int(s.o.Refresh / time.Second), Regions: slices.Clone(s.o.Regions), Hosts: make([]protocol.Host, 0, len(hosts))}
+	m := protocol.Netmap{LeaseSeconds: int(s.o.LeaseDuration / time.Second), RefreshSeconds: int(s.o.RefreshInterval / time.Second), Regions: slices.Clone(s.o.Regions), Hosts: make([]protocol.Host, 0, len(hosts))}
 	home := 0
 	if len(m.Regions) > 0 {
 		home = m.Regions[0].ID
@@ -203,7 +213,7 @@ func (s *Server) view(ctx context.Context, p Principal) (protocol.Netmap, error)
 }
 
 // Netmap returns only live hosts, regions and timing hints. An empty or different
-// version returns immediately. An equal version holds until a wake, Hold, or
+// version returns immediately. An equal version holds until a wake, HoldTimeout, or
 // cancellation, then reauthorizes and reads the current view.
 func (s *Server) Netmap(ctx context.Context, p Principal, sinceVersion string) (protocol.Netmap, error) {
 	changed, unwatch := s.watch(p.Ref)
@@ -215,7 +225,7 @@ func (s *Server) Netmap(ctx context.Context, p Principal, sinceVersion string) (
 	if sinceVersion == "" || m.Version != sinceVersion {
 		return m, nil
 	}
-	timer := time.NewTimer(s.o.Hold)
+	timer := time.NewTimer(s.o.HoldTimeout)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -226,7 +236,7 @@ func (s *Server) Netmap(ctx context.Context, p Principal, sinceVersion string) (
 	return s.view(ctx, p)
 }
 
-// PutHost validates and renews a host's presence for Presence. It wakes all held
+// PutHost validates and renews a host's presence for PresenceTTL. It wakes all held
 // netmaps only when the stored host is new or its node key, disco key, endpoints
 // or origin differ; an unchanged entry renews presence without a wake. The
 // caller publishes the host again on change and refresh.
@@ -235,7 +245,7 @@ func (s *Server) PutHost(ctx context.Context, h HostEntry) error {
 	if len(s.o.Regions) > 0 {
 		home = s.o.Regions[0].ID
 	}
-	m := protocol.Netmap{LeaseSeconds: int(s.o.Lease / time.Second), RefreshSeconds: int(s.o.Refresh / time.Second), Regions: s.o.Regions, Hosts: []protocol.Host{{Label: h.Label, NodeKey: h.NodeKey, DiscoKey: h.DiscoKey, Endpoints: h.Endpoints, HomeRegion: home, Origin: h.Origin}}}
+	m := protocol.Netmap{LeaseSeconds: int(s.o.LeaseDuration / time.Second), RefreshSeconds: int(s.o.RefreshInterval / time.Second), Regions: s.o.Regions, Hosts: []protocol.Host{{Label: h.Label, NodeKey: h.NodeKey, DiscoKey: h.DiscoKey, Endpoints: h.Endpoints, HomeRegion: home, Origin: h.Origin}}}
 	if err := m.Validate(); err != nil {
 		return err
 	}
@@ -247,7 +257,7 @@ func (s *Server) PutHost(ctx context.Context, h HostEntry) error {
 	unchanged := slices.ContainsFunc(hosts, func(old HostEntry) bool {
 		return old.Label == h.Label && old.NodeKey == h.NodeKey && old.DiscoKey == h.DiscoKey && old.Origin == h.Origin && slices.Equal(old.Endpoints, h.Endpoints)
 	})
-	h.PresenceExpires = now.Add(s.o.Presence)
+	h.PresenceExpires = now.Add(s.o.PresenceTTL)
 	if err := s.o.Store.PutHost(ctx, h, now); err != nil {
 		return fmt.Errorf("put host: %w", err)
 	}
@@ -266,7 +276,7 @@ func (s *Server) DeleteHost(ctx context.Context, label string) error {
 	return nil
 }
 
-// SetConfirmation stores a host's confirmation of c.Peer until now + Presence.
+// SetConfirmation stores a host's confirmation of c.Peer until now + PresenceTTL.
 // Equal live identity renews its deadline without a wake or version change.
 // Invalid c returns an error wrapping protocol.ErrInvalid before store access or wake.
 func (s *Server) SetConfirmation(ctx context.Context, hostLabel string, c protocol.Confirmation) error {
@@ -285,7 +295,7 @@ func (s *Server) SetConfirmation(ctx context.Context, hostLabel string, c protoc
 		return fmt.Errorf("read confirmation: %w", err)
 	}
 	old, exists := cs[hostLabel]
-	if err := s.o.Store.PutConfirmation(ctx, hostLabel, d.Ref, &c, now.Add(s.o.Presence), now); err != nil {
+	if err := s.o.Store.PutConfirmation(ctx, hostLabel, d.Ref, &c, now.Add(s.o.PresenceTTL), now); err != nil {
 		return fmt.Errorf("store confirmation: %w", err)
 	}
 	if !exists || old != c {
@@ -343,14 +353,14 @@ func (s *Server) hostVersion(ctx context.Context) (string, error) {
 	return protocol.NetmapVersion(m), nil
 }
 
-// Run rereads the host view every Reconcile and wakes held netmaps on changes.
+// Run rereads the host view every ReconcileInterval and wakes held netmaps on changes.
 // Store outages retain the last version for comparison. Cancellation returns nil.
 func (s *Server) Run(ctx context.Context) error {
 	version, err := s.hostVersion(ctx)
 	if err != nil {
 		s.o.Logger.WarnContext(ctx, "read host view", slog.Any("error", err))
 	}
-	ticker := time.NewTicker(s.o.Reconcile)
+	ticker := time.NewTicker(s.o.ReconcileInterval)
 	defer ticker.Stop()
 	for {
 		select {

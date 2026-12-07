@@ -23,7 +23,7 @@ func (e *Engine) configurePolicy(o *magicsock.Options) {
 		n := e.directPathValidated(k)
 		o.Logf("engine: path validated peer=%s probe_now=%d", k.ShortString(), n)
 	}
-	o.MaxCallMeMaybeEndpoints = 64
+	o.MaxCallMeMaybeEndpoints = protocol.MaxEndpoints
 	if s := e.config.Signaling; s != nil {
 		id := e.regionIDLocked(s.RegionID)
 		o.SignalingRegions = map[int]magicsock.SignalingRegion{int(id): {Dial: func(ctx context.Context, _ string) (net.Conn, error) {

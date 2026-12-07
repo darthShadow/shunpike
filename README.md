@@ -20,7 +20,8 @@ On a clean, short path, a transfer over Shunpike should cost as close as possibl
 | `engine/coordclient` | `Run` keeps an engine registered with a coordination service and follows its netmap. |
 | `engine/cmd/n4peer` | A command that runs an `n4` server or a timed client over a static peer graph. |
 | `coordination/protocol` | The wire types and their validation. It uses only the standard library and reads no environment variables. Documents decode strictly and `NetmapVersion` hashes a canonical encoding. `CheckFrame` decides whether to accept, drop or close each signaling frame. |
-| `coordination/server` | The `Store` interface with an in-memory implementation, a `Server` for enrollment, registration, presence and held netmap requests, a `Directory` cache, and a `Region` that serves discovery-only DERP streams. |
+| `coordination/server` | The `Store` interface with an in-memory implementation, a `Server` for enrollment, registration, presence and held netmap requests, and a `Directory` cache. Importing it compiles no Tailscale package. |
+| `coordination/signaling` | A `Region` that serves discovery-only DERP streams for a `Server` and its `Directory`. It is a separate package because it needs the DERP server and Tailscale's key types. |
 | `coordination/server/storetest` | A conformance suite for `Store` implementations. |
 
 `coordination/SPEC.md` states the wire rules and limits. The files in `coordination/vectors/` pin them with accepted and refused inputs. Authentication and account policy belong to the application that embeds the server.

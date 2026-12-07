@@ -21,6 +21,7 @@ import (
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/coordination/server"
+	"github.com/darthShadow/shunpike/coordination/signaling"
 	"github.com/darthShadow/shunpike/engine"
 	"github.com/darthShadow/shunpike/engine/coordclient"
 	"github.com/darthShadow/shunpike/internal/testcoord"
@@ -44,7 +45,7 @@ const (
 type stack struct {
 	srv    *server.Server
 	dir    *server.Directory
-	region *server.Region
+	region *signaling.Region
 	serve  http.Handler
 	cancel context.CancelFunc
 }
@@ -135,12 +136,12 @@ func (l *lab) reset() {
 	}
 	ctx, cancel := context.WithCancel(l.ctx)
 	store := server.NewMemoryStore()
-	srv, err := server.New(server.Options{Store: store, Regions: l.regions, Lease: labLease, Refresh: labRefresh, Hold: labHold, Reconcile: time.Second, MaxDevicesPerAccount: l.maxDevices})
+	srv, err := server.New(server.Options{Store: store, Regions: l.regions, LeaseDuration: labLease, RefreshInterval: labRefresh, HoldTimeout: labHold, ReconcileInterval: time.Second, MaxDevicesPerAccount: l.maxDevices})
 	if err != nil {
 		l.t.Fatal(err)
 	}
-	dir := server.NewDirectory(store, server.DirectoryOptions{Refresh: time.Second})
-	region, err := server.NewRegion(server.RegionOptions{Server: srv, Directory: dir, Budget: protocol.Budget{Limits: l.budget}})
+	dir := server.NewDirectory(store, server.DirectoryOptions{RefreshInterval: time.Second})
+	region, err := signaling.NewRegion(signaling.RegionOptions{Server: srv, Directory: dir, Budget: protocol.Budget{Limits: l.budget}})
 	if err != nil {
 		l.t.Fatal(err)
 	}

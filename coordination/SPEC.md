@@ -5,6 +5,19 @@ confirmations. It carries signaling for direct transport. Authentication and
 account policy belong to the embedding application. The protocol package uses
 only the Go standard library and reads no environment variables.
 
+## Glossary
+
+Two words in this repository carry two meanings each.
+
+- **Region** is an entry of a netmap's `regions` array: an identifier, a short
+  code and an HTTPS signaling URL (`protocol.Region`). It is also
+  `signaling.Region`, the in-process server of discovery-only DERP streams that
+  answers at such a URL.
+- **Relayed** means carried by a DERP region. The engine reports such a path as
+  the path class `relayed`, counts the packets it relays, and refuses relayed
+  data for a peer unless the application allows it. The engine also tells apart
+  a path through a Tailscale peer relay, which is not relayed in that sense.
+
 ## Operations
 
 The embedding application verifies credentials before it registers a device or
@@ -102,13 +115,13 @@ keys; neither is repeated in the netmap.
 
 The pair frame bucket, pair byte bucket and connection byte window rows are
 defaults. `protocol.BudgetLimits` replaces any of them: set it as
-`Budget.Limits` for `CheckFrame`, or as `RegionOptions.Budget.Limits` for a
-region. A zero or negative field keeps its default, and the zero value keeps all
+`Budget.Limits` for `CheckFrame`, or as `signaling.RegionOptions.Budget.Limits`
+for a region. A zero or negative field keeps its default, and the zero value keeps all
 of them. The five fields are the pair frame burst and refill rate, the pair byte
 burst and refill rate, and the connection byte limit; the 90 s window and the
-three-overrun close are fixed. The stream that `Region.DialLocal` returns carries
+three-overrun close are fixed. The stream that `signaling.Region.DialLocal` returns carries
 every pair of its host, so its byte total grows with the number of devices.
-`RegionOptions.LocalConnectionBytes` sets that stream's connection byte limit
+`signaling.RegionOptions.LocalConnectionBytes` sets that stream's connection byte limit
 apart from the devices' limit, and `LocalConnectionBytesPerPair` raises it to
 that many bytes for each pair that carried a frame in the current 90 s window when
 the product is larger; zero keeps the shared limit. A pair that expires in the
@@ -122,11 +135,11 @@ at the request's start so response latency cannot extend authorization.
 
 ## Protocol Revision
 
-`ProtocolRevision` is an opaque string, currently `"1"`. A consumer that
+`Revision` is an opaque string, currently `"1"`. A consumer that
 publishes or checks it compares for exact equality only; it assumes no order
 between values. A client uses the direct path only when the revision it
 receives equals a value it knows. A change to the wire shapes, limits or decoder
-rules in this package, to signaling or discovery behavior, or to the N4 transport
+rules in this package, to signaling or discovery behavior, or to the HTTP/3 transport
 (QUIC v1, HTTP/3 with `h3`, TLS 1.3 pinned by `tls_pin`), needs a new value.
 
 ## Netmap Version

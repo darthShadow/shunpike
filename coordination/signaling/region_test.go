@@ -1,4 +1,4 @@
-package server
+package signaling
 
 import (
 	"bufio"
@@ -20,18 +20,70 @@ import (
 	"tailscale.com/types/key"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
+	"github.com/darthShadow/shunpike/coordination/server"
 )
+
+// regionTestMissTTL is the negative-cache lifetime the admission tests give their
+// directory; the admission wait is independent of it.
+const regionTestMissTTL = 37 * time.Millisecond
+
+func node(n byte) protocol.NodeKey   { return protocol.NodeKey{n} }
+func disco(n byte) protocol.DiscoKey { return protocol.DiscoKey{n} }
+func requireNoError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func newTestServer(t *testing.T, st server.Store, o server.Options) *server.Server {
+	t.Helper()
+	o.Store = st
+	s, err := server.New(o)
+	requireNoError(t, err)
+	return s
+}
+
+// regionCountingStore counts the device reads that reach its store. A reader
+// waits for release when one is set, so a test can hold a directory read open.
+type regionCountingStore struct {
+	server.Store
+	mu      sync.Mutex
+	reads   int
+	release <-chan struct{}
+}
+
+func (s *regionCountingStore) DeviceByNodeKey(ctx context.Context, k protocol.NodeKey, now time.Time) (server.Device, error) {
+	s.mu.Lock()
+	s.reads++
+	release := s.release
+	s.mu.Unlock()
+	d, err := s.Store.DeviceByNodeKey(ctx, k, now)
+	if release != nil {
+		select {
+		case <-ctx.Done():
+			return server.Device{}, ctx.Err()
+		case <-release:
+		}
+	}
+	return d, err
+}
+func (s *regionCountingStore) count() int { s.mu.Lock(); defer s.mu.Unlock(); return s.reads }
+func (s *regionCountingStore) setRelease(release <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.release = release
+}
 
 type regionFixture struct {
 	ctx       context.Context
-	st        Store
-	s         *Server
-	d         *Directory
+	st        server.Store
+	s         *server.Server
+	d         *server.Directory
 	r         *Region
 	host      key.NodePrivate
 	hostDisco protocol.DiscoKey
 	device    key.NodePrivate
-	p         Principal
+	p         server.Principal
 	disco     protocol.DiscoKey
 }
 
@@ -40,19 +92,19 @@ func regionPublic(k protocol.NodeKey) key.NodePublic { return key.NodePublicFrom
 
 func newRegionFixture(t *testing.T) *regionFixture {
 	t.Helper()
-	return newRegionFixtureWith(t, Options{})
+	return newRegionFixtureWith(t, server.Options{})
 }
 
 // newRegionFixtureWith builds the fixture on a server made with o.
-func newRegionFixtureWith(t *testing.T, o Options) *regionFixture {
+func newRegionFixtureWith(t *testing.T, o server.Options) *regionFixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
-	f := &regionFixture{ctx: ctx, st: NewMemoryStore(), host: key.NewNode(), device: key.NewNode(), hostDisco: disco(91), disco: disco(92)}
+	f := &regionFixture{ctx: ctx, st: server.NewMemoryStore(), host: key.NewNode(), device: key.NewNode(), hostDisco: disco(91), disco: disco(92)}
 	f.s = newTestServer(t, f.st, o)
-	f.d = NewDirectory(f.st, DirectoryOptions{})
+	f.d = server.NewDirectory(f.st, server.DirectoryOptions{})
 	f.p = f.addDevice(t, f.device, f.disco, "first")
-	requireNoError(t, f.st.PutHost(ctx, HostEntry{Label: "host", NodeKey: regionNode(f.host), DiscoKey: f.hostDisco, PresenceExpires: time.Now().Add(time.Hour)}, time.Now()))
+	requireNoError(t, f.st.PutHost(ctx, server.HostEntry{Label: "host", NodeKey: regionNode(f.host), DiscoKey: f.hostDisco, PresenceExpires: time.Now().Add(time.Hour)}, time.Now()))
 	f.warm(t, regionNode(f.host))
 	var err error
 	f.r, err = NewRegion(RegionOptions{Server: f.s, Directory: f.d})
@@ -61,15 +113,15 @@ func newRegionFixtureWith(t *testing.T, o Options) *regionFixture {
 	return f
 }
 
-func (f *regionFixture) addDevice(t *testing.T, k key.NodePrivate, dk protocol.DiscoKey, name string) Principal {
+func (f *regionFixture) addDevice(t *testing.T, k key.NodePrivate, dk protocol.DiscoKey, name string) server.Principal {
 	t.Helper()
 	return f.addDeviceUntil(t, k, dk, name, time.Now().Add(time.Hour))
 }
 
 // addDeviceUntil enrolls and registers a device whose directory entry expires at expires.
-func (f *regionFixture) addDeviceUntil(t *testing.T, k key.NodePrivate, dk protocol.DiscoKey, name string, expires time.Time) Principal {
+func (f *regionFixture) addDeviceUntil(t *testing.T, k key.NodePrivate, dk protocol.DiscoKey, name string, expires time.Time) server.Principal {
 	t.Helper()
-	p := Principal{Ref: DeviceRef{"account", DeviceID(name)}, NodeKey: regionNode(k), Expires: expires}
+	p := server.Principal{Ref: server.DeviceRef{Account: "account", Device: server.DeviceID(name)}, NodeKey: regionNode(k), Expires: expires}
 	_, err := f.s.Enroll(f.ctx, p.Ref, p.NodeKey, nil, p.Expires)
 	requireNoError(t, err)
 	requireNoError(t, f.s.Register(f.ctx, p, protocol.Registration{NodeKey: p.NodeKey, DiscoKey: dk}))
@@ -153,7 +205,7 @@ func (r *regionReader) waitClosed(t *testing.T, ctx context.Context) {
 	}
 }
 
-func (f *regionFixture) pipe(t *testing.T, p Principal, wrap func(net.Conn) net.Conn) (net.Conn, <-chan error) {
+func (f *regionFixture) pipe(t *testing.T, p server.Principal, wrap func(net.Conn) net.Conn) (net.Conn, <-chan error) {
 	t.Helper()
 	a, b := net.Pipe()
 	t.Cleanup(func() { _ = a.Close() })
@@ -165,7 +217,7 @@ func (f *regionFixture) pipe(t *testing.T, p Principal, wrap func(net.Conn) net.
 	return a, done
 }
 
-func (f *regionFixture) client(t *testing.T, k key.NodePrivate, p Principal, wrap func(net.Conn) net.Conn) (*derp.Client, *regionReader) {
+func (f *regionFixture) client(t *testing.T, k key.NodePrivate, p server.Principal, wrap func(net.Conn) net.Conn) (*derp.Client, *regionReader) {
 	t.Helper()
 	nc, _ := f.pipe(t, p, wrap)
 	c, err := derp.NewClient(k, nc, bufio.NewReadWriter(bufio.NewReader(nc), bufio.NewWriter(nc)), t.Logf)
@@ -266,7 +318,7 @@ func TestRegionRefusesOtherClientKey(t *testing.T) {
 			}
 			select {
 			case err := <-done:
-				if !errors.Is(err, ErrUnauthorized) {
+				if !errors.Is(err, server.ErrUnauthorized) {
 					t.Fatalf("Serve = %v, want unauthorized", err)
 				}
 			case <-f.ctx.Done():
@@ -375,33 +427,53 @@ type regionCloseObserver struct {
 
 func (c *regionCloseObserver) Close() error { c.once.Do(c.check); return c.Conn.Close() }
 
+// closeProbeDeadline is how long a lock probe in a close callback may wait.
+const closeProbeDeadline = time.Second
+
+// blockedOn runs take, which takes one lock, and returns "" when it finishes
+// within closeProbeDeadline, else the failure message that names the lock.
+func blockedOn(lock string, take func()) string {
+	done := make(chan struct{})
+	go func() { take(); close(done) }()
+	select {
+	case <-done:
+		return ""
+	case <-time.After(closeProbeDeadline):
+		return "close callback blocked on " + lock
+	}
+}
+
+// closeProbes takes, each under its own deadline, the three locks a transport
+// close must not hold: the server's (through Server.Wake), the store's and the
+// region's (through Region.Stats). It returns the first failure message, or "".
+func (f *regionFixture) closeProbes() string {
+	for _, probe := range []struct {
+		lock string
+		take func()
+	}{
+		{"Server.Wake", func() { f.s.Wake(f.p.Ref) }},
+		{"the store", func() { _, _ = f.st.Hosts(context.Background(), time.Now()) }},
+		{"Region.Stats", func() { _ = f.r.Stats() }},
+	} {
+		if msg := blockedOn(probe.lock, probe.take); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
 func TestRegionReplacesConnection(t *testing.T) {
 	f := newRegionFixture(t)
-	closed := make(chan bool, 1)
+	closed := make(chan string, 1)
 	_, first := f.client(t, f.device, f.p, func(nc net.Conn) net.Conn {
-		return &regionCloseObserver{Conn: nc, check: func() {
-			store := f.st.(*memoryStore)
-			stok := store.mu.TryLock()
-			if stok {
-				store.mu.Unlock()
-			}
-			sok := f.s.mu.TryLock()
-			if sok {
-				f.s.mu.Unlock()
-			}
-			rok := f.r.mu.TryLock()
-			if rok {
-				f.r.mu.Unlock()
-			}
-			closed <- stok && sok && rok
-		}}
+		return &regionCloseObserver{Conn: nc, check: func() { closed <- f.closeProbes() }}
 	})
 	c, rd := f.client(t, f.device, f.p, nil)
 	first.waitClosed(t, f.ctx)
 	select {
-	case unlocked := <-closed:
-		if !unlocked {
-			t.Fatal("replacement closes under a store, server or region lock")
+	case blocked := <-closed:
+		if blocked != "" {
+			t.Fatal(blocked)
 		}
 	case <-f.ctx.Done():
 		t.Fatal(f.ctx.Err())
@@ -464,7 +536,7 @@ func TestRegionDisconnect(t *testing.T) {
 			nc, done := f.pipe(t, f.p, nil)
 			select {
 			case err := <-done:
-				if !errors.Is(err, ErrUnauthorized) {
+				if !errors.Is(err, server.ErrUnauthorized) {
 					t.Fatalf("withdrawn Serve = %v", err)
 				}
 			case <-f.ctx.Done():
@@ -479,19 +551,19 @@ func TestRegionDisconnect(t *testing.T) {
 }
 
 type regionUnresponsiveReadStore struct {
-	Store
+	server.Store
 	gate  <-chan struct{}
 	reads atomic.Int32
 }
 
-func (s *regionUnresponsiveReadStore) DeviceByNodeKey(ctx context.Context, k protocol.NodeKey, now time.Time) (Device, error) {
+func (s *regionUnresponsiveReadStore) DeviceByNodeKey(ctx context.Context, k protocol.NodeKey, now time.Time) (server.Device, error) {
 	s.reads.Add(1)
 	d, err := s.Store.DeviceByNodeKey(ctx, k, now)
 	// The external read cannot return while the gate is held, even on cancel.
 	// Release it only after admission ends, so a store timeout cannot end the wait.
 	<-s.gate
 	if ctx.Err() != nil {
-		return Device{}, ctx.Err()
+		return server.Device{}, ctx.Err()
 	}
 	return d, err
 }
@@ -538,12 +610,18 @@ func TestRegionAdmission(t *testing.T) {
 					return
 				}
 				gate := make(chan struct{})
-				st := &directoryStore{Store: f.st}
-				if tc != "cold_first_frame" {
+				st := &regionCountingStore{Store: f.st}
+				if tc != "cold_first_frame" && tc != "nonblocking_frames" {
 					st.release = gate
 				}
 				if tc == "nonblocking_frames" {
-					f.d.st = st
+					// The directory holds the device and the host before any read waits, so
+					// admission needs no read; only the unknown peers below do.
+					f.d = server.NewDirectory(st, server.DirectoryOptions{})
+					f.r.o.Directory = f.d
+					f.warm(t, f.p.NodeKey)
+					f.warm(t, regionNode(f.host))
+					st.setRelease(gate)
 					c, rd := f.client(t, f.device, f.p, nil)
 					requireNoError(t, c.Send(regionPublic(node(114)), regionPacket(f.disco)))
 					regionBarrier(t, f.ctx, c, rd)
@@ -556,7 +634,7 @@ func TestRegionAdmission(t *testing.T) {
 					close(gate)
 					return
 				}
-				f.d = NewDirectory(st, DirectoryOptions{MissTTL: 37 * time.Millisecond})
+				f.d = server.NewDirectory(st, server.DirectoryOptions{MissTTL: regionTestMissTTL})
 				f.r.o.Directory = f.d
 				if tc == "shared_read_owner_cancels" || tc == "joined_read_waiter_timeout" || tc == "withdrawn_while_waiting" {
 					dial := func(ctx context.Context) (net.Conn, <-chan error, <-chan error) {
@@ -601,7 +679,7 @@ func TestRegionAdmission(t *testing.T) {
 					}
 					if tc == "joined_read_waiter_timeout" {
 						blocked := &regionUnresponsiveReadStore{Store: f.st, gate: gate}
-						f.d = NewDirectory(blocked, DirectoryOptions{})
+						f.d = server.NewDirectory(blocked, server.DirectoryOptions{})
 						f.r.o.Directory = f.d
 						if _, ok := f.d.Lookup(context.Background(), f.p.NodeKey); ok {
 							t.Fatal("cold lookup hit")
@@ -646,7 +724,7 @@ func TestRegionAdmission(t *testing.T) {
 						t.Error("withdrawn device admitted after wait")
 					}
 					requireNoError(t, conn.Close())
-					if err := <-serve; !errors.Is(err, ErrUnauthorized) {
+					if err := <-serve; !errors.Is(err, server.ErrUnauthorized) {
 						t.Errorf("withdrawn Serve = %v, want unauthorized", err)
 					}
 					if got := st.count(); got != 1 {
@@ -717,7 +795,7 @@ func TestRegionAdmission(t *testing.T) {
 				if elapsed != 2*time.Second {
 					t.Fatalf("admission wait = %v, want 2s independent of MissTTL", elapsed)
 				}
-				t.Logf("admission wait = %v; directory MissTTL = %v", elapsed, f.d.o.MissTTL)
+				t.Logf("admission wait = %v; directory MissTTL = %v", elapsed, regionTestMissTTL)
 				if done != nil {
 					if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
 						t.Fatalf("Serve error = %v, want deadline exceeded", err)
@@ -837,7 +915,7 @@ func TestRegionLocalConnectionBytes(t *testing.T) {
 		advance func(d time.Duration)
 	}
 	newExpiring := func(t *testing.T, perPairBytes int) *expiring {
-		f := newRegionFixtureWith(t, Options{Presence: time.Hour})
+		f := newRegionFixtureWith(t, server.Options{PresenceTTL: time.Hour})
 		start := time.Now().Add(59*time.Minute + 30*time.Second)
 		e := &expiring{f: f, now: new(atomic.Int64)}
 		e.now.Store(start.UnixNano())
@@ -983,7 +1061,7 @@ func TestForwarderRegistration(t *testing.T) {
 	}
 	f.r.AddForwarder(hk, forwarder)
 	observer := key.NewNode()
-	requireNoError(t, f.st.PutHost(f.ctx, HostEntry{Label: "observer", NodeKey: regionNode(observer), DiscoKey: disco(94), PresenceExpires: time.Now().Add(time.Hour)}, time.Now()))
+	requireNoError(t, f.st.PutHost(f.ctx, server.HostEntry{Label: "observer", NodeKey: regionNode(observer), DiscoKey: disco(94), PresenceExpires: time.Now().Add(time.Hour)}, time.Now()))
 	f.warm(t, regionNode(observer))
 	_, received := f.localKey(t, observer)
 	requireNoError(t, f.r.Deliver(f.p.NodeKey, hk, payload))

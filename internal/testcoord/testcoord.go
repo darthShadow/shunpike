@@ -21,6 +21,7 @@ import (
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/coordination/server"
+	"github.com/darthShadow/shunpike/coordination/signaling"
 )
 
 // Header carries a principal signed by Sign.
@@ -73,7 +74,7 @@ func verify(secret []byte, value string) (server.Principal, bool) {
 type handler struct {
 	secret   []byte
 	srv      *server.Server
-	region   *server.Region
+	region   *signaling.Region
 	accepted func(server.Principal, net.Conn) net.Conn
 }
 
@@ -92,7 +93,7 @@ func WithAccepted(f func(p server.Principal, c net.Conn) net.Conn) Option {
 // New returns a handler for POST /registration, GET /netmap and the WebSocket
 // GET /signal. Each route refuses a request without a valid signed principal
 // with 401, and a principal the server does not authorize the same way.
-func New(s *server.Server, r *server.Region, secret []byte, opts ...Option) http.Handler {
+func New(s *server.Server, r *signaling.Region, secret []byte, opts ...Option) http.Handler {
 	h := &handler{secret: secret, srv: s, region: r}
 	for _, o := range opts {
 		o(h)
