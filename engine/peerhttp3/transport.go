@@ -1,4 +1,4 @@
-package n4
+package peerhttp3
 
 import (
 	"context"
@@ -140,7 +140,7 @@ func (t *Transport) roundTrip(r *http.Request, host string, k protocol.NodeKey, 
 				return nil, &dialError{err}
 			}
 			if err := t.Engine.TrackConnection(c); err != nil {
-				_ = c.CloseWithError(0x100, "no peer lease")
+				_ = c.CloseWithError(closeNoError, "no peer lease")
 				return nil, err
 			}
 			return c, nil

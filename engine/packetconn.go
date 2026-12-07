@@ -16,22 +16,33 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
+const (
+	// maxDatagram is the largest UDP datagram.
+	maxDatagram = 1<<16 - 1
+	// sendHeadroom is the room, in bytes, magicsock needs ahead of a datagram it
+	// sends, for the Geneve header of a direct send.
+	sendHeadroom = 8
+	// receiveSlabBytes is the space one receive batch has for its datagrams.
+	receiveSlabBytes = 2 * maxDatagram
+)
+
 // DirectPacketLimit is 1500 minus the IPv6 (40) and UDP (8) headers.
 // IPv4 permits 1472, but pinned quic-go caps packets at this common limit.
 // Magicsock strips our eight bytes of headroom on direct UDP sends.
 const DirectPacketLimit = 1452
 
 // Counters are cumulative from socket creation, including establishment.
-// DERP includes both received media packets and successful media sends, even
+// Relayed includes both received media packets and successful media sends, even
 // when the relay drops those sends before delivery. Disco frames are excluded.
+// The JSON tags keep the names the fields had before they were renamed.
 type Counters struct {
-	UDP4     uint64 `json:"udp4"`
-	UDP6     uint64 `json:"udp6"`
-	DERP     uint64 `json:"derp"`
-	DERPSent uint64 `json:"derp_sent"`
+	UDP4        uint64 `json:"udp4"`
+	UDP6        uint64 `json:"udp6"`
+	Relayed     uint64 `json:"derp"`
+	RelayedSent uint64 `json:"derp_sent"`
 
-	LazyDrops uint64 `json:"lazy_drops"`
-	DERPDrops uint64 `json:"derp_drops"`
+	UnknownSourceDrops uint64 `json:"lazy_drops"`
+	RelayedDrops       uint64 `json:"derp_drops"`
 
 	GSOEnabled           bool    `json:"gso_enabled"`
 	BindSends            uint64  `json:"bind_sends"`
@@ -135,7 +146,7 @@ func newNamedPacketConn(b conn.Bind, fns []conn.ReceiveFunc, names []string, all
 // from kinds at the same index.
 func startPacketConn(b conn.Bind, fns []conn.ReceiveFunc, kinds []receiveKind, allow func(protocol.NodeKey) bool) *packetConn {
 	p := &packetConn{bind: b, relayedDataAllowed: allow, peers: map[key.NodePublic]conn.Endpoint{}, reverse: map[conn.Endpoint]net.Addr{}, queue: make(chan *incomingBatch), readErrors: make(chan error, 1), closed: make(chan struct{}), wake: make(chan struct{})}
-	p.pool.New = func() any { b := make([]byte, 65535+8); return &b }
+	p.pool.New = func() any { b := make([]byte, maxDatagram+sendHeadroom); return &b }
 	for i, fn := range fns {
 		p.workers.Add(1)
 		go p.receive(kinds[i], fn)
@@ -150,7 +161,7 @@ func (p *packetConn) receive(kind receiveKind, fn conn.ReceiveFunc) {
 	// separate release handshake, including when other workers interleave.
 	var ring [2]incomingBatch
 	for i := range ring {
-		ring[i] = incomingBatch{slab: make([]byte, 2*(1<<16-1)), packets: make([]conn.ReceivedPacket, p.bind.BatchSize()), addresses: make([]net.Addr, p.bind.BatchSize())}
+		ring[i] = incomingBatch{slab: make([]byte, receiveSlabBytes), packets: make([]conn.ReceivedPacket, p.bind.BatchSize()), addresses: make([]net.Addr, p.bind.BatchSize())}
 	}
 	next := 0
 	for {
@@ -182,16 +193,16 @@ func (p *packetConn) receive(kind receiveKind, fn conn.ReceiveFunc) {
 			case receiveUDP6:
 				p.counts.UDP6++
 			case receiveDERP:
-				p.counts.DERP++
+				p.counts.Relayed++
 			}
 			addr, known := p.reverse[packet.Endpoint]
 			drop := false
 			if !known {
-				p.counts.LazyDrops++
+				p.counts.UnknownSourceDrops++
 				drop = true
 			}
 			if kind == receiveDERP && (p.relayedDataAllowed == nil || !p.relayedDataAllowed(addrKey(addr))) {
-				p.counts.DERPDrops++
+				p.counts.RelayedDrops++
 				drop = true
 			}
 			if !drop {
@@ -245,8 +256,8 @@ func (p *packetConn) Counters() Counters {
 		counts.MeanDatagramsPerReceiveBatch = float64(p.receiveDatagrams) / float64(counts.ReceiveBatches)
 	}
 	if sender, ok := p.bind.(interface{ DERPDataSent() int64 }); ok {
-		counts.DERPSent = uint64(sender.DERPDataSent())
-		counts.DERP += counts.DERPSent
+		counts.RelayedSent = uint64(sender.DERPDataSent())
+		counts.Relayed += counts.RelayedSent
 	}
 	return counts
 }
@@ -339,12 +350,12 @@ func (p *packetConn) writeTo(b []byte, addr net.Addr) (int, error) {
 	}
 	buf := p.pool.Get().(*[]byte)
 	defer p.pool.Put(buf)
-	copy((*buf)[8:], b)
+	copy((*buf)[sendHeadroom:], b)
 	p.mu.Lock()
 	p.counts.BindSends++
 	p.counts.SendDatagrams++
 	p.mu.Unlock()
-	err := p.bind.Send([][]byte{(*buf)[:len(b)+8]}, ep, 8)
+	err := p.bind.Send([][]byte{(*buf)[:len(b)+sendHeadroom]}, ep, sendHeadroom)
 	// These are the pinned implementation's unexported loss-like refusals.
 	if err != nil && (err.Error() == "magicsock: network down" || err.Error() == "no UDP or DERP addr" || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)) {
 		err = nil
@@ -405,8 +416,8 @@ func (p *packetConn) writeSegments(b []byte, addr net.Addr, size int) (int, erro
 		n := min(size, len(b)-offset)
 		buf := p.pool.Get().(*[]byte)
 		borrowed = append(borrowed, buf)
-		copy((*buf)[8:], b[offset:offset+n])
-		buffers = append(buffers, (*buf)[:n+8])
+		copy((*buf)[sendHeadroom:], b[offset:offset+n])
+		buffers = append(buffers, (*buf)[:n+sendHeadroom])
 		if len(b) == 0 {
 			break
 		}
@@ -415,7 +426,7 @@ func (p *packetConn) writeSegments(b []byte, addr net.Addr, size int) (int, erro
 	p.counts.BindSends++
 	p.counts.SendDatagrams += uint64(len(buffers))
 	p.mu.Unlock()
-	err := p.bind.Send(buffers, ep, 8)
+	err := p.bind.Send(buffers, ep, sendHeadroom)
 	// These are the pinned implementation's unexported loss-like refusals.
 	if err != nil && (err.Error() == "magicsock: network down" || err.Error() == "no UDP or DERP addr" || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)) {
 		err = nil

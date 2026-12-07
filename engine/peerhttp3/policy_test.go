@@ -1,4 +1,4 @@
-package n4
+package peerhttp3
 
 import (
 	"testing"
@@ -73,7 +73,7 @@ func TestPolicyValidate(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			p := DefaultServerPolicy()
-			p.InitialStreamWindow, p.StreamWindow = row.initial, row.maximum
+			p.InitialStreamReceiveWindow, p.MaxStreamReceiveWindow = row.initial, row.maximum
 			if err := p.Validate(); (err == nil) != row.valid {
 				t.Fatalf("Validate() = %v, valid=%v", err, row.valid)
 			}
@@ -84,7 +84,7 @@ func TestPolicyValidate(t *testing.T) {
 func TestReceiveWindowsFromPolicy(t *testing.T) {
 	for _, row := range []struct{ initial, maximum uint64 }{{4 << 20, 128 << 20}, {0, 0}} {
 		p := DefaultServerPolicy()
-		p.InitialStreamWindow, p.StreamWindow = row.initial, row.maximum
+		p.InitialStreamReceiveWindow, p.MaxStreamReceiveWindow = row.initial, row.maximum
 		c := p.QUICConfig()
 		if c.InitialStreamReceiveWindow != row.initial || c.MaxStreamReceiveWindow != row.maximum || c.InitialConnectionReceiveWindow != row.initial*3/2 || c.MaxConnectionReceiveWindow != row.maximum*3/2 {
 			t.Fatalf("windows for %d/%d: %+v", row.initial, row.maximum, c)

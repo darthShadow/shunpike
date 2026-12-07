@@ -15,10 +15,10 @@ import (
 	"tailscale.com/tailcfg"
 )
 
-// CheckNAT uses only the supplied host:port STUN servers. It returns an error
+// ProbeNAT uses only the supplied host:port STUN servers. It returns an error
 // for invalid server addresses, failure to start, or an ended context. Missing
 // STUN responses leave false or unknown fields. A nil log discards diagnostics.
-func CheckNAT(ctx context.Context, log *slog.Logger, stunServers []string) (NATReport, error) {
+func ProbeNAT(ctx context.Context, log *slog.Logger, stunServers []string) (NATReport, error) {
 	netns.SetEnabled(false)
 	if err := ctx.Err(); err != nil {
 		return NATReport{}, err
@@ -43,15 +43,15 @@ func CheckNAT(ctx context.Context, log *slog.Logger, stunServers []string) (NATR
 		return NATReport{}, fmt.Errorf("probe STUN: %w", err)
 	}
 	report := NATReport{
-		UDP:      result.UDP,
-		IPv4:     result.IPv4,
-		IPv6:     result.IPv6,
-		GlobalV4: result.GlobalV4,
-		GlobalV6: result.GlobalV6,
-		IPv4Sent: result.IPv4CanSend,
-		IPv6Sent: result.IPv6CanSend,
-		HaveV4:   state.HaveV4,
-		HaveV6:   state.HaveV6,
+		UDP:            result.UDP,
+		IPv4Reply:      result.IPv4,
+		IPv6Reply:      result.IPv6,
+		GlobalIPv4:     result.GlobalV4,
+		GlobalIPv6:     result.GlobalV6,
+		IPv4Probed:     result.IPv4CanSend,
+		IPv6Probed:     result.IPv6CanSend,
+		HasIPv4Address: state.HaveV4,
+		HasIPv6Address: state.HaveV6,
 	}
 	if varies, ok := result.MappingVariesByDestIP.Get(); ok {
 		report.MappingVariesByDest = TriNo

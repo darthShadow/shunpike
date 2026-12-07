@@ -31,7 +31,7 @@ const (
 	SourcePortMapped
 	// SourceSTUNLocalPort is a STUN-observed IPv4 address paired with the local fixed port.
 	SourceSTUNLocalPort
-	// SourceAdvertised is an address configured through SetStaticEndpoints.
+	// SourceAdvertised is an address configured through SetAdvertisedEndpoints.
 	SourceAdvertised
 )
 

@@ -1,4 +1,4 @@
-package n4
+package peerhttp3
 
 import (
 	"bytes"

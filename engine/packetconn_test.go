@@ -256,7 +256,7 @@ func TestPacketConnFiltersEmptyEntries(t *testing.T) {
 			t.Fatalf("read %d=%q from %v error=%v, want %q from %v", i, buf[:n], from, err, data, Addr{Key: nodeKey(peer)})
 		}
 	}
-	if c := p.Counters(); c.UDP4 != 3 || c.LazyDrops != 0 {
+	if c := p.Counters(); c.UDP4 != 3 || c.UnknownSourceDrops != 0 {
 		t.Errorf("counters=%+v, want 3 UDP datagrams and no lazy drops for blank slots", c)
 	}
 }
@@ -421,7 +421,7 @@ func TestReceiveFunctionsClassifiedByName(t *testing.T) {
 		close(ready)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		poll(t, ctx, func() bool { c := p.Counters(); return c.UDP4+c.UDP6+c.DERP == 1 })
+		poll(t, ctx, func() bool { c := p.Counters(); return c.UDP4+c.UDP6+c.Relayed == 1 })
 		return p
 	}
 	for _, tc := range []struct {
@@ -436,11 +436,11 @@ func TestReceiveFunctionsClassifiedByName(t *testing.T) {
 			if tc.gated {
 				wantDrops = 1
 			}
-			if c.DERPDrops != wantDrops {
-				t.Errorf("%s: DERPDrops=%d, want %d", where, c.DERPDrops, wantDrops)
+			if c.RelayedDrops != wantDrops {
+				t.Errorf("%s: RelayedDrops=%d, want %d", where, c.RelayedDrops, wantDrops)
 			}
-			if gotDERP := c.DERP == 1; gotDERP != tc.gated {
-				t.Errorf("%s: DERP counter=%d, UDP4=%d, UDP6=%d", where, c.DERP, c.UDP4, c.UDP6)
+			if gotRelayed := c.Relayed == 1; gotRelayed != tc.gated {
+				t.Errorf("%s: Relayed counter=%d, UDP4=%d, UDP6=%d", where, c.Relayed, c.UDP4, c.UDP6)
 			}
 			if tc.gated {
 				_ = p.SetReadDeadline(time.Now().Add(-time.Second))

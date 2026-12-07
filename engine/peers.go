@@ -4,12 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
-	"net/url"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/tailscale/wireguard-go/conn"
@@ -27,99 +24,6 @@ type Peer struct {
 	HomeRegion   int
 	Expires      time.Time
 	Confirmation *protocol.Confirmation
-}
-
-func validateRegions(rs []protocol.Region) error {
-	seen := map[int]bool{}
-	for _, r := range rs {
-		if r.ID < 0 || seen[r.ID] {
-			return errors.New("regions require unique nonnegative IDs")
-		}
-		seen[r.ID] = true
-		if err := secureURL(r.URL); err != nil {
-			return fmt.Errorf("region %d: %w", r.ID, err)
-		}
-	}
-	return nil
-}
-
-// regionIDLocked reserves 1..len(STUNServers) for STUN. Protocol IDs use
-// sequential IDs above that range, including protocol region zero.
-func (e *Engine) regionIDLocked(id int) tailcfg.DERPRegionID {
-	if internal, ok := e.regionIDs[id]; ok {
-		return internal
-	}
-	internal := tailcfg.DERPRegionID(len(e.config.STUNServers) + len(e.regionIDs) + 1)
-	e.regionIDs[id] = internal
-	return internal
-}
-
-// SetRegions atomically replaces listed HTTPS signaling regions. A missing home
-// region is synthesized for Signaling.Dial. Closed engines return net.ErrClosed.
-func (e *Engine) SetRegions(rs []protocol.Region) error {
-	if err := validateRegions(rs); err != nil {
-		return err
-	}
-	e.applyMu.Lock()
-	defer e.applyMu.Unlock()
-	dm := &tailcfg.DERPMap{OmitDefaultRegions: true, Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{}}
-	if len(e.config.STUNServers) > 0 {
-		var err error
-		dm, err = stunMap(e.config.STUNServers)
-		if err != nil {
-			return err
-		}
-		dm.OmitDefaultRegions = true
-	}
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return net.ErrClosed
-	}
-	e.regions = slices.Clone(rs)
-	all := slices.Clone(rs)
-	if s := e.config.Signaling; s != nil {
-		found := false
-		for _, r := range all {
-			if r.ID == s.RegionID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			all = append(all, protocol.Region{ID: s.RegionID, Code: "signaling"})
-		}
-	}
-	for _, r := range all {
-		id := e.regionIDLocked(r.ID)
-		host := "signaling.invalid"
-		port := 443
-		path := ""
-		if r.URL != "" {
-			u, _ := url.Parse(r.URL)
-			host = u.Hostname()
-			path = u.RequestURI()
-			if u.Port() != "" {
-				port, _ = strconv.Atoi(u.Port())
-			}
-		}
-		n := &tailcfg.DERPNode{Name: strconv.Itoa(int(id)) + "a", RegionID: id, HostName: host, DERPPort: port, STUNPort: -1}
-		// Include the full URL in the definition so a path-only replacement
-		// also reconnects the region; the dial hook supplies the exact URL.
-		dm.Regions[id] = &tailcfg.DERPRegion{RegionID: id, RegionCode: r.Code, RegionName: r.URL + path, Nodes: []*tailcfg.DERPNode{n}}
-	}
-	var home tailcfg.DERPRegionID
-	if s := e.config.Signaling; s != nil {
-		home = e.regionIDLocked(s.RegionID)
-	}
-	e.mu.Unlock()
-	if e.magic != nil {
-		e.magic.SetDERPMap(dm)
-		if home != 0 {
-			e.magic.ForceSetNearestDERP(home)
-		}
-	}
-	return nil
 }
 
 func syntheticNode(k key.NodePublic) *tailcfg.Node {
@@ -171,8 +75,8 @@ func (e *Engine) SetPeers(ps []Peer) error {
 }
 
 func (e *Engine) applyPeersLocked(next map[key.NodePublic]Peer, now time.Time) error {
-	// An ended packet window admits no peer, whatever the caller passes.
-	if !e.windowOpen() {
+	// An ended packet permission admits no peer, whatever the caller passes.
+	if !e.packetPermitOpen() {
 		next = map[key.NodePublic]Peer{}
 	}
 	e.mu.Lock()
@@ -276,7 +180,7 @@ func (e *Engine) IsPeer(k protocol.NodeKey) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	p, ok := e.peerConfig[nodePublic(k)]
-	return ok && !e.closed && time.Now().Before(p.Expires) && e.windowOpen()
+	return ok && !e.closed && time.Now().Before(p.Expires) && e.packetPermitOpen()
 }
 
 func (e *Engine) expiryLoop() {
@@ -284,9 +188,9 @@ func (e *Engine) expiryLoop() {
 	defer timer.Stop()
 	timer.Stop()
 	for {
-		until, open := e.window()
+		until, open := e.packetPermit()
 		if !open {
-			// The packet window has ended: with no peer in its map magicsock
+			// The packet permission has ended: with no peer in its map magicsock
 			// sends and accepts no discovery, and later peer updates install none.
 			e.Expire()
 			<-e.ctx.Done()

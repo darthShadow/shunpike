@@ -295,7 +295,7 @@ func TestStaticEndpointsReachRegistration(t *testing.T) {
 		return slices.Contains(r.Endpoints, ep)
 	}
 	static := netip.MustParseAddrPort("203.0.113.9:50000")
-	if err := e.SetStaticEndpoints([]netip.AddrPort{static}); err != nil {
+	if err := e.SetAdvertisedEndpoints([]netip.AddrPort{static}); err != nil {
 		t.Fatal(err)
 	}
 	if !holdsWithin(5*time.Second, func() bool { return registered(static) }) {
@@ -309,8 +309,8 @@ func TestStaticEndpointsReachRegistration(t *testing.T) {
 		// One bad entry refuses the whole list, valid entries included.
 		{other, netip.MustParseAddrPort("0.0.0.0:5")},
 	} {
-		if err := e.SetStaticEndpoints(refused); !errors.Is(err, protocol.ErrInvalid) {
-			t.Fatalf("SetStaticEndpoints(%v) error=%v, want protocol.ErrInvalid", refused, err)
+		if err := e.SetAdvertisedEndpoints(refused); !errors.Is(err, protocol.ErrInvalid) {
+			t.Fatalf("SetAdvertisedEndpoints(%v) error=%v, want protocol.ErrInvalid", refused, err)
 		}
 		if !registered(static) {
 			t.Fatalf("refused list %v removed %v from Registration", refused, static)
@@ -321,7 +321,7 @@ func TestStaticEndpointsReachRegistration(t *testing.T) {
 			}
 		}
 	}
-	if err := e.SetStaticEndpoints(nil); err != nil {
+	if err := e.SetAdvertisedEndpoints(nil); err != nil {
 		t.Fatal(err)
 	}
 	if !holdsWithin(5*time.Second, func() bool { return !registered(static) }) {
@@ -330,12 +330,12 @@ func TestStaticEndpointsReachRegistration(t *testing.T) {
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.SetStaticEndpoints([]netip.AddrPort{static}); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("SetStaticEndpoints after Close error=%v, want net.ErrClosed", err)
+	if err := e.SetAdvertisedEndpoints([]netip.AddrPort{static}); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("SetAdvertisedEndpoints after Close error=%v, want net.ErrClosed", err)
 	}
 	// A closed engine answers net.ErrClosed for an invalid list too.
-	if err := e.SetStaticEndpoints([]netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:5")}); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("SetStaticEndpoints with an invalid entry after Close error=%v, want net.ErrClosed", err)
+	if err := e.SetAdvertisedEndpoints([]netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:5")}); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("SetAdvertisedEndpoints with an invalid entry after Close error=%v, want net.ErrClosed", err)
 	}
 }
 
@@ -480,8 +480,8 @@ func TestRelayedDataGatePerPeer(t *testing.T) {
 	if _, err := a.ping(ctx, nodePublic(denied.PublicKey())); err != nil {
 		t.Fatal(err)
 	}
-	if a.DERPDataSuppressed() != 1 {
-		t.Fatalf("suppressed=%d, want 1", a.DERPDataSuppressed())
+	if a.RelayedDataSuppressed() != 1 {
+		t.Fatalf("suppressed=%d, want 1", a.RelayedDataSuppressed())
 	}
 	_ = denied.PacketConn().SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 	if _, _, err := denied.PacketConn().ReadFrom(make([]byte, 1452)); !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
@@ -490,7 +490,7 @@ func TestRelayedDataGatePerPeer(t *testing.T) {
 	if _, err := denied.PacketConn().WriteTo(make([]byte, 1200), Addr{Key: a.PublicKey()}); err != nil {
 		t.Fatal(err)
 	}
-	poll(t, ctx, func() bool { return a.Counters().DERPDrops == 1 })
+	poll(t, ctx, func() bool { return a.Counters().RelayedDrops == 1 })
 	if a.Counters().ReceiveBatches != 0 {
 		t.Fatal("denied inbound DERP data was admitted")
 	}

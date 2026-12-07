@@ -1,4 +1,4 @@
-// Command n4peer runs a server or a timed client over a static peer graph.
+// Command peerhttp3 runs a server or a timed client over a static peer graph.
 package main
 
 import (
@@ -30,7 +30,7 @@ import (
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/engine"
-	"github.com/darthShadow/shunpike/engine/n4"
+	"github.com/darthShadow/shunpike/engine/peerhttp3"
 )
 
 type identity struct {
@@ -87,16 +87,16 @@ func run(ctx context.Context, o options) error {
 	if (o.role != "server" && o.role != "client") || (o.mode != "throughput" && o.mode != "range") || o.port > 65535 || o.timeout <= 0 || o.duration < 0 || o.warmup < 0 || o.waitDirect < 0 || o.bytes <= 0 || o.warmupBytes < 0 {
 		return errors.New("invalid role, mode, port, duration or byte count")
 	}
-	p := n4.DefaultClientPolicy()
+	p := peerhttp3.DefaultClientPolicy()
 	if o.role == "server" {
-		p = n4.DefaultServerPolicy()
+		p = peerhttp3.DefaultServerPolicy()
 	} else {
-		p.StreamWindow = o.window
+		p.MaxStreamReceiveWindow = o.window
 		if o.window == 0 {
-			p.InitialStreamWindow = 0
+			p.InitialStreamReceiveWindow = 0
 		}
 	}
-	p.Loss = n4.LossProfile(o.loss)
+	p.Loss = peerhttp3.LossProfile(o.loss)
 	if err := p.Validate(); err != nil {
 		return err
 	}
@@ -171,7 +171,7 @@ func run(ctx context.Context, o options) error {
 		if err != nil {
 			return err
 		}
-		s := n4.NewServer(e, tc, p, h)
+		s := peerhttp3.NewServer(e, tc, p, h)
 		done := context.AfterFunc(ctx, func() { _ = s.Close() })
 		defer done()
 		err = s.Serve(e.PacketConn())
@@ -198,7 +198,7 @@ func run(ctx context.Context, o options) error {
 		defer stop()
 		tick := time.NewTicker(10 * time.Millisecond)
 		defer tick.Stop()
-		for e.Path(peer.NodeKey).Class != "direct" {
+		for e.Path(peer.NodeKey).Class != engine.PathDirect {
 			select {
 			case <-wait.Done():
 				return wait.Err()
@@ -206,7 +206,7 @@ func run(ctx context.Context, o options) error {
 			}
 		}
 	}
-	tr := &n4.Transport{Engine: e, Policy: p, Resolve: func(host string) (protocol.NodeKey, string, bool) {
+	tr := &peerhttp3.Transport{Engine: e, Policy: p, Resolve: func(host string) (protocol.NodeKey, string, bool) {
 		return peer.NodeKey, peer.Pin, host == "peer.invalid"
 	}}
 	defer func() { _ = tr.Close() }()

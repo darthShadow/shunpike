@@ -11,7 +11,7 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
-// SetStaticEndpoints replaces the explicitly configured endpoints the engine
+// SetAdvertisedEndpoints replaces the explicitly configured endpoints the engine
 // adds to its registration, for a host that announces addresses it cannot
 // discover itself, such as a forwarded port. It copies endpoints and refuses
 // the whole list, with an error wrapping protocol.ErrInvalid, when any entry
@@ -23,7 +23,7 @@ import (
 //
 // The update is asynchronous: the new list reaches Registration after the next
 // endpoint refresh, and the first registration after a start may lack the list.
-func (e *Engine) SetStaticEndpoints(endpoints []netip.AddrPort) error {
+func (e *Engine) SetAdvertisedEndpoints(endpoints []netip.AddrPort) error {
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
 	e.mu.RLock()
@@ -35,7 +35,7 @@ func (e *Engine) SetStaticEndpoints(endpoints []netip.AddrPort) error {
 		return net.ErrClosed
 	}
 	for _, endpoint := range endpoints {
-		if !validStaticEndpoint(endpoint) {
+		if !protocol.ValidEndpoint(endpoint) {
 			return fmt.Errorf("%w: static endpoint %v is not a unicast address with a port", protocol.ErrInvalid, endpoint)
 		}
 	}
@@ -47,12 +47,4 @@ func (e *Engine) SetStaticEndpoints(endpoints []netip.AddrPort) error {
 	}
 	e.magic.SetStaticEndpoints(view)
 	return nil
-}
-
-// validStaticEndpoint applies the wire rule for registration endpoints,
-// protocol's validEndpoint: valid, nonzero port, and after unmapping neither
-// unspecified nor multicast.
-func validStaticEndpoint(endpoint netip.AddrPort) bool {
-	addr := endpoint.Addr().Unmap()
-	return endpoint.IsValid() && endpoint.Port() != 0 && !addr.IsUnspecified() && !addr.IsMulticast()
 }

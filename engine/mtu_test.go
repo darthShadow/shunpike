@@ -111,7 +111,7 @@ func TestAdapterPathMTUDiscovery(t *testing.T) {
 			afterRefusal := 0
 			for {
 				refusedBeforeRequest := ap.refused.Load()
-				req, err := http.NewRequestWithContext(ctx, "GET", "https://n4.invalid/fixture", nil)
+				req, err := http.NewRequestWithContext(ctx, "GET", "https://peerhttp3.invalid/fixture", nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -148,7 +148,7 @@ func TestAdapterPathMTUDiscovery(t *testing.T) {
 	}
 }
 
-// The test uses the measured transport settings directly, without importing n4.
+// The test uses the measured transport settings directly, without importing peerhttp3.
 func testQUICConfig(client bool) *quic.Config {
 	c := &quic.Config{CongestionControl: quic.CongestionControlBBRv3, BBRNoLowerBounds: true, BBRLossThresholdPercent: 5, PMTUBlackHoleDetection: true, ScaledStreamGapLimit: true, ACKDecimation: client, InitialPacketSize: 1200, HandshakeIdleTimeout: 20 * time.Second}
 	if client {

@@ -51,7 +51,7 @@ type LiveConfirmation struct {
 
 // LiveConfirmations returns every direct confirmation that is live now, in no
 // particular order and with no count limit; Registration sends at most 64.
-// It returns nil after Close, and while the window has ended.
+// It returns nil after Close, and while the packet permission has ended.
 func (e *Engine) LiveConfirmations() []LiveConfirmation {
 	e.mu.Lock()
 	defer e.mu.Unlock()

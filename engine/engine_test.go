@@ -87,7 +87,7 @@ func TestConfirmationRefreshSendsNoChange(t *testing.T) {
 	for i := range 20 {
 		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641", LatencySeconds: float64(i)})
 		select {
-		case <-e.Changed():
+		case <-e.RegistrationChanged():
 			changes++
 		default:
 		}
@@ -103,7 +103,7 @@ func TestConfirmationEndpointChangeSignals(t *testing.T) {
 	for _, endpoint := range []string{"192.0.2.1:41641", "192.0.2.2:41641"} {
 		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: endpoint})
 		select {
-		case <-e.Changed():
+		case <-e.RegistrationChanged():
 		default:
 			t.Fatal("new endpoint did not signal")
 		}
@@ -131,16 +131,16 @@ func TestEngineChangedCoalesces(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("identity sender blocked")
 	}
-	if cap(e.Changed()) != 1 {
-		t.Fatalf("Changed capacity=%d, want 1", cap(e.Changed()))
+	if cap(e.RegistrationChanged()) != 1 {
+		t.Fatalf("Changed capacity=%d, want 1", cap(e.RegistrationChanged()))
 	}
 	select {
-	case <-e.Changed():
+	case <-e.RegistrationChanged():
 	default:
 		t.Fatal("missing identity change")
 	}
 	select {
-	case <-e.Changed():
+	case <-e.RegistrationChanged():
 		t.Fatal("changes did not coalesce")
 	default:
 	}
@@ -390,12 +390,24 @@ func TestEndpointsAfterClose(t *testing.T) {
 	}
 }
 
-func TestNilRelayedDataPolicyDenies(t *testing.T) {
-	e, _ := confirmationEngine(0)
-	opts := magicsock.Options{Logf: logger.Discard}
-	e.configurePolicy(&opts)
-	if opts.RelayedDataAllowed == nil || opts.RelayedDataAllowed(key.NewNode().Public()) {
-		t.Fatal("nil policy permits relayed data")
+// TestUsableEndpointMagicAddresses pins how usableEndpoint treats the two magic
+// addresses: each is refused by exact address equality, so the same address in
+// IPv4-mapped IPv6 form is not refused.
+func TestUsableEndpointMagicAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint string
+		want     bool
+	}{
+		{"127.3.3.40:1", false},
+		{"127.3.3.41:1", false},
+		{"[::ffff:127.3.3.40]:1", true},
+		{"192.0.2.1:1", true},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			if got := usableEndpoint(netip.MustParseAddrPort(tc.endpoint)); got != tc.want {
+				t.Fatalf("usableEndpoint(%s) = %v, want %v", tc.endpoint, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -171,8 +171,8 @@ func TestRegionOverWebSocket(t *testing.T) {
 			break
 		}
 		select {
-		case <-device.Changed():
-		case <-host.Changed():
+		case <-device.RegistrationChanged():
+		case <-host.RegistrationChanged():
 		case <-ctx.Done():
 			t.Fatal("engine discovery did not complete")
 		}

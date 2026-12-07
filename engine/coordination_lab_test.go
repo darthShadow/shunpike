@@ -392,7 +392,7 @@ func (l *lab) hostLoop(ctx context.Context, e *engine.Engine, ready chan struct{
 		select {
 		case <-ctx.Done():
 			return
-		case <-e.Changed():
+		case <-e.RegistrationChanged():
 			publish()
 		case <-l.cur.Load().dir.Changed():
 			feed()

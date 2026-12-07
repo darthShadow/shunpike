@@ -1,5 +1,3 @@
-// Package engine provides local socket capabilities and explicit network probes.
-// Every probe disables Tailscale network namespace binding for the process.
 package engine
 
 import "net/netip"
@@ -33,7 +31,7 @@ type BufferReport struct {
 // CapabilityReport describes local facilities without sending network traffic.
 // Platform is runtime.GOOS.
 // ReceiveBuffer and SendBuffer describe the IPv4 socket; feature support covers
-// IPv4 and IPv6 when IPv6 is available. BBRSender names the default QUIC sender.
+// IPv4 and IPv6 when IPv6 is available. BBRSender names the sender a BBRv3 configuration selects.
 type CapabilityReport struct {
 	Platform      string
 	GSO           Support
@@ -59,21 +57,23 @@ const (
 // NATReport records STUN observations. Unobserved addresses are zero.
 // MappingVariesByDest describes IPv4 mapping variation only.
 type NATReport struct {
-	UDP                 bool
-	IPv4                bool
-	IPv6                bool
-	GlobalV4            netip.AddrPort
-	GlobalV6            netip.AddrPort
+	UDP bool
+	// IPv4Reply and IPv6Reply report whether a STUN round trip completed in that
+	// family.
+	IPv4Reply           bool
+	IPv6Reply           bool
+	GlobalIPv4          netip.AddrPort
+	GlobalIPv6          netip.AddrPort
 	MappingVariesByDest Tri
-	// IPv4Sent and IPv6Sent report netcheck's IPv4CanSend and IPv6CanSend
+	// IPv4Probed and IPv6Probed report netcheck's IPv4CanSend and IPv6CanSend
 	// from the returned report: a probe in that family was sent, or a reply
 	// in it arrived, before netcheck took the report.
-	IPv4Sent bool
-	IPv6Sent bool
-	// HaveV4 and HaveV6 report whether the host had an address in that
-	// family when the check ran (netmon interface state).
-	HaveV4 bool
-	HaveV6 bool
+	IPv4Probed bool
+	IPv6Probed bool
+	// HasIPv4Address and HasIPv6Address report whether the host had an address in
+	// that family when the check ran (netmon interface state).
+	HasIPv4Address bool
+	HasIPv6Address bool
 }
 
 // PortMappingReport records discovered router services without creating a mapping.

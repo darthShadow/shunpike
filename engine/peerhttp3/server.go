@@ -1,4 +1,4 @@
-package n4
+package peerhttp3
 
 import (
 	"context"
@@ -11,6 +11,10 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/engine"
 )
+
+// closeNoError is HTTP/3's H3_NO_ERROR (RFC 9114, section 8.1), the application
+// error code every close from this package carries.
+const closeNoError = quic.ApplicationErrorCode(http3.ErrCodeNoError)
 
 type peerContextKey struct{}
 
@@ -29,16 +33,16 @@ func NewServer(e *engine.Engine, tlsConfig *tls.Config, p Policy, h http.Handler
 	policyErr := p.Validate()
 	return &http3.Server{TLSConfig: tlsConfig, QUICConfig: p.QUICConfig(), ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
 		if policyErr != nil {
-			_ = c.CloseWithError(0x100, "invalid policy")
+			_ = c.CloseWithError(closeNoError, "invalid policy")
 			return ctx
 		}
 		if err := e.TrackConnection(c); err != nil {
-			_ = c.CloseWithError(0x100, "no peer lease")
+			_ = c.CloseWithError(closeNoError, "no peer lease")
 			return ctx
 		}
 		a, ok := c.RemoteAddr().(engine.Addr)
 		if !ok {
-			_ = c.CloseWithError(0x100, "unexpected peer address")
+			_ = c.CloseWithError(closeNoError, "unexpected peer address")
 			return ctx
 		}
 		return context.WithValue(ctx, peerContextKey{}, a.Key)

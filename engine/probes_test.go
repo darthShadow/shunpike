@@ -19,7 +19,7 @@ func TestProbesCanceled(t *testing.T) {
 		run  func() error
 	}{
 		{"ProbeCapabilities", func() error { _, err := ProbeCapabilities(ctx, nil); return err }},
-		{"CheckNAT", func() error { _, err := CheckNAT(ctx, nil, []string{"127.0.0.1:3478"}); return err }},
+		{"ProbeNAT", func() error { _, err := ProbeNAT(ctx, nil, []string{"127.0.0.1:3478"}); return err }},
 		{"ProbePortMapping", func() error { _, err := ProbePortMapping(ctx, nil); return err }},
 	}
 	for _, tt := range tests {

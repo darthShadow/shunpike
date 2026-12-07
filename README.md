@@ -4,21 +4,21 @@ Shunpike is a Go library that connects peers over a direct UDP path and serves H
 
 ## Status
 
-Shunpike is pre-1.0. The exported Go API and the coordination wire protocol can change in any release before 1.0. It targets direct connections between a media server and its clients, and it builds against forks of quic-go and Tailscale (see [Forks](#forks)).
+Shunpike is pre-1.0. The exported Go API and the coordination wire protocol can change in any release before 1.0. It is a general transport engine for direct connections between a host and its devices, and it builds against forks of quic-go and Tailscale (see [Forks](#forks)). The engine carries QUIC only: it has no TCP client, and HTTP/1.1 runs on each platform's own stack.
 
 ## Goals
 
-On a clean, short path, a transfer over Shunpike should cost as close as possible to a single HTTP/1.1 or HTTP/2 stream over TCP: bytes on the wire, requests, connections and CPU per second of media. On a lossy or long path it should deliver better throughput, startup and seek times than that stream. Judge each change to the engine, `n4` or the forks against both conditions.
+On a clean, short path, a transfer over Shunpike should cost as close as possible to a single HTTP/1.1 or HTTP/2 stream over TCP: bytes on the wire, requests, connections and CPU per second of media. On a lossy or long path it should deliver better throughput, startup and seek times than that stream. Judge each change to the engine, `peerhttp3` or the forks against both conditions.
 
 ## Packages
 
 | Package | What it does |
 |---|---|
-| `engine` | Wraps one Tailscale magicsock bind behind a `net.PacketConn` that quic-go can use. `Engine.SetPeers` replaces the peer graph, `Engine.SetStaticEndpoints` replaces the explicitly configured endpoints the engine registers, `Engine.Ready` waits for direct evidence in both directions, `Engine.Path` reports each peer's path class, and `Engine.Endpoints` lists the registered endpoints with the source that found each. Relayed data stays denied unless `Config.RelayedDataAllowed` permits the peer. |
-| `engine` probes | `ProbeCapabilities` reads local UDP socket facilities and sends no packets. `CheckNAT` observes the NAT through the STUN servers you supply. `ProbePortMapping` discovers UPnP, NAT-PMP and PCP without creating a mapping. Each probe runs only when called and disables Tailscale network namespace binding. |
-| `engine/n4` | Serves and dials HTTP/3 over an engine's packet connection. A server closes connections that have no live peer lease and checks the lease again on every request. A client authenticates the peer by a pinned SPKI SHA-256 digest. `Policy` sets the loss profile and receive credit. |
+| `engine` | Wraps one Tailscale magicsock bind behind a `net.PacketConn` that quic-go can use. `Engine.SetPeers` replaces the peer graph, `Engine.SetAdvertisedEndpoints` replaces the explicitly configured endpoints the engine registers, `Engine.RegistrationChanged` signals a change to the registration, `Engine.Ready` waits for direct evidence in both directions, `Engine.Path` reports each peer's path class, and `Engine.Endpoints` lists the registered endpoints with the source that found each. Relayed data stays denied unless `Config.RelayedDataAllowed` permits the peer. |
+| `engine` probes | `ProbeCapabilities` reads local UDP socket facilities and sends no packets. `ProbeNAT` observes the NAT through the STUN servers you supply. `ProbePortMapping` discovers UPnP, NAT-PMP and PCP without creating a mapping. Each probe runs only when called and disables Tailscale network namespace binding. |
+| `engine/peerhttp3` | Serves and dials HTTP/3 over an engine's packet connection. A server closes connections that have no live peer lease and checks the lease again on every request. A client authenticates the peer by a pinned SPKI SHA-256 digest. `Policy` sets the loss profile and receive credit. |
 | `engine/coordclient` | `Run` keeps an engine registered with a coordination service and follows its netmap. |
-| `engine/cmd/n4peer` | A command that runs an `n4` server or a timed client over a static peer graph. |
+| `engine/cmd/peerhttp3` | A command that runs a `peerhttp3` server or a timed client over a static peer graph. |
 | `coordination/protocol` | The wire types and their validation. It uses only the standard library and reads no environment variables. Documents decode strictly and `NetmapVersion` hashes a canonical encoding. `CheckFrame` decides whether to accept, drop or close each signaling frame. |
 | `coordination/server` | The `Store` interface with an in-memory implementation, a `Server` for enrollment, registration, presence and held netmap requests, and a `Directory` cache. Importing it compiles no Tailscale package. |
 | `coordination/signaling` | A `Region` that serves discovery-only DERP streams for a `Server` and its `Directory`. It is a separate package because it needs the DERP server and Tailscale's key types. |
@@ -39,7 +39,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 - Optional ACK decimation, set with `Config.ACKDecimation`.
 - BBRv3 fixes for paths longer than 100 ms and for receivers that run out of stream credit.
 - Path MTU black-hole recovery, set with `Config.PMTUBlackHoleDetection`. Packet connections that are not UDP sockets can opt in to Don't Fragment and GSO through methods.
-- A stream gap limit that scales with the receive window, set with `Config.ScaledStreamGapLimit`. Both `n4` default policies enable it; an `n4` server admits only peers with a live lease.
+- A stream gap limit that scales with the receive window, set with `Config.ScaledStreamGapLimit`. Both `peerhttp3` default policies enable it; a `peerhttp3` server admits only peers with a live lease.
 - `Conn.ProbeNow`, which sends PING-only probes while a connection is in PTO backoff.
 - A `shunpike_research` build tag that compiles tuning controls and diagnostic counters. Default builds exclude them.
 

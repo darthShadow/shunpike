@@ -324,7 +324,7 @@ func (c *client) registerLoop(ctx context.Context, last protocol.Registration) {
 			return
 		case <-tick.C:
 			due = true
-		case <-c.engine.Changed():
+		case <-c.engine.RegistrationChanged():
 		}
 		if d := time.Duration(c.refresh.Load()); d != interval {
 			interval = d

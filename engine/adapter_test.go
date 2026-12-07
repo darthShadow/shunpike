@@ -33,8 +33,8 @@ func TestPacketConnDropsUnknownSource(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("unknown source was queued instead of dropped")
 	}
-	if c := p.Counters(); c.LazyDrops != 1 {
-		t.Fatalf("LazyDrops=%d, want 1", c.LazyDrops)
+	if c := p.Counters(); c.UnknownSourceDrops != 1 {
+		t.Fatalf("UnknownSourceDrops=%d, want 1", c.UnknownSourceDrops)
 	}
 	_ = p.SetReadDeadline(time.Now().Add(-time.Second))
 	if _, _, err := p.ReadFrom(make([]byte, 64)); !errors.Is(err, os.ErrDeadlineExceeded) {
@@ -70,7 +70,7 @@ func TestReceiveFunctionOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			c := p.Counters()
-			counts := []uint64{c.UDP4, c.UDP6, c.DERP}
+			counts := []uint64{c.UDP4, c.UDP6, c.Relayed}
 			for i, n := range counts {
 				want := uint64(0)
 				if i == kind {

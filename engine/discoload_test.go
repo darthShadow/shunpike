@@ -74,7 +74,7 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/coordination/server"
 	"github.com/darthShadow/shunpike/engine"
-	"github.com/darthShadow/shunpike/engine/n4"
+	"github.com/darthShadow/shunpike/engine/peerhttp3"
 )
 
 var (
@@ -383,7 +383,7 @@ type discoRunInfo struct {
 }
 
 // discoLoadTLS returns a self-signed server configuration and the base64 SHA-256
-// pin of its public key, which n4.Transport checks.
+// pin of its public key, which peerhttp3.Transport checks.
 func discoLoadTLS(t *testing.T) (*tls.Config, string) {
 	t.Helper()
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -684,7 +684,7 @@ func runDiscoLoad(t *testing.T, o discoOpts, dir string) (*discoRunInfo, []disco
 	if o.MediaMbit > 0 {
 		var serverTLS *tls.Config
 		serverTLS, tlsClientPin = discoLoadTLS(t)
-		srv := n4.NewServer(h.e, serverTLS, n4.DefaultServerPolicy(), discoMediaHandler(o.MediaMbit))
+		srv := peerhttp3.NewServer(h.e, serverTLS, peerhttp3.DefaultServerPolicy(), discoMediaHandler(o.MediaMbit))
 		go func() { _ = srv.Serve(h.e.PacketConn()) }()
 		t.Cleanup(func() { _ = srv.Close() })
 	}
@@ -698,7 +698,7 @@ func runDiscoLoad(t *testing.T, o discoOpts, dir string) (*discoRunInfo, []disco
 		if o.MediaMbit <= 0 {
 			return
 		}
-		tr := &n4.Transport{Engine: dev.d.e, Policy: n4.DefaultClientPolicy(), Resolve: func(host string) (protocol.NodeKey, string, bool) {
+		tr := &peerhttp3.Transport{Engine: dev.d.e, Policy: peerhttp3.DefaultClientPolicy(), Resolve: func(host string) (protocol.NodeKey, string, bool) {
 			return h.e.PublicKey(), tlsClientPin, host == "peer.invalid"
 		}}
 		t.Cleanup(func() { _ = tr.Close() })
@@ -804,10 +804,10 @@ func runDiscoLoad(t *testing.T, o discoOpts, dir string) (*discoRunInfo, []disco
 	frames, arrivalCheck, arrivalCounts, lagP99, lagMax := discoMerge(sent, arrived)
 	st := l.cur.Load().region.Stats()
 	info.Drops, info.Closes = st.Drops, st.Closes
-	info.Suppressed = map[string]int64{discoHostName: h.e.DERPDataSuppressed()}
+	info.Suppressed = map[string]int64{discoHostName: h.e.RelayedDataSuppressed()}
 	var dsup int64
 	for _, dev := range devs {
-		dsup += dev.d.e.DERPDataSuppressed()
+		dsup += dev.d.e.RelayedDataSuppressed()
 	}
 	info.Suppressed["devices"] = dsup
 	var ru1 syscall.Rusage

@@ -75,19 +75,19 @@ type Config struct {
 	GSO                bool
 	RelayedDataAllowed func(peer protocol.NodeKey) bool
 	StaticNetwork      bool
-	// Window, when set, returns the instant the engine's permission to exchange
-	// packets with peers ends; a zero or past instant means it has ended. The
-	// engine reads it before each probe, on each pong, confirmation read, peer
-	// update and lease check, and again at the instant it returned, so a later
-	// instant extends the permission. Once it has ended the engine removes every
-	// peer, so magicsock sends and accepts no discovery for them, and it records
-	// no confirmation and installs no later peer until Close. Until the expiry
-	// loop has removed the peers, magicsock can still answer a ping already in
-	// flight: one timer firing and one peer update, or up to one 500 ms probe
-	// round when Window ends without moving its instant. The engine may call
-	// Window while it holds its own locks, so Window must not call the engine.
-	// Nil sets no limit.
-	Window func() time.Time
+	// PacketPermitDeadline, when set, returns the instant the engine's permission
+	// to exchange packets with peers ends; a zero or past instant means it has
+	// ended. The engine reads it before each probe, on each pong, confirmation
+	// read, peer update and lease check, and again at the instant it returned, so
+	// a later instant extends the permission. Once it has ended the engine
+	// removes every peer, so magicsock sends and accepts no discovery for them,
+	// and it records no confirmation and installs no later peer until Close.
+	// Until the expiry loop has removed the peers, magicsock can still answer a
+	// ping already in flight: one timer firing and one peer update, or up to one
+	// 500 ms probe round when PacketPermitDeadline ends without moving its
+	// instant. The engine may call PacketPermitDeadline while it holds its own
+	// locks, so it must not call the engine. Nil sets no limit.
+	PacketPermitDeadline func() time.Time
 }
 
 // Validate refuses an unconfigured key, missing dialer and malformed servers or regions.
@@ -143,7 +143,7 @@ type Engine struct {
 	lastPort        uint16
 	portDriftLogged bool
 	timerWake       func() // observes deadline firings in clock-controlled tests
-	windowEnded     atomic.Bool
+	permitEnded     atomic.Bool
 	once            sync.Once
 	closed          bool
 	closeErr        error
@@ -247,8 +247,9 @@ func (e *Engine) DiscoKey() protocol.DiscoKey {
 // LocalPort returns the actual bound UDP port.
 func (e *Engine) LocalPort() uint16 { return e.magic.LocalPort() }
 
-// Changed returns a capacity-1 coalescing channel for one registration reader.
-func (e *Engine) Changed() <-chan struct{} { return e.endpointChanged }
+// RegistrationChanged returns a capacity-1 coalescing channel for one registration
+// reader. It fires when the registered endpoints or confirmations change.
+func (e *Engine) RegistrationChanged() <-chan struct{} { return e.endpointChanged }
 
 // PacketConn returns the shared packet adapter. Its lifetime ends with Close.
 func (e *Engine) PacketConn() net.PacketConn { return e.packets }
@@ -256,8 +257,8 @@ func (e *Engine) PacketConn() net.PacketConn { return e.packets }
 // Counters returns cumulative adapter statistics without resetting them.
 func (e *Engine) Counters() Counters { return e.packets.Counters() }
 
-// DERPDataSuppressed returns the number of relayed sends denied by policy.
-func (e *Engine) DERPDataSuppressed() int64 { return e.magic.DERPDataSuppressed() }
+// RelayedDataSuppressed returns the number of relayed sends denied by policy.
+func (e *Engine) RelayedDataSuppressed() int64 { return e.magic.DERPDataSuppressed() }
 
 // Close cancels work and releases connections, sockets and monitors exactly once.
 // It returns any socket or monitor close error; repeated calls return that error.
@@ -275,7 +276,7 @@ func (e *Engine) Close() error {
 		e.connections = map[*quic.Conn]key.NodePublic{}
 		e.mu.Unlock()
 		for c := range conns {
-			_ = c.CloseWithError(0x100, "engine closed")
+			_ = c.CloseWithError(closeH3NoError, "engine closed")
 		}
 		if e.packets != nil {
 			e.closeErr = errors.Join(e.closeErr, e.packets.Close())
