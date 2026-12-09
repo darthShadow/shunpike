@@ -1,0 +1,297 @@
+// Package policy holds the rules that decide which path an app should use: the
+// advice order, the network facts, low power, the slow-UDP comparison and the
+// outcome of a failure. It has no clock, engine or lock of its own: the caller
+// serializes access and supplies the time, so every decision replays exactly.
+package policy
+
+import (
+	"errors"
+	"slices"
+	"time"
+)
+
+// Fact is a negative observation about the current network. Only this package
+// reads one; callers see labels.
+type Fact string
+
+// The network facts.
+const (
+	UDPBlocked        Fact = "udp_blocked"
+	UDPSlow           Fact = "udp_slow"
+	DirectUnavailable Fact = "direct_unavailable"
+)
+
+// The reasons advice gives for regular. A reason a caller supplies for a
+// refusal is used as it is.
+const (
+	ReasonLocal           = "local_route"
+	ReasonNoCredential    = "no_credential"
+	ReasonHostUnavailable = "host_unavailable"
+	ReasonLowPower        = "low_power"
+	ReasonPathUnconfirmed = "path_unconfirmed"
+)
+
+// ErrEpoch means a reading started before the current route epoch began.
+var ErrEpoch = errors.New("reading spans a route epoch change")
+
+// Reading is a finished throughput measurement.
+type Reading struct {
+	Kbps     int64
+	Lanes    int
+	Protocol string
+	Started  time.Time // when the measurement began
+	Taken    time.Time // when it was recorded; State sets it
+}
+
+// Inputs is everything Decide reads besides the State.
+type Inputs struct {
+	HostAvailable bool
+	Refused       string // the reason given to a credential refusal; empty when none
+	Credential    bool   // a credential counts for advice
+	Strict        bool
+	Local         bool
+	LowPower      bool
+	PathDirect    bool // the host's path is confirmed direct
+}
+
+// Decision is the advice rules' answer.
+type Decision struct {
+	Direct        bool
+	RequireHTTP11 bool
+	Reason        string // why the answer is regular; empty for direct
+	// Wait is set when Direct holds because the client is strict: the caller
+	// waits for the path before it answers the app.
+	Wait bool
+}
+
+// State is the evidence of one route epoch.
+type State struct {
+	epoch      int64
+	epochSince time.Time
+	facts      map[Fact]time.Time // fact to expiry
+	need       int64              // NeedKbps of the last route opened on this epoch
+	regular    *Reading
+	direct     *Reading
+}
+
+// New returns a State whose epoch is zero and began at now.
+func New(now time.Time) *State {
+	return &State{epochSince: now, facts: map[Fact]time.Time{}}
+}
+
+// Epoch returns the current route epoch.
+func (s *State) Epoch() int64 { return s.epoch }
+
+// SetEpoch makes e the current route epoch. A change drops every fact, reading
+// and need of the old epoch and reports true.
+func (s *State) SetEpoch(e int64, now time.Time) bool {
+	if e == s.epoch {
+		return false
+	}
+	s.epoch, s.epochSince = e, now
+	s.facts = map[Fact]time.Time{}
+	s.need, s.regular, s.direct = 0, nil, nil
+	return true
+}
+
+// Note records f for epoch, which is the epoch the evidence was observed on.
+// Evidence of another epoch writes nothing and Note reports false.
+func (s *State) Note(epoch int64, f Fact, now time.Time) bool {
+	if epoch != s.epoch {
+		return false
+	}
+	var ttl time.Duration
+	switch f {
+	case UDPBlocked:
+		ttl = UDPBlockedExpiry
+	case UDPSlow:
+		ttl = UDPSlowExpiry
+	case DirectUnavailable:
+		ttl = DirectUnavailableCooldown
+	default:
+		return false
+	}
+	s.facts[f] = now.Add(ttl)
+	return true
+}
+
+// Has reports whether f is live at now.
+func (s *State) Has(f Fact, now time.Time) bool {
+	exp, ok := s.facts[f]
+	return ok && now.Before(exp)
+}
+
+// Facts returns the live facts, sorted.
+func (s *State) Facts(now time.Time) []Fact {
+	var out []Fact
+	for f, exp := range s.facts {
+		if now.Before(exp) {
+			out = append(out, f)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// NoteNeed records the need of a plan route opened on this epoch, Regular
+// routes included and one-shot probes not. Low power reads it.
+func (s *State) NoteNeed(kbps int64) { s.need = kbps }
+
+// Record stores r as the latest reading of its class. It refuses a reading
+// that started before the current epoch began.
+func (s *State) Record(direct bool, r Reading, now time.Time) error {
+	if r.Started.Before(s.epochSince) {
+		return ErrEpoch
+	}
+	r.Taken = now
+	if direct {
+		s.direct = &r
+	} else {
+		s.regular = &r
+	}
+	return nil
+}
+
+func fresh(r *Reading, now time.Time) bool {
+	return r != nil && now.Sub(r.Taken) < ReadingTTL
+}
+
+// Regular returns the latest regular reading of this epoch while it is fresh.
+func (s *State) Regular(now time.Time) *Reading {
+	if fresh(s.regular, now) {
+		r := *s.regular
+		return &r
+	}
+	return nil
+}
+
+// Direct returns the latest direct reading of this epoch while it is fresh.
+func (s *State) Direct(now time.Time) *Reading {
+	if fresh(s.direct, now) {
+		r := *s.direct
+		return &r
+	}
+	return nil
+}
+
+// Comparable reports whether the stored pair can be compared: both fresh, from
+// this epoch, one connection each. When it cannot, reason says why.
+func (s *State) Comparable(now time.Time) (ok bool, reason string) {
+	d, r := s.Direct(now), s.Regular(now)
+	switch {
+	case d == nil && r == nil:
+		return false, "no_readings"
+	case d == nil:
+		return false, "no_direct_reading"
+	case r == nil:
+		return false, "no_regular_reading"
+	case d.Lanes != 1 || r.Lanes != 1:
+		return false, "multiple_connections"
+	}
+	return true, ""
+}
+
+// Beats reports whether a regular reading exceeds a direct one by the margin
+// that justifies leaving the direct path.
+func Beats(regular, direct Reading) bool {
+	return regular.Kbps*100 >= direct.Kbps*SlowMarginPct
+}
+
+// Decide applies the advice rules in order. The first four rules end the
+// answer; strict mode ends it next; then low power, the facts and the path.
+func (s *State) Decide(in Inputs, now time.Time) Decision {
+	switch {
+	case in.Local:
+		return Decision{Reason: ReasonLocal}
+	case !in.HostAvailable:
+		return Decision{Reason: ReasonHostUnavailable}
+	case in.Refused != "":
+		return Decision{Reason: in.Refused}
+	case !in.Credential:
+		return Decision{Reason: ReasonNoCredential}
+	}
+	if in.Strict {
+		return Decision{Direct: true, Wait: true}
+	}
+	if in.LowPower {
+		r := s.Regular(now)
+		if r == nil || s.need <= 0 || r.Kbps >= s.need {
+			return Decision{RequireHTTP11: true, Reason: ReasonLowPower}
+		}
+		// The regular path is known to be too slow for the last route: the
+		// remaining rules decide.
+	}
+	for _, f := range []Fact{UDPBlocked, UDPSlow} {
+		if s.Has(f, now) {
+			return Decision{RequireHTTP11: true, Reason: string(f)}
+		}
+	}
+	if s.Has(DirectUnavailable, now) {
+		return Decision{Reason: string(DirectUnavailable)}
+	}
+	if in.PathDirect {
+		return Decision{Direct: true}
+	}
+	return Decision{Reason: ReasonPathUnconfirmed}
+}
+
+// Site is where a direct route failed.
+type Site int
+
+// The failure sites.
+const (
+	// SiteOpen is a route opened with no confirmed path.
+	SiteOpen Site = iota + 1
+	// SiteRead is a path lost while reads were open.
+	SiteRead
+	// SiteMisdirected is an upstream 421.
+	SiteMisdirected
+	// SiteSlow is a regular reading that beat the direct one by the margin.
+	SiteSlow
+)
+
+// Outcome is what a failure asks of the app.
+type Outcome struct {
+	Action        Action
+	Reason        string
+	RequireHTTP11 bool
+}
+
+// Action is the app-visible result of a failure.
+type Action int
+
+// The failure actions.
+const (
+	// None means the app's own route covers the failure.
+	None Action = iota
+	// Fallback means the app plays the route on its own stack.
+	Fallback
+	// Stop means the app stops the route.
+	Stop
+)
+
+// Failure decides what a failure at site asks of the app. A Local route covers
+// every failure. Otherwise a strict client stops and any other falls back; the
+// reason names the site, and HTTP/1.1 is required only when the cause is UDP.
+func Failure(site Site, strict, local bool) Outcome {
+	var reason string
+	switch site {
+	case SiteOpen:
+		reason = "no_path"
+	case SiteRead:
+		reason = "path_lost"
+	case SiteMisdirected:
+		reason = "direct_unavailable"
+	case SiteSlow:
+		reason = string(UDPSlow)
+	default:
+		reason = "path_lost"
+	}
+	switch {
+	case local:
+		return Outcome{Action: None, Reason: reason}
+	case strict:
+		return Outcome{Action: Stop, Reason: reason}
+	}
+	return Outcome{Action: Fallback, Reason: reason, RequireHTTP11: site == SiteSlow}
+}

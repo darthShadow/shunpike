@@ -1,0 +1,231 @@
+package device
+
+import (
+	"context"
+	"log/slog"
+	"net/url"
+	"slices"
+	"time"
+
+	"github.com/darthShadow/shunpike/device/internal/policy"
+	"github.com/darthShadow/shunpike/engine"
+	"github.com/darthShadow/shunpike/engine/coordclient"
+)
+
+// coordState is the Client's coordination run. Each start or stop begins a new
+// generation, and a status from an older generation changes nothing.
+type coordState struct {
+	gen        int64
+	cancel     context.CancelFunc
+	running    bool
+	ok         bool // the first registration and netmap of this run succeeded
+	sess       session
+	stopped    bool // a status in Host.StopOn stopped it; the next SetHost restarts it
+	retryAfter time.Duration
+}
+
+const (
+	coordRetryFirst = time.Second
+	coordRetryMax   = 30 * time.Second
+	coordRetryCap   = time.Minute
+)
+
+// coordBackoff is the wait after the attempt-th failed first registration: one
+// second, doubling up to thirty, and never less than the service's Retry-After
+// (capped at a minute), as coordclient waits after a failed netmap request.
+func coordBackoff(attempt int, retryAfter time.Duration) time.Duration {
+	wait := coordRetryMax
+	if attempt < 6 {
+		wait = min(coordRetryFirst<<(attempt-1), coordRetryMax)
+	}
+	return max(wait, min(retryAfter, coordRetryCap))
+}
+
+// cancelCoordLocked ends the current coordination run. Its generation ends with
+// it: later statuses from the run change nothing.
+func (c *Client) cancelCoordLocked() {
+	if c.coord.cancel != nil {
+		c.coord.cancel()
+		c.coord.cancel = nil
+	}
+	c.coord.running, c.coord.ok = false, false
+	c.coord.gen++
+}
+
+// startCoordLocked starts coordination for sess in a new generation when the
+// Client can run it: an available host, a credential coordination may present,
+// and no refusal that stopped it.
+func (c *Client) startCoordLocked(sess session) {
+	c.cancelCoordLocked()
+	c.coord.sess = sess
+	if c.closed || !c.host.Available || !c.cred.set || !c.cred.valid || c.coord.stopped {
+		return
+	}
+	gen := c.coord.gen
+	ctx, cancel := context.WithCancel(context.Background())
+	c.coord.cancel, c.coord.running, c.coord.retryAfter = cancel, true, 0
+	host := ""
+	if u, err := url.Parse(c.host.CoordinationURL); err == nil {
+		host = u.Hostname()
+	}
+	opts := coordclient.Options{
+		BaseURL:   c.host.CoordinationURL,
+		TLSConfig: c.tlsFor(host),
+		Headers:   c.headers,
+		Logger:    c.log,
+		Status:    func(ev coordclient.StatusEvent) { c.onCoordStatus(gen, ev.Op, ev.Code, ev.RetryAfter) },
+	}
+	c.wg.Go(func() { c.coordLoop(ctx, gen, sess, opts) })
+}
+
+// coordLoop runs coordination until ctx ends. coordclient.Run returns once the
+// first registration and netmap succeed and keeps its workers until ctx ends;
+// when the first attempt fails it returns the error, and the loop tries again
+// after a back-off. A new credential or host cancels the run and starts a new
+// one with no wait.
+func (c *Client) coordLoop(ctx context.Context, gen int64, sess session, opts coordclient.Options) {
+	for attempt := 1; ctx.Err() == nil; attempt++ {
+		err := sess.Coordinate(ctx, opts)
+		if err == nil {
+			c.mu.Lock()
+			if c.coord.gen == gen {
+				c.coord.ok = true
+			}
+			c.mu.Unlock()
+			<-ctx.Done()
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		c.mu.Lock()
+		wait := coordBackoff(attempt, c.coord.retryAfter)
+		c.coord.retryAfter = 0
+		c.mu.Unlock()
+		c.log.Warn("coordination did not start", "error", err, "wait", wait)
+		if !c.sleep(ctx, wait) {
+			break
+		}
+	}
+	c.mu.Lock()
+	if c.coord.gen == gen {
+		c.coord.running = false
+		c.settleLocked()
+	}
+	c.mu.Unlock()
+}
+
+// ensureCoordination starts coordination when it is not running for the current
+// engine. It is how a new credential, or a host that a refusal had stopped,
+// resumes coordination at once.
+func (c *Client) ensureCoordination() {
+	sess, ok := c.warm.Session()
+	c.mu.Lock()
+	if ok && !(c.coord.running && c.coord.sess == sess) {
+		c.startCoordLocked(sess)
+	}
+	c.settleLocked()
+	c.mu.Unlock()
+}
+
+// onCoordStatus handles a coordination or signaling request answered outside
+// 2xx. gen is the coordination generation whose headers the request carried.
+func (c *Client) onCoordStatus(gen int64, op string, code int, retryAfter time.Duration) {
+	c.mu.Lock()
+	c.coordStatusLocked(gen, op, code, retryAfter)
+	c.settleLocked()
+	c.mu.Unlock()
+}
+
+// coordStatusLocked applies one status of coordination generation gen. A 401 is
+// HTTP's own meaning: the credential is no good, so coordination stops and a
+// new one is requested. A status the host listed in StopOn stops coordination
+// and raises ActionRefused. Every other status leaves coordclient's back-off to
+// run.
+func (c *Client) coordStatusLocked(gen int64, op string, code int, retryAfter time.Duration) {
+	if c.closed || gen != c.coord.gen {
+		return
+	}
+	switch {
+	case code == 401:
+		c.cred.valid, c.cred.counts = false, false
+		c.cancelCoordLocked()
+		if c.pending == nil || c.pending.reason == "renew" {
+			c.requestCredentialLocked("invalid_token")
+		}
+	case slices.Contains(c.host.StopOn, code):
+		c.coord.stopped = true
+		c.cancelCoordLocked()
+		c.dropActionsLocked(func(a Action) bool { return a.Kind == ActionRefused })
+		c.addActionLocked(Action{Kind: ActionRefused, Op: op, Status: code})
+	default:
+		c.coord.retryAfter = retryAfter
+	}
+}
+
+// watchReady looks for a network that blocks UDP. When the engine is not ready
+// within the readiness budget while coordination works, a STUN probe that gets
+// no reply writes udp_blocked and keeps the engine off until the fact expires.
+// A probe is never run when the engine became ready.
+func (c *Client) watchReady(sess session) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	key, stun, epoch := c.host.NodeKey, slices.Clone(c.host.STUNServers), c.state.Epoch()
+	c.wg.Add(1)
+	c.mu.Unlock()
+	go func() {
+		defer c.wg.Done()
+		base, stopBase := context.WithCancel(context.Background())
+		defer stopBase()
+		go func() {
+			select {
+			case <-c.stop:
+				stopBase()
+			case <-base.Done():
+			}
+		}()
+		ctx, cancel := c.budget(base, policy.ReadinessBudget)
+		defer cancel()
+		if err := sess.Ready(ctx, key); err == nil || len(stun) == 0 || ctx.Err() == nil {
+			return
+		}
+		// stillBlocked reports whether the engine this watch began on still runs,
+		// on the same network, without a direct path.
+		stillBlocked := func() bool {
+			current, ok := c.warm.Session()
+			return !c.closed && ok && current == sess && c.state.Epoch() == epoch && !c.pathDirectLocked()
+		}
+		c.mu.Lock()
+		live := c.coord.ok && stillBlocked()
+		c.mu.Unlock()
+		if !live {
+			return
+		}
+		pctx, pcancel := context.WithTimeout(base, 2*policy.ReadinessBudget)
+		defer pcancel()
+		if !c.probe(pctx, c.log, stun) {
+			return
+		}
+		c.mu.Lock()
+		if !stillBlocked() {
+			c.mu.Unlock()
+			return
+		}
+		now := c.now()
+		wrote := c.state.Note(epoch, policy.UDPBlocked, now)
+		c.settleLocked()
+		c.mu.Unlock()
+		if wrote {
+			c.warm.Block(now.Add(policy.UDPBlockedExpiry))
+		}
+	}()
+}
+
+// probeBlocked reports whether none of the STUN servers answered.
+func probeBlocked(ctx context.Context, log *slog.Logger, servers []string) bool {
+	rep, err := engine.ProbeNAT(ctx, log, servers)
+	return err == nil && !rep.UDP
+}

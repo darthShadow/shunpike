@@ -1,0 +1,244 @@
+package policy
+
+import (
+	"fmt"
+	"testing"
+	"time"
+)
+
+var t0 = time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+// allInputs yields every combination of the advice inputs.
+func allInputs(yield func(Inputs)) {
+	for bits := 0; bits < 1<<7; bits++ {
+		refused := ""
+		if bits&(1<<6) != 0 {
+			refused = "device_limit"
+		}
+		yield(Inputs{
+			HostAvailable: bits&1 != 0,
+			Credential:    bits&2 != 0,
+			Strict:        bits&4 != 0,
+			Local:         bits&8 != 0,
+			LowPower:      bits&16 != 0,
+			PathDirect:    bits&32 != 0,
+			Refused:       refused,
+		})
+	}
+}
+
+// states yields a State for every subset of the facts, with and without a regular
+// reading slower than the need.
+func states(yield func(name string, s *State)) {
+	facts := []Fact{UDPBlocked, UDPSlow, DirectUnavailable}
+	for subset := 0; subset < 1<<len(facts); subset++ {
+		for _, slow := range []bool{false, true} {
+			s := New(t0)
+			for i, f := range facts {
+				if subset&(1<<i) != 0 {
+					s.Note(0, f, t0)
+				}
+			}
+			s.NoteNeed(8000)
+			if slow {
+				if err := s.Record(false, Reading{Kbps: 1000, Lanes: 1, Started: t0}, t0); err != nil {
+					panic(err)
+				}
+			}
+			yield(fmt.Sprintf("facts=%03b slow=%v", subset, slow), s)
+		}
+	}
+}
+
+// A strict client with a host, a credential and no Local route is advised
+// direct whatever the facts, low power or path say, and it waits for the path.
+func TestStrictAdviceIsDirectOutsideLocal(t *testing.T) {
+	states(func(name string, s *State) {
+		allInputs(func(in Inputs) {
+			d := s.Decide(in, t0)
+			applies := in.Strict && in.HostAvailable && in.Credential && in.Refused == "" && !in.Local
+			if applies && !(d.Direct && d.Wait && !d.RequireHTTP11) {
+				t.Fatalf("%s %+v: strict advice = %+v, want direct with a wait", name, in, d)
+			}
+			if !in.Strict && d.Wait {
+				t.Fatalf("%s %+v: a client that is not strict waits: %+v", name, in, d)
+			}
+		})
+	})
+}
+
+// No failure site and no flag combination makes a strict client fall back.
+func TestStrictFailureNeverFallsBack(t *testing.T) {
+	for _, site := range []Site{SiteOpen, SiteRead, SiteMisdirected, SiteSlow} {
+		for _, local := range []bool{false, true} {
+			got := Failure(site, true, local)
+			want := Stop
+			if local {
+				want = None
+			}
+			if got.Action != want {
+				t.Errorf("site %d strict local=%v: action %d, want %d", site, local, got.Action, want)
+			}
+			if got.Action == Fallback {
+				t.Errorf("site %d strict local=%v: strict client falls back", site, local)
+			}
+		}
+	}
+}
+
+func TestFailureFallbackNamesItsReason(t *testing.T) {
+	cases := []struct {
+		site   Site
+		reason string
+		http11 bool
+	}{
+		{SiteOpen, "no_path", false},
+		{SiteRead, "path_lost", false},
+		{SiteMisdirected, "direct_unavailable", false},
+		{SiteSlow, "udp_slow", true},
+	}
+	for _, c := range cases {
+		got := Failure(c.site, false, false)
+		if got.Action != Fallback || got.Reason != c.reason || got.RequireHTTP11 != c.http11 {
+			t.Errorf("site %d: %+v, want fallback %q http11=%v", c.site, got, c.reason, c.http11)
+		}
+	}
+}
+
+func TestAdviceOrder(t *testing.T) {
+	ok := Inputs{HostAvailable: true, Credential: true, PathDirect: true}
+	cases := []struct {
+		name   string
+		in     func(Inputs) Inputs
+		setup  func(*State)
+		direct bool
+		reason string
+		http11 bool
+	}{
+		{"direct on a confirmed path", func(i Inputs) Inputs { return i }, nil, true, "", false},
+		{"unconfirmed path", func(i Inputs) Inputs { i.PathDirect = false; return i }, nil, false, ReasonPathUnconfirmed, false},
+		{"local route", func(i Inputs) Inputs { i.Local = true; return i }, nil, false, ReasonLocal, false},
+		{"no host", func(i Inputs) Inputs { i.HostAvailable = false; return i }, nil, false, ReasonHostUnavailable, false},
+		{"refused", func(i Inputs) Inputs { i.Refused = "device_limit"; return i }, nil, false, "device_limit", false},
+		{"no credential", func(i Inputs) Inputs { i.Credential = false; return i }, nil, false, ReasonNoCredential, false},
+		{"udp blocked", func(i Inputs) Inputs { return i }, func(s *State) { s.Note(0, UDPBlocked, t0) }, false, "udp_blocked", true},
+		{"udp slow", func(i Inputs) Inputs { return i }, func(s *State) { s.Note(0, UDPSlow, t0) }, false, "udp_slow", true},
+		{"direct unavailable", func(i Inputs) Inputs { return i }, func(s *State) { s.Note(0, DirectUnavailable, t0) }, false, "direct_unavailable", false},
+		{"low power", func(i Inputs) Inputs { i.LowPower = true; return i }, nil, false, ReasonLowPower, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := New(t0)
+			if c.setup != nil {
+				c.setup(s)
+			}
+			d := s.Decide(c.in(ok), t0)
+			if d.Direct != c.direct || d.Reason != c.reason || d.RequireHTTP11 != c.http11 {
+				t.Fatalf("advice %+v, want direct=%v reason=%q http11=%v", d, c.direct, c.reason, c.http11)
+			}
+		})
+	}
+}
+
+func TestFactsExpire(t *testing.T) {
+	s := New(t0)
+	s.Note(0, DirectUnavailable, t0)
+	if !s.Has(DirectUnavailable, t0.Add(DirectUnavailableCooldown-time.Second)) {
+		t.Fatal("the cooldown ended early")
+	}
+	if s.Has(DirectUnavailable, t0.Add(DirectUnavailableCooldown)) {
+		t.Fatal("the cooldown did not end")
+	}
+}
+
+// Evidence observed on an old route epoch writes nothing for the new one.
+func TestOldEpochEvidenceWritesNothing(t *testing.T) {
+	s := New(t0)
+	if !s.SetEpoch(1, t0) {
+		t.Fatal("SetEpoch(1) reported no change")
+	}
+	if s.Note(0, UDPBlocked, t0) {
+		t.Fatal("a failure of epoch 0 wrote a fact on epoch 1")
+	}
+	if got := s.Facts(t0); len(got) != 0 {
+		t.Fatalf("facts = %v, want none", got)
+	}
+	if !s.Note(1, UDPBlocked, t0) || len(s.Facts(t0)) != 1 {
+		t.Fatal("a failure of the current epoch wrote no fact")
+	}
+	s.SetEpoch(2, t0)
+	if got := s.Facts(t0); len(got) != 0 {
+		t.Fatalf("a new epoch kept facts %v", got)
+	}
+}
+
+func TestEpochChangeDropsReadingsAndNeed(t *testing.T) {
+	s := New(t0)
+	s.NoteNeed(8000)
+	if err := s.Record(false, Reading{Kbps: 500, Lanes: 1, Started: t0}, t0); err != nil {
+		t.Fatal(err)
+	}
+	s.SetEpoch(1, t0.Add(time.Second))
+	if s.need != 0 || s.Regular(t0.Add(time.Second)) != nil {
+		t.Fatalf("epoch change kept need %d and reading %v", s.need, s.Regular(t0.Add(time.Second)))
+	}
+	if err := s.Record(false, Reading{Kbps: 500, Lanes: 1, Started: t0}, t0.Add(2*time.Second)); err != ErrEpoch {
+		t.Fatalf("a reading that started before the epoch: err = %v, want ErrEpoch", err)
+	}
+}
+
+// Low power follows the latest regular reading against the need of the last
+// route: known too slow, the remaining rules decide; otherwise regular.
+func TestLowPowerReadsTheLastNeed(t *testing.T) {
+	in := Inputs{HostAvailable: true, Credential: true, LowPower: true, PathDirect: true}
+	s := New(t0)
+	if d := s.Decide(in, t0); d.Direct || d.Reason != ReasonLowPower || !d.RequireHTTP11 {
+		t.Fatalf("no reading: %+v, want regular low_power over HTTP/1.1", d)
+	}
+	s.NoteNeed(8000)
+	if err := s.Record(false, Reading{Kbps: 4000, Lanes: 1, Started: t0}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if d := s.Decide(in, t0); !d.Direct {
+		t.Fatalf("regular 4000 against need 8000: %+v, want direct", d)
+	}
+	s.NoteNeed(2000)
+	if d := s.Decide(in, t0); d.Direct {
+		t.Fatalf("regular 4000 against need 2000: %+v, want regular", d)
+	}
+	if d := s.Decide(in, t0.Add(ReadingTTL)); d.Direct || d.Reason != ReasonLowPower {
+		t.Fatalf("stale reading: %+v, want regular low_power", d)
+	}
+}
+
+func TestBeatsNeedsTheMargin(t *testing.T) {
+	d := Reading{Kbps: 10000}
+	if Beats(Reading{Kbps: 12499}, d) || !Beats(Reading{Kbps: 12500}, d) {
+		t.Fatal("margin boundary is not 125 percent")
+	}
+}
+
+func TestComparableNeedsFreshSingleConnectionPair(t *testing.T) {
+	s := New(t0)
+	if ok, _ := s.Comparable(t0); ok {
+		t.Fatal("empty state is comparable")
+	}
+	if err := s.Record(true, Reading{Kbps: 1, Lanes: 1, Started: t0}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Record(false, Reading{Kbps: 1, Lanes: 4, Started: t0}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := s.Comparable(t0); ok || why != "multiple_connections" {
+		t.Fatalf("comparable = %v %q, want multiple_connections", ok, why)
+	}
+	if err := s.Record(false, Reading{Kbps: 1, Lanes: 1, Started: t0}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := s.Comparable(t0); !ok || why != "" {
+		t.Fatalf("comparable = %v %q, want true", ok, why)
+	}
+	if ok, _ := s.Comparable(t0.Add(ReadingTTL)); ok {
+		t.Fatal("a stale pair is comparable")
+	}
+}
