@@ -122,6 +122,11 @@ type Action struct {
 	Status int
 }
 
+// FactLocalNetworkDenied is the Status fact that says the operating system
+// denied a send to a local-network address, as Android does for an app
+// without its local-network permission.
+const FactLocalNetworkDenied = "local_network_denied"
+
 // Status is the Client's state as labels: it carries no engine, socket or
 // timer. Generation changes whenever anything else in Status does.
 type Status struct {
@@ -134,9 +139,13 @@ type Status struct {
 	// udp_blocked, udp_slow, direct_unavailable or path_unconfirmed. It is empty
 	// when Advice is direct.
 	AdviceReason string
-	Facts        []string // live network facts: udp_blocked, udp_slow, direct_unavailable
-	LowPower     bool
-	Actions      []Action
+	// Facts are the live network facts, sorted: udp_blocked, udp_slow,
+	// direct_unavailable and local_network_denied. The last one says the OS
+	// denied a send to the local network, so the engine skips local candidates
+	// until the route epoch changes; it never changes advice.
+	Facts    []string
+	LowPower bool
+	Actions  []Action
 }
 
 // ComparedReading is a Reading with its age.

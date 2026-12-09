@@ -30,8 +30,12 @@ type session interface {
 	Ready(ctx context.Context, host protocol.NodeKey) error
 	// Coordinate runs coordination for this engine until ctx ends.
 	Coordinate(ctx context.Context, o coordclient.Options) error
-	// NetworkChanged tells the engine to read the network again.
+	// NetworkChanged tells the engine to read the network again. It also
+	// forgets a local-network denial.
 	NetworkChanged()
+	// LocalNetworkDenied reports whether the OS denied a send to a
+	// local-network address since the last NetworkChanged.
+	LocalNetworkDenied() bool
 	// RoundTripper carries upstream requests over the engine.
 	RoundTripper() http.RoundTripper
 	// SetPolicy applies a policy to connections dialed from now on.
@@ -125,6 +129,8 @@ func (s *liveSession) Coordinate(ctx context.Context, o coordclient.Options) err
 }
 
 func (s *liveSession) NetworkChanged() { s.eng.NetworkChanged() }
+
+func (s *liveSession) LocalNetworkDenied() bool { return s.eng.LocalNetworkDenied() }
 
 func (s *liveSession) Rebind() { s.eng.Rebind() }
 

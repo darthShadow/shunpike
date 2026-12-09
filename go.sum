@@ -56,8 +56,8 @@ github.com/creachadair/taskgroup v0.14.4 h1:ttR8StLWmYA1O6x96YlTpQLXjKyRpO4RBo+O
 github.com/creachadair/taskgroup v0.14.4/go.mod h1:uhCtIEsa7zpeMAFixddhCYjbJi7e4JMyU7OXUygkSsg=
 github.com/darthShadow/quic-go v0.66.0-shunpike.1 h1:MaXc1j9GBcY5ZFdj/Mm5C12HJZz2sSrpO4dZMtYU4gc=
 github.com/darthShadow/quic-go v0.66.0-shunpike.1/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
-github.com/darthShadow/tailscale v1.106.1-shunpike.1 h1:arclknBINvAbRz0irBF8Kae3FSRXli9ENVojSfr5DyI=
-github.com/darthShadow/tailscale v1.106.1-shunpike.1/go.mod h1:eVHgu17wdbpt5GNukZWlvV1YKlBt3rn0lguCyab6+t8=
+github.com/darthShadow/tailscale v1.106.1-shunpike.2 h1:au975YOKlOk9EkaGkns0X32VbP9h9go4DrhvzM80sZ8=
+github.com/darthShadow/tailscale v1.106.1-shunpike.2/go.mod h1:eVHgu17wdbpt5GNukZWlvV1YKlBt3rn0lguCyab6+t8=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=

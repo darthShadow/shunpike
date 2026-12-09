@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -261,6 +262,10 @@ func (c *Client) statusLocked() Status {
 	}
 	for _, f := range c.state.Facts(now) {
 		st.Facts = append(st.Facts, string(f))
+	}
+	if sess, ok := c.warm.Session(); ok && sess.LocalNetworkDenied() {
+		st.Facts = append(st.Facts, FactLocalNetworkDenied)
+		slices.Sort(st.Facts)
 	}
 	for _, a := range c.actions {
 		a.RouteIDs = append([]string(nil), a.RouteIDs...)

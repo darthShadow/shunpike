@@ -49,6 +49,8 @@ type fakeSession struct {
 	rebinds    int
 	closed     bool
 	mapped     bool
+	// localDenied is what LocalNetworkDenied answers.
+	localDenied bool
 }
 
 func (s *fakeSession) CloseIdle() { s.mu.Lock(); s.idle++; s.mu.Unlock() }
@@ -89,6 +91,12 @@ func (s *fakeSession) NetworkChanged() {
 	s.netChanges++
 	s.mu.Unlock()
 }
+func (s *fakeSession) LocalNetworkDenied() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.localDenied
+}
+func (s *fakeSession) denyLocalNetwork() { s.mu.Lock(); s.localDenied = true; s.mu.Unlock() }
 func (s *fakeSession) RoundTripper() http.RoundTripper {
 	return roundTripFunc(func(req *http.Request) (*http.Response, error) { return s.r.upstream(s.id, req) })
 }
