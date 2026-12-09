@@ -131,6 +131,12 @@ class PlatformObserver private constructor(
         if (hasBatterySaver) runCatching { context.unregisterReceiver(powerReceiver) }
     }
 
+    /**
+     * Raises the epoch and pushes though the interface snapshot did not change. For a change the OS does not announce
+     * as a network change but the engine must read again, such as the user granting the local network permission.
+     */
+    fun reportNetworkChange() = changed(force = true)
+
     /** Raises the epoch and pushes when the interface snapshot changed, or always when [force] is set. */
     private fun changed(force: Boolean) {
         synchronized(lock) {
@@ -209,6 +215,11 @@ class PlatformObserver private constructor(
                 instance = it
                 it.begin()
             }
+        }
+
+        /** [reportNetworkChange] on the running observer; does nothing when none runs. */
+        fun reportNetworkChange() {
+            synchronized(this) { instance }?.reportNetworkChange()
         }
 
         /** Stops the running observer, so a later [start] begins again. */

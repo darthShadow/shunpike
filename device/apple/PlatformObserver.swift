@@ -70,6 +70,15 @@ public final class PlatformObserver: @unchecked Sendable {
         }
     }
 
+    /// Raises `route_epoch` and pushes, for a change the OS does not announce as a path update but the engine must read
+    /// again, such as the user granting the Local Network permission.
+    public func reportNetworkChange() {
+        queue.async { [self] in
+            epoch += 1
+            push()
+        }
+    }
+
     /// Says whether the app plays media while it is in the background.
     public func setBackgroundMedia(_ playing: Bool) {
         queue.async { [self] in

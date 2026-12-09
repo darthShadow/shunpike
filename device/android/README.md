@@ -4,7 +4,7 @@ Plain Kotlin, source only, for an app or a bundle that embeds the device core on
 
 | File | What it does |
 |---|---|
-| `PlatformObserver.kt` | Watches `ConnectivityManager` and battery saver and hands the platform state, as JSON, to a function you give it. The engine cannot read the interface list on Android, so each state carries the full snapshot; `route_epoch` rises exactly when the snapshot changes. Pass the JSON to `SetPlatform`. |
+| `PlatformObserver.kt` | Watches `ConnectivityManager` and battery saver and hands the platform state, as JSON, to a function you give it. The engine cannot read the interface list on Android, so each state carries the full snapshot; `route_epoch` rises exactly when the snapshot changes. Pass the JSON to `SetPlatform`. `reportNetworkChange()` raises `route_epoch` for a change the OS does not announce, such as a granted local network permission. |
 | `PlatformTrust.kt` | Checks a server's chain with the platform's trust manager, so the app's network security configuration decides and Go's own roots never do. Install `verify` as the core's trust verifier. |
 | `NodeKeyStore.kt` | Keeps the device's node private key under the app's no-backup folder, encrypted with an Android Keystore key. `load` returns null when the key is absent or permanently lost; any other error throws and leaves the file alone. |
 
