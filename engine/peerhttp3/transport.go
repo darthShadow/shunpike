@@ -26,7 +26,9 @@ type hostTransport struct {
 }
 
 // Transport dials resolved node identities using one shared QUIC transport.
-// Configure fields before use and keep them unchanged. Resolve is concurrent
+// Configure fields before use and keep them unchanged, except that SetPolicy is
+// the one way to change Policy after use; a caller that reads Policy directly
+// while another goroutine calls SetPolicy must synchronize the two. Resolve is concurrent
 // and supplies an already trusted SPKI pin; identity is the node key and pin.
 // A Transport must not be copied after use. Close leaves its engine owned by
 // the caller. Requests carry their original headers without added credentials.
@@ -39,6 +41,32 @@ type Transport struct {
 	udp    *quic.Transport
 	hosts  map[string]*hostTransport
 	closed bool
+
+	// policyMu guards Policy once the Transport is in use. It is separate from
+	// mu because a dial reads the policy while Close, holding mu, waits for
+	// that dial to finish.
+	policyMu sync.Mutex
+	// dialed, when set, sees the QUIC configuration of every dial. Tests use it.
+	dialed func(host string, c *quic.Config)
+}
+
+// SetPolicy validates p and makes it the policy of every connection dialed
+// after the call. Open connections keep their policy until they close.
+func (t *Transport) SetPolicy(p Policy) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	t.policyMu.Lock()
+	t.Policy = p
+	t.policyMu.Unlock()
+	return nil
+}
+
+// policy returns the policy the next dial uses.
+func (t *Transport) policy() Policy {
+	t.policyMu.Lock()
+	defer t.policyMu.Unlock()
+	return t.Policy
 }
 
 // RoundTrip sends an HTTPS request to a resolved peer. Unresolved hosts fail
@@ -51,7 +79,8 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r == nil || r.URL == nil || r.URL.Scheme != "https" || r.URL.Host == "" || r.URL.User != nil {
 		return nil, errors.New("HTTPS peer origin required")
 	}
-	if err := t.Policy.Validate(); err != nil {
+	policy := t.policy()
+	if err := policy.Validate(); err != nil {
 		return nil, err
 	}
 	if t.Resolve == nil {
@@ -69,7 +98,7 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if _, dialFailed := errors.AsType[*dialError](err); err == nil || !dialFailed || r.Context().Err() != nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || (r.Body != nil && r.Body != http.NoBody) {
 		return res, err
 	}
-	wait, cancel := context.WithTimeout(r.Context(), t.Policy.QUICConfig().HandshakeIdleTimeout)
+	wait, cancel := context.WithTimeout(r.Context(), policy.QUICConfig().HandshakeIdleTimeout)
 	defer cancel()
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
@@ -129,13 +158,20 @@ func (t *Transport) roundTrip(r *http.Request, host string, k protocol.NodeKey, 
 		udp := t.udp
 		tlsConfig := PinnedTLS(pin)
 		tlsConfig.NextProtos = []string{http3.NextProtoH3}
-		tr := &http3.Transport{TLSClientConfig: tlsConfig, QUICConfig: t.Policy.QUICConfig()}
+		tr := &http3.Transport{TLSClientConfig: tlsConfig, QUICConfig: t.policy().QUICConfig()}
 		tr.Dial = func(ctx context.Context, _ string, conf *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 			currentKey, currentPin, ok := t.Resolve(host)
 			if !ok || currentKey != k || currentPin != pin {
 				return nil, &dialError{errors.New("peer identity changed during dial")}
 			}
-			c, err := udp.Dial(ctx, engine.Addr{Key: k}, conf, qc)
+			// The policy in force now decides this dial, not the one in force
+			// when the host entry was made. HTTP/3 adjusts qc for its own use.
+			dialConfig := t.policy().QUICConfig()
+			dialConfig.Versions, dialConfig.MaxIncomingStreams, dialConfig.EnableDatagrams = qc.Versions, qc.MaxIncomingStreams, qc.EnableDatagrams
+			if t.dialed != nil {
+				t.dialed(host, dialConfig)
+			}
+			c, err := udp.Dial(ctx, engine.Addr{Key: k}, conf, dialConfig)
 			if err != nil {
 				return nil, &dialError{err}
 			}

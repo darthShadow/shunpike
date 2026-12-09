@@ -28,6 +28,15 @@ jobs:
           cache-dependency-path: shunpike/go.sum
       - run: go vet ./...
       - run: go build ./...
+      # Library packages only: GOOS=ios cannot link an executable without cgo,
+      # and the mobile bundle links no Go executable. go list -e keeps package
+      # main (which fails to load for ios) from failing the list itself.
+      - name: Compile for Android and iOS without cgo
+        run: |
+          for goos in android ios; do
+            pkgs=$(CGO_ENABLED=0 GOOS=$goos GOARCH=arm64 go list -e -f '{{if ne .Name "main"}}{{.ImportPath}}{{end}}' ./...)
+            CGO_ENABLED=0 GOOS=$goos GOARCH=arm64 go build $pkgs
+          done
       - run: go test -race ./...
       - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
       - run: bash scripts/check-ci.sh

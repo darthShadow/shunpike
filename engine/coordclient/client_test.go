@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,10 +34,13 @@ func tlsFor(srv *httptest.Server) *tls.Config {
 // stub answers registration and netmap requests with one fixed host and records
 // what it receives.
 type stub struct {
-	srv     *httptest.Server
-	host    protocol.NodeKey
-	netmap  protocol.Netmap
-	deny    atomic.Bool
+	srv    *httptest.Server
+	host   protocol.NodeKey
+	netmap protocol.Netmap
+	deny   atomic.Bool
+	// reply, when set, may refuse a request: a nonzero code answers it with that
+	// status and the Retry-After header value (empty for none).
+	reply   atomic.Pointer[func(r *http.Request) (code int, retryAfter string)]
 	mu      sync.Mutex
 	headers map[string][]http.Header
 }
@@ -84,6 +88,15 @@ func (s *stub) admit(w http.ResponseWriter, r *http.Request) bool {
 	s.mu.Lock()
 	s.headers[r.URL.Path] = append(s.headers[r.URL.Path], r.Header.Clone())
 	s.mu.Unlock()
+	if reply := s.reply.Load(); reply != nil {
+		if code, retryAfter := (*reply)(r); code != 0 {
+			if retryAfter != "" {
+				w.Header().Set("Retry-After", retryAfter)
+			}
+			http.Error(w, "refused", code)
+			return false
+		}
+	}
 	if s.deny.Load() {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return false
@@ -171,4 +184,60 @@ func TestClientExpiresOn401(t *testing.T) {
 	}
 	s.deny.Store(true)
 	waitFor(t, "peer expiry after 401", 5*time.Second, func() bool { return !e.IsPeer(s.host) })
+}
+
+func TestStatusHookSeesFailuresBeforeExpiry(t *testing.T) {
+	s := newStub(t)
+	// A one-second refresh makes the client register again at once.
+	s.netmap.RefreshSeconds = 1
+	s.netmap.Version = protocol.NetmapVersion(s.netmap)
+	var registrations, netmaps atomic.Int32
+	reply := func(r *http.Request) (int, string) {
+		switch r.URL.Path {
+		case "/registration":
+			if registrations.Add(1) > 1 {
+				return http.StatusUnauthorized, ""
+			}
+		case "/netmap":
+			if netmaps.Add(1) > 1 {
+				return http.StatusServiceUnavailable, "7"
+			}
+		}
+		return 0, ""
+	}
+	s.reply.Store(&reply)
+	e := idleEngine(t)
+	var mu sync.Mutex
+	seen := map[coordclient.StatusEvent]bool{}
+	var unexpected []coordclient.StatusEvent
+	var firstRegisterFailure, peerHeldAtIt bool
+	want := []coordclient.StatusEvent{{Op: "register", Code: http.StatusUnauthorized}, {Op: "netmap", Code: http.StatusServiceUnavailable, RetryAfter: 7 * time.Second}}
+	status := func(ev coordclient.StatusEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Contains(want, ev) {
+			unexpected = append(unexpected, ev)
+		}
+		if ev.Op == "register" && !firstRegisterFailure {
+			firstRegisterFailure, peerHeldAtIt = true, e.IsPeer(s.host)
+		}
+		seen[ev] = true
+	}
+	err := coordclient.Run(t.Context(), coordclient.Options{BaseURL: s.srv.URL, TLSConfig: tlsFor(s.srv), Status: status}, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "both failures reported", 10*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return seen[want[0]] && seen[want[1]]
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(unexpected) > 0 {
+		t.Errorf("hook saw %v, want only %v", unexpected, want)
+	}
+	if !peerHeldAtIt {
+		t.Error("the hook ran after the 401 had expired the engine's peers, want before")
+	}
 }

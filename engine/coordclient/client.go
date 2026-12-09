@@ -57,11 +57,26 @@ const (
 // errors.Is. A nil Headers sends none.
 //
 // Logger receives warnings about failed requests; nil discards them.
+//
+// Status, when set, receives every answered request whose HTTP status lies
+// outside 2xx, before the client expires the engine's peers or backs off. The
+// register and netmap workers run side by side, so Status can be called from
+// two goroutines at once, and it must return promptly. A nil Status changes
+// nothing.
 type Options struct {
 	BaseURL   string
 	TLSConfig *tls.Config
 	Headers   func(context.Context) (http.Header, error)
 	Logger    *slog.Logger
+	Status    func(StatusEvent)
+}
+
+// StatusEvent reports one coordination request answered with a status
+// outside 2xx.
+type StatusEvent struct {
+	Op         string        // "register" or "netmap"
+	Code       int           // the HTTP status
+	RetryAfter time.Duration // the service's Retry-After; zero when absent
 }
 
 type client struct {
@@ -219,14 +234,19 @@ func (c *client) newRequest(ctx context.Context, method, target string, body io.
 	return req, nil
 }
 
-// check expires the engine's peers on 401 and 403 and reports any status
-// that ok refuses as a *statusError.
-func (c *client) check(op string, res *http.Response, ok func(int) bool) error {
+// check reports a status outside 2xx to the Status hook, expires the engine's
+// peers on 401 and 403, and reports any status that ok refuses as a
+// *statusError. op names the request in errors; event is its StatusEvent.Op.
+func (c *client) check(op, event string, res *http.Response, ok func(int) bool) error {
+	retryAfter := parseRetryAfter(res.Header.Get("Retry-After"), time.Now())
+	if c.o.Status != nil && (res.StatusCode < 200 || res.StatusCode > 299) {
+		c.o.Status(StatusEvent{Op: event, Code: res.StatusCode, RetryAfter: retryAfter})
+	}
 	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
 		c.engine.Expire()
 	}
 	if !ok(res.StatusCode) {
-		return &statusError{op: op, code: res.StatusCode, retryAfter: parseRetryAfter(res.Header.Get("Retry-After"), time.Now())}
+		return &statusError{op: op, code: res.StatusCode, retryAfter: retryAfter}
 	}
 	return nil
 }
@@ -248,7 +268,7 @@ func (c *client) register(ctx context.Context, reg protocol.Registration) error 
 	}
 	defer func() { _ = res.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, drainLimit))
-	return c.check("registration", res, func(code int) bool { return code >= 200 && code < 300 })
+	return c.check("registration", "register", res, func(code int) bool { return code >= 200 && code < 300 })
 }
 
 // netmap requests the netmap, holding until it differs from version when
@@ -270,7 +290,7 @@ func (c *client) netmap(ctx context.Context, version string) (string, error) {
 		return "", fmt.Errorf("netmap: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
-	if err := c.check("netmap", res, func(code int) bool { return code == http.StatusOK }); err != nil {
+	if err := c.check("netmap", "netmap", res, func(code int) bool { return code == http.StatusOK }); err != nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, drainLimit))
 		return "", err
 	}

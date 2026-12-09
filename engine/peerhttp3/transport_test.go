@@ -11,7 +11,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -219,5 +222,176 @@ func TestPinnedTLSValidation(t *testing.T) {
 func TestPeerFromContextWithoutConnection(t *testing.T) {
 	if k, ok := PeerFromContext(context.Background()); ok || !k.IsZero() {
 		t.Fatalf("peer = %v/%v, want absent", k, ok)
+	}
+}
+
+// pairClient lets client and each host reach only each other, then waits for
+// direct paths. pair does the same for exactly two engines.
+func pairClient(t *testing.T, client *engine.Engine, hosts ...*engine.Engine) {
+	t.Helper()
+	peer := func(e *engine.Engine) engine.Peer {
+		return engine.Peer{NodeKey: e.PublicKey(), DiscoKey: e.DiscoKey(), Endpoints: []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), e.LocalPort())}, Expires: time.Now().Add(time.Minute)}
+	}
+	var peers []engine.Peer
+	for _, h := range hosts {
+		peers = append(peers, peer(h))
+		if err := h.SetPeers([]engine.Peer{peer(client)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := client.SetPeers(peers); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for _, h := range hosts {
+		for client.Path(h.PublicKey()).Class != "direct" || h.Path(client.PublicKey()).Class != "direct" {
+			select {
+			case <-ctx.Done():
+				t.Fatal("direct discovery: ", ctx.Err())
+			case <-tick.C:
+			}
+		}
+	}
+}
+
+// TestSetPolicyAppliesAtTheNextDial holds a request open on one host, changes
+// the policy, and checks which policy each later dial used: a dial to another
+// host and a redial to the first host through its existing entry use the new
+// one, the held request finishes on its old connection, and one QUIC transport
+// serves them all.
+func TestSetPolicyAppliesAtTheNextDial(t *testing.T) {
+	client := testEngine(t, privateKey(t), 0)
+	hostA, hostB := testEngine(t, privateKey(t), 0), testEngine(t, privateKey(t), 0)
+	pairClient(t, client, hostA, hostB)
+	tc, pin := testTLS(t)
+	release, started := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHeld := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseHeld)
+	handlerA := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/held" {
+			_, _ = io.WriteString(w, "ok")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		close(started)
+		select {
+		case <-release:
+			_, _ = io.WriteString(w, "tail")
+		case <-r.Context().Done():
+		}
+	})
+	startServer(t, hostA, NewServer(hostA, tc, DefaultServerPolicy(), handlerA))
+	startServer(t, hostB, NewServer(hostB, tc, DefaultServerPolicy(), rangeHandler()))
+
+	keys := map[string]protocol.NodeKey{"a.invalid": hostA.PublicKey(), "b.invalid": hostB.PublicKey()}
+	tr := &Transport{Engine: client, Policy: DefaultClientPolicy(), Resolve: func(host string) (protocol.NodeKey, string, bool) {
+		k, ok := keys[host]
+		return k, pin, ok
+	}}
+	t.Cleanup(func() {
+		if err := tr.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	type dial struct {
+		host string
+		ack  bool
+	}
+	var mu sync.Mutex
+	var dials []dial
+	tr.dialed = func(host string, c *quic.Config) {
+		mu.Lock()
+		defer mu.Unlock()
+		dials = append(dials, dial{host, c.ACKDecimation})
+	}
+	dialsOf := func(host string) []dial {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []dial
+		for _, d := range dials {
+			if d.host == host {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	get := func(url string) *http.Response {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		t.Cleanup(cancel)
+		r, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := tr.RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	drain := func(res *http.Response) string {
+		t.Helper()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := res.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+
+	held := get("https://a.invalid/held")
+	<-started
+	tr.mu.Lock()
+	udp := tr.udp
+	tr.mu.Unlock()
+
+	if err := tr.SetPolicy(Policy{}); err == nil {
+		t.Fatal("SetPolicy accepted a policy with no loss profile")
+	}
+	flipped := DefaultClientPolicy()
+	flipped.ACKDecimation = false
+	if err := tr.SetPolicy(flipped); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := drain(get("https://b.invalid/media")); got != "0123456789abcdefghijklmnopqrstuvwxyz" {
+		t.Fatalf("host b body = %q", got)
+	}
+	releaseHeld()
+	if got := drain(held); got != "tail" {
+		t.Fatalf("held request body = %q, want tail", got)
+	}
+	if d := dialsOf("a.invalid"); len(d) != 1 {
+		t.Fatalf("host a dials after the held request ended = %v, want one: it must finish on its old connection", d)
+	}
+
+	// Once the old connection is idle, closing idle connections leaves host a's
+	// entry in place without a connection, so the next request dials through it.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(dialsOf("a.invalid")) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("host a was not dialed again within 5s")
+		}
+		tr.CloseIdleConnections()
+		drain(get("https://a.invalid/media"))
+	}
+
+	want := map[string][]dial{"a.invalid": {{"a.invalid", true}, {"a.invalid", false}}, "b.invalid": {{"b.invalid", false}}}
+	for host, w := range want {
+		if got := dialsOf(host); !slices.Equal(got, w) {
+			t.Errorf("dials to %s = %v, want %v (ACKDecimation of each, in order)", host, got, w)
+		}
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.udp != udp {
+		t.Error("the QUIC transport was replaced, want one for the Transport's life")
 	}
 }

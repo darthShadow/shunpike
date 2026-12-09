@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/coder/websocket"
@@ -30,6 +32,13 @@ func secureURL(raw string) error {
 // The dialer uses no proxy and reads no environment variable.
 // A nil headers function supplies no credential headers. The caller closes streams.
 func WebSocketDialer(tlsConfig *tls.Config, headers func(context.Context) (http.Header, error)) func(ctx context.Context, url string) (net.Conn, error) {
+	return WebSocketDialerWithStatus(tlsConfig, headers, nil)
+}
+
+// WebSocketDialerWithStatus is WebSocketDialer plus status, called with the
+// HTTP status and Retry-After of an upgrade answered with a status other
+// than 101. A nil status makes it WebSocketDialer.
+func WebSocketDialerWithStatus(tlsConfig *tls.Config, headers func(context.Context) (http.Header, error), status func(code int, retryAfter time.Duration)) func(ctx context.Context, url string) (net.Conn, error) {
 	tr := &http.Transport{}
 	if tlsConfig != nil {
 		tr.TLSClientConfig = tlsConfig.Clone()
@@ -52,8 +61,13 @@ func WebSocketDialer(tlsConfig *tls.Config, headers func(context.Context) (http.
 		}
 		c, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: client, HTTPHeader: h, Subprotocols: []string{"derp"}})
 		if err != nil {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
+			if resp != nil {
+				if status != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+					status(resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()))
+				}
+				if resp.Body != nil {
+					_ = resp.Body.Close()
+				}
 			}
 			return nil, fmt.Errorf("signaling dial: %w", err)
 		}
@@ -63,4 +77,22 @@ func WebSocketDialer(tlsConfig *tls.Config, headers func(context.Context) (http.
 		}
 		return wsconn.NetConn(context.Background(), c, websocket.MessageBinary, url), nil
 	}
+}
+
+// parseRetryAfter reads a Retry-After value in seconds or as an HTTP date. It
+// returns zero for an absent, malformed or past value. The coordination client
+// reads the header the same way; it cannot share this function because that
+// package imports this one.
+func parseRetryAfter(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseUint(v, 10, 32); err == nil {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil && t.After(now) {
+		return t.Sub(now)
+	}
+	return 0
 }
