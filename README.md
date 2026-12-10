@@ -62,7 +62,7 @@ A consumer module must add the same two `replace` lines to its own `go.mod`. Go 
 ```
 replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.1
 
-replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.1
+replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.3
 ```
 
 ## Versions and Tags
