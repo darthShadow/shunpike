@@ -121,7 +121,7 @@ func (c *Client) coordLoop(ctx context.Context, gen int64, sess session, opts co
 func (c *Client) ensureCoordination() {
 	sess, ok := c.warm.Session()
 	c.mu.Lock()
-	if ok && !(c.coord.running && c.coord.sess == sess) {
+	if ok && (!c.coord.running || c.coord.sess != sess) {
 		c.startCoordLocked(sess)
 	}
 	c.settleLocked()

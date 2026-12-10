@@ -212,7 +212,7 @@ func (c *Client) onEngineChanged() {
 	case !ok:
 		c.cancelCoordLocked()
 		c.coord.sess = nil
-	case !(c.coord.running && c.coord.sess == sess):
+	case !c.coord.running || c.coord.sess != sess:
 		c.startCoordLocked(sess)
 		fx.add(func() { c.watchReady(sess) })
 	}

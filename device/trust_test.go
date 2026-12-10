@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -131,7 +132,7 @@ func TestCoordinationAndSignalingAreVerifiedForTheirOwnHosts(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(hosts) != 2 || !(hosts[0] == "coord.test" || hosts[1] == "coord.test") || !(hosts[0] == "signal.test" || hosts[1] == "signal.test") {
+	if len(hosts) != 2 || !slices.Contains(hosts, "coord.test") || !slices.Contains(hosts, "signal.test") {
 		t.Fatalf("verified hosts = %v", hosts)
 	}
 }

@@ -57,7 +57,7 @@ func TestStrictAdviceIsDirectOutsideLocal(t *testing.T) {
 		allInputs(func(in Inputs) {
 			d := s.Decide(in, t0)
 			applies := in.Strict && in.HostAvailable && in.Credential && in.Refused == "" && !in.Local
-			if applies && !(d.Direct && d.Wait && !d.RequireHTTP11) {
+			if applies && (!d.Direct || !d.Wait || d.RequireHTTP11) {
 				t.Fatalf("%s %+v: strict advice = %+v, want direct with a wait", name, in, d)
 			}
 			if !in.Strict && d.Wait {
