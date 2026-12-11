@@ -83,8 +83,11 @@ class PlatformObserver private constructor(
     private val powerReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val now = power.isPowerSaveMode
-            val push = synchronized(lock) { (now != lowPower).also { lowPower = now } }
-            if (push) emit()
+            synchronized(lock) {
+                if (now == lowPower) return
+                lowPower = now
+                push()
+            }
         }
     }
 
@@ -144,14 +147,13 @@ class PlatformObserver private constructor(
             if (!force && snapshot == lastSnapshot) return
             lastSnapshot = snapshot
             epoch++
+            push()
         }
-        emit()
     }
 
-    private fun emit() {
-        val json = synchronized(lock) { stateJson() }
-        sink(json)
-    }
+    // Reads the state and delivers it under the lock that orders the changes, so the sink never sees an older epoch after a
+    // newer one. The sink must not block. The caller holds lock.
+    private fun push() = sink(stateJson())
 
     // The interface list and the default route's name, as one string that equals itself exactly when the network did
     // not change. The caller holds lock.

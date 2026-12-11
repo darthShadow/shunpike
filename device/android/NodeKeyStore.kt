@@ -32,9 +32,13 @@ class NodeKeyStoreException(message: String, cause: Throwable) : Exception(messa
  *
  * The key sits in a file under the app's no-backup folder, encrypted with an Android Keystore key, so it never goes to
  * a backup and the file alone is useless. [load] returns null when no key is stored and when the stored key is
- * permanently lost: a Keystore key that is gone or invalidated, or a file that no longer decrypts. The caller then
- * lets the core make a new key and saves it. Every other Keystore or I/O error throws [NodeKeyStoreException] and
- * leaves the file alone, because the key may still be there when the error passes.
+ * permanently lost: a Keystore key that is gone (`getKey` returns null) or invalidated (a
+ * [KeyPermanentlyInvalidatedException], alone or as the cause of an [UnrecoverableKeyException]), or a file that no
+ * longer decrypts. The caller then lets the core make a new key and saves it. Every other Keystore or I/O error, an
+ * [UnrecoverableKeyException] with any other cause included, throws [NodeKeyStoreException] and leaves the file alone,
+ * because the key may still be there when the error passes: Android's Keystore reports a transient service error
+ * from `getKey` as an [UnrecoverableKeyException], and `containsAlias` answers false for it, so the store never asks
+ * `containsAlias`.
  */
 class NodeKeyStore internal constructor(private val file: File, private val keys: KeyAccess) {
     constructor(context: Context, storageKey: String) : this(
@@ -82,10 +86,12 @@ class NodeKeyStore internal constructor(private val file: File, private val keys
             throw NodeKeyStoreException("the Keystore key cannot be made", e)
         }
         val sealed = try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, secret)
-            cipher.updateAAD(aad())
-            byteArrayOf(VERSION) + cipher.iv + cipher.doFinal(key)
+            try {
+                seal(secret, key)
+            } catch (e: KeyPermanentlyInvalidatedException) {
+                // The Keystore key was invalidated after the lookup that found it: make a new one and seal once more.
+                seal(keys.create(), key)
+            }
         } catch (e: Exception) {
             throw NodeKeyStoreException("the node key cannot be encrypted", e)
         }
@@ -97,11 +103,21 @@ class NodeKeyStore internal constructor(private val file: File, private val keys
         }
         try {
             out.write(sealed)
+            // AtomicFile.finishWrite only logs a failed sync and still commits, so the sync is checked here first.
+            out.flush()
+            out.fd.sync()
             atomic.finishWrite(out)
         } catch (e: IOException) {
             atomic.failWrite(out)
             throw NodeKeyStoreException("the node key file cannot be written", e)
         }
+    }
+
+    private fun seal(secret: SecretKey, key: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secret)
+        cipher.updateAAD(aad())
+        return byteArrayOf(VERSION) + cipher.iv + cipher.doFinal(key)
     }
 
     // The file name binds the ciphertext to this store, so a file copied over another store's fails to decrypt.
@@ -119,10 +135,9 @@ class NodeKeyStore internal constructor(private val file: File, private val keys
     private class AndroidKeys(private val alias: String) : KeyAccess {
         private fun store(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
-        override fun existing(): SecretKey? {
-            val ks = store()
-            return if (ks.containsAlias(alias)) ks.getKey(alias, null) as SecretKey? else null
-        }
+        // getKey returns null for a missing alias. containsAlias answers false when the Keystore service fails, which would
+        // read a transient error as a missing key.
+        override fun existing(): SecretKey? = store().getKey(alias, null) as SecretKey?
 
         override fun create(): SecretKey {
             val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -144,15 +159,21 @@ class NodeKeyStore internal constructor(private val file: File, private val keys
         const val IV_LEN = 12
         const val TAG_LEN = 16
         const val MAX_STORAGE_KEY = 1024
+        const val MAX_CAUSE_DEPTH = 8
 
-        /** The failures that mean the stored key will never decrypt again, and nothing else. */
+        /**
+         * The failures that mean the stored key will never decrypt again, and nothing else. An [UnrecoverableKeyException] counts
+         * only when a [KeyPermanentlyInvalidatedException] is in its cause chain: the Keystore wraps its transient errors in it too.
+         */
         fun permanentlyLost(e: Exception): Boolean = when (e) {
             is KeyPermanentlyInvalidatedException,
-            is UnrecoverableKeyException,
             is AEADBadTagException,
             is BadPaddingException,
             is IllegalBlockSizeException,
             -> true
+            is UnrecoverableKeyException -> generateSequence<Throwable>(e) { it.cause?.takeIf { c -> c !== it } }
+                .take(MAX_CAUSE_DEPTH)
+                .any { it is KeyPermanentlyInvalidatedException }
             else -> false
         }
 
