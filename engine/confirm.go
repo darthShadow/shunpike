@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/netip"
 	"sync"
 	"time"
@@ -102,6 +103,7 @@ func (e *Engine) ping(ctx context.Context, k key.NodePublic) (*ipnstate.PingResu
 	e.mu.RLock()
 	n := e.peers[k]
 	p := e.peerConfig[k]
+	gen := e.rttGen
 	valid := !e.closed && time.Now().Before(p.Expires)
 	e.mu.RUnlock()
 	if !n.Valid() || !valid {
@@ -109,7 +111,7 @@ func (e *Engine) ping(ctx context.Context, k key.NodePublic) (*ipnstate.PingResu
 	}
 	ch := make(chan *ipnstate.PingResult, 1)
 	e.disco.Ping(n, new(ipnstate.PingResult), 0, func(r *ipnstate.PingResult) {
-		e.recordPong(k, n.DiscoKey(), r)
+		e.recordPong(k, n.DiscoKey(), r, gen)
 		select {
 		case ch <- r:
 		default:
@@ -129,7 +131,10 @@ func (e *Engine) ping(ctx context.Context, k key.NodePublic) (*ipnstate.PingResu
 	}
 }
 
-func (e *Engine) recordPong(k key.NodePublic, disco key.DiscoPublic, pong *ipnstate.PingResult) {
+// recordPong records one pong. gen is the engine's rttGen when the probe was
+// sent: a pong to a probe from before a socket rebind confirms the path but
+// reports no round trip, because it measured the old socket.
+func (e *Engine) recordPong(k key.NodePublic, disco key.DiscoPublic, pong *ipnstate.PingResult, gen uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	n := e.peers[k]
@@ -148,14 +153,27 @@ func (e *Engine) recordPong(k key.NodePublic, disco key.DiscoPublic, pong *ipnst
 		if d.direct.IsZero() && !d.first.IsZero() {
 			d.direct = now
 		}
+		// The minimum restarts on a new endpoint and never on a confirmation
+		// lapse: on a throttled link pongs queue behind data, and one late pong
+		// after a lapse would otherwise set a long window.
+		if rtt := time.Duration(math.Round(pong.LatencySeconds * float64(time.Second))); rtt > 0 && gen == e.rttGen {
+			if d.minRTT == 0 || d.rttAt != endpoint {
+				d.minRTT, d.rttAt = rtt, endpoint
+			} else {
+				d.minRTT = min(d.minRTT, rtt)
+			}
+		}
 		e.discovery[k] = d
 		if !had || old != c {
 			e.notifyRegistration()
 		}
-	} else if pong != nil && had {
-		delete(e.pongs, k)
-		e.notifyRegistration()
 	}
+	// A reply that is not direct leaves the confirmation alone. magicsock sends
+	// one probe over DERP and UDP together and reports the first answer, so a
+	// DERP reply that beats the direct reply, as it does when a burst queues the
+	// UDP probe, says nothing against the direct path. Loss ends the
+	// confirmation through confirmationLifetime and through Path, which needs
+	// magicsock's current address to match the confirmed one.
 	signal(e.leaseChanged)
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,7 +64,10 @@ type Signaling struct {
 }
 
 // Config controls one engine. A zero Port requests an ephemeral UDP port.
-// Nil RelayedDataAllowed denies all relayed data. StaticNetwork disables mapping.
+// Nil RelayedDataAllowed denies all relayed data. The engine may call
+// RelayedDataAllowed while it holds its own locks, and while magicsock holds its
+// Conn lock, so it must not call the engine or magicsock. StaticNetwork
+// disables mapping.
 type Config struct {
 	PrivateKey         NodePrivate
 	Port               uint16
@@ -86,7 +90,9 @@ type Config struct {
 	// ping already in flight: one timer firing and one peer update, or up to one
 	// 500 ms probe round when PacketPermitDeadline ends without moving its
 	// instant. The engine may call PacketPermitDeadline while it holds its own
-	// locks, so it must not call the engine. Nil sets no limit.
+	// locks, and while magicsock holds its Conn and endpoint locks (inside the
+	// validated-path callback), so it must not call the engine or magicsock.
+	// Nil sets no limit.
 	PacketPermitDeadline func() time.Time
 }
 
@@ -111,7 +117,15 @@ type discoConn interface {
 	DiscoPublicKey() key.DiscoPublic
 	UpdateStatus(*ipnstate.StatusBuilder)
 }
-type directDiscovery struct{ first, direct, lastPong time.Time }
+
+// directDiscovery is what the engine has seen of one peer's direct path. minRTT
+// is the lowest direct pong round trip from rttAt, the endpoint it was measured
+// on; zero means unset.
+type directDiscovery struct {
+	first, direct, lastPong time.Time
+	minRTT                  time.Duration
+	rttAt                   netip.AddrPort
+}
 
 // Engine owns one magicsock bind and its shared packet adapter. Close releases both.
 type Engine struct {
@@ -127,12 +141,13 @@ type Engine struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	workers         sync.WaitGroup
-	mu              sync.RWMutex
+	mu              sync.RWMutex // never held while calling into magicsock; see directPathValidated
 	applyMu         sync.Mutex
 	peers           map[key.NodePublic]tailcfg.NodeView
 	peerConfig      map[key.NodePublic]Peer
 	pongs           map[key.NodePublic]protocol.Confirmation
 	discovery       map[key.NodePublic]directDiscovery
+	rttGen          uint64 // advances when the socket rebinds; a probe from an older one reports no RTT
 	connections     map[*quic.Conn]key.NodePublic
 	regions         []protocol.Region
 	regionIDs       map[int]tailcfg.DERPRegionID

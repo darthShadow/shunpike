@@ -100,7 +100,7 @@ func TestLiveConfirmationsKeepEveryPeerAndItsPongTime(t *testing.T) {
 		pongAt := map[protocol.NodeKey]time.Time{}
 		var last time.Time
 		for _, k := range keys {
-			e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: endpoint.String()})
+			e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: endpoint.String()}, 0)
 			last = time.Now()
 			pongAt[nodeKey(k)] = last
 			time.Sleep(10 * time.Millisecond)
@@ -127,7 +127,7 @@ func TestConfirmationSurvivesSingleTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e, keys := confirmationEngine(1)
 		k := keys[0]
-		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"})
+		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}, 0)
 		e.disco.(*confirmationDisco).ping = func(tailcfg.NodeView, *ipnstate.PingResult, int, func(*ipnstate.PingResult)) {}
 		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer cancel()
@@ -146,7 +146,7 @@ func TestConfirmationExpiresByAge(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e, keys := confirmationEngine(1)
 				k := keys[0]
-				e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"})
+				e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}, 0)
 				time.Sleep(confirmationLifetime - time.Millisecond)
 				if confirmationStatus(e, k).Pong == nil {
 					t.Fatalf("confirmation expired before its %v lifetime", confirmationLifetime)
@@ -364,6 +364,38 @@ func TestConfirmationClearsWhenRepliesStop(t *testing.T) {
 	})
 }
 
+// magicsock sends one probe over DERP and UDP together and reports the first
+// answer, so a DERP reply that beats the direct reply says nothing against the
+// direct path. Such a reply, which a burst on the UDP path makes likely right
+// after the peer registers a new address, must not clear the confirmation.
+// When direct replies never return, the confirmation still ends at its
+// lifetime, and DERP replies do not extend it.
+func TestConfirmationSurvivesDERPReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, keys := confirmationEngine(1)
+		k := keys[0]
+		disco := e.peer(k).DiscoKey()
+		e.disco.(*confirmationDisco).status = func(sb *ipnstate.StatusBuilder) {
+			sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: "192.0.2.20:41641"})
+		}
+		derp := &ipnstate.PingResult{DERPRegionID: 1}
+		e.recordPong(k, disco, &ipnstate.PingResult{Endpoint: "192.0.2.20:41641"}, 0)
+		e.recordPong(k, disco, derp, 0)
+		if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
+			t.Fatalf("path after a DERP reply=%q, want direct", got)
+		}
+		time.Sleep(confirmationLifetime - time.Millisecond)
+		e.recordPong(k, disco, derp, 0)
+		if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
+			t.Fatalf("path just inside the lifetime=%q, want direct", got)
+		}
+		time.Sleep(time.Millisecond)
+		if got := confirmationStatus(e, k).ObservedPath(); got != "none" {
+			t.Fatalf("path at the lifetime with only DERP replies=%q, want none", got)
+		}
+	})
+}
+
 func TestConfirmationRejectsStaleCallbacks(t *testing.T) {
 	for _, invalidate := range []string{"disco", "removal", "lease", "close"} {
 		t.Run(invalidate, func(t *testing.T) {
@@ -384,7 +416,7 @@ func TestConfirmationRejectsStaleCallbacks(t *testing.T) {
 			case "close":
 				e.closed = true
 			}
-			e.recordPong(k, disco, &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"})
+			e.recordPong(k, disco, &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}, 0)
 			if confirmationStatus(e, k).Pong != nil {
 				t.Fatal("stale callback restored direct confirmation")
 			}
@@ -418,7 +450,7 @@ func TestRegistrationKeepsFirstSixtyFourConfirmations(t *testing.T) {
 		e, keys := confirmationEngine(65)
 		var want []protocol.NodeKey
 		for i, k := range keys {
-			e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: fmt.Sprintf("192.0.2.1:%d", 41641+i)})
+			e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: fmt.Sprintf("192.0.2.1:%d", 41641+i)}, 0)
 			want = append(want, nodeKey(k))
 		}
 		slices.SortFunc(want, func(a, b protocol.NodeKey) int { return slices.Compare(a[:], b[:]) })

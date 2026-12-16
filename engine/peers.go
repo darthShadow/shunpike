@@ -100,13 +100,20 @@ func (e *Engine) applyPeersLocked(next map[key.NodePublic]Peer, now time.Time) e
 		views = append(views, v)
 		prev, ok := old[k]
 		if !ok || prev.DiscoKey() != v.DiscoKey() {
+			// A new peer or a new disco identity starts over: the old pong
+			// proves nothing about it.
 			e.discovery[k] = directDiscovery{first: now}
-		}
-		if !ok || prev.DiscoKey() != v.DiscoKey() || !slices.Equal(prev.Endpoints().AsSlice(), n.Endpoints) {
 			if _, ok := e.pongs[k]; ok {
 				changed = true
 			}
 			delete(e.pongs, k)
+			needsProbe = true
+		} else if !slices.Equal(prev.Endpoints().AsSlice(), n.Endpoints) {
+			// An endpoint-only update keeps the pong. The advertised list does not
+			// decide the path: Path still requires the pong to match magicsock's
+			// current address, and the pong expires after confirmationLifetime.
+			// Dropping it here left Path at none until the next pong, so a request
+			// arriving in that gap was refused.
 			needsProbe = true
 		}
 	}

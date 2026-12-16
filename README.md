@@ -51,7 +51,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 - `Options.QUICDontFragment` sets Don't Fragment on every UDP bind, including the socket that replaces one after a rebind.
 - `derphttp.Client.StreamDial` and `magicsock.Options.SignalingRegions` let the caller authenticate DERP signaling streams. A region with no nodes returns an error instead of panicking.
 - `Options.MaxCallMeMaybeEndpoints` caps the endpoints in each CallMeMaybe message, and the exported `CapEndpoints` makes the same selection.
-- `Options.DirectPathRecovery` keeps the best direct address while the endpoint revalidates it after an endpoint change, and never deletes that address. `DirectPathValidatedFunc` reports when a fresh direct pong restores trust.
+- `Options.DirectPathRecovery` keeps the best direct address while the endpoint revalidates it after an endpoint change, and never deletes that address. `DirectPathValidatedFunc` runs inside the pong handler when a fresh direct pong restores trust or moves the peer to another trusted direct address, and gets that address and the peer's disco key. `PeerStatus.CurAddr` shows a validated path before any send.
 - A bind fix for every caller: a receive function from a closed `Open` never reads a replaced socket.
 
 ## Using Shunpike
@@ -59,9 +59,9 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 A consumer module must add the same two `replace` lines to its own `go.mod`. Go ignores `replace` directives in a dependency's `go.mod`, so the lines in this repository do not reach the consumer.
 
 ```
-replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.1
+replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.2
 
-replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.1
+replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.7
 ```
 
 ## Versions and Tags

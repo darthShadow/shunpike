@@ -105,7 +105,7 @@ func TestEndedPacketPermitRefusesDiscovery(t *testing.T) {
 	if _, err := e.ping(t.Context(), k); err == nil || pings.Load() != 1 {
 		t.Fatalf("ping after the permission ended: err=%v pings=%d, want an error and still 1 ping", err, pings.Load())
 	}
-	e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"})
+	e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}, 0)
 	if r, err := e.Registration(); err != nil || len(r.Confirmations) != 0 {
 		t.Fatalf("registration after the permission ended: confirmations=%v err=%v, want none", r.Confirmations, err)
 	}

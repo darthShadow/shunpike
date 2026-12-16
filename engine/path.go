@@ -40,12 +40,17 @@ const (
 var unknownMagicIPAddr = netip.AddrFrom4([4]byte{127, 3, 3, 41})
 
 // PathStatus separates the observed UDP endpoint from permitted relay use.
-// JSON fields are class, endpoint, and time_to_direct_ns (nanoseconds).
-// TimeToDirect is zero until the first confirmed direct observation.
+// JSON fields are class, endpoint, time_to_direct_ns and min_rtt_ns (nanoseconds).
+// TimeToDirect is zero until the first confirmed direct observation. MinRTT is
+// the lowest round trip of a direct pong from the peer's current direct
+// endpoint since that endpoint, the peer's disco key or the engine's socket
+// last changed. It is zero unless Class is PathDirect, and zero until such a
+// pong arrives.
 type PathStatus struct {
 	Class        PathClass      `json:"class"`
 	Endpoint     netip.AddrPort `json:"endpoint"`
 	TimeToDirect time.Duration  `json:"time_to_direct_ns"`
+	MinRTT       time.Duration  `json:"min_rtt_ns"`
 }
 
 func usableEndpoint(a netip.AddrPort) bool {
@@ -96,6 +101,9 @@ func (e *Engine) Path(k protocol.NodeKey) PathStatus {
 	d := e.discovery[key]
 	if !d.direct.IsZero() {
 		s.TimeToDirect = d.direct.Sub(d.first)
+	}
+	if s.Class == PathDirect && d.rttAt == s.Endpoint {
+		s.MinRTT = d.minRTT
 	}
 	return s
 }

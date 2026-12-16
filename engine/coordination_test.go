@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,10 +94,16 @@ func sameEndpoints(a, b []netip.AddrPort) bool {
 const callMeMaybeBound = 400 * time.Millisecond
 
 // flowBetween sends a small packet each way every 20 ms until ctx ends and
-// reads what arrives, so both engines count their peer's path as in use.
-func flowBetween(ctx context.Context, a, b *engine.Engine) {
-	for _, p := range [][2]*engine.Engine{{a, b}, {b, a}} {
-		self, peer := p[0], p[1]
+// reads what arrives, so both engines count their peer's path as in use. It
+// returns how many packets a and b have received; a caller that needs the path
+// in use waits for both to be above zero.
+func flowBetween(ctx context.Context, a, b *engine.Engine) (receivedByA, receivedByB *atomic.Int64) {
+	receivedByA, receivedByB = new(atomic.Int64), new(atomic.Int64)
+	for _, p := range []struct {
+		self, peer *engine.Engine
+		received   *atomic.Int64
+	}{{a, b, receivedByA}, {b, a, receivedByB}} {
+		self, peer, received := p.self, p.peer, p.received
 		go func() {
 			tick := time.NewTicker(20 * time.Millisecond)
 			defer tick.Stop()
@@ -114,10 +121,13 @@ func flowBetween(ctx context.Context, a, b *engine.Engine) {
 			buf := make([]byte, 1500)
 			for ctx.Err() == nil {
 				_ = self.PacketConn().SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-				_, _, _ = self.PacketConn().ReadFrom(buf)
+				if n, _, err := self.PacketConn().ReadFrom(buf); err == nil && n > 0 {
+					received.Add(1)
+				}
 			}
 		}()
 	}
+	return receivedByA, receivedByB
 }
 
 // callMeMaybeLag moves mover to a new UDP port and returns the time from the
@@ -266,7 +276,10 @@ func TestEndToEndSequence(t *testing.T) {
 	})
 	flowCtx, stopFlow := context.WithCancel(ctx)
 	defer stopFlow()
-	flowBetween(flowCtx, d.e, h.e)
+	byDevice, byHost := flowBetween(flowCtx, d.e, h.e)
+	// An engine announces new endpoints only to peers it has sent to lately, so
+	// each side must have sent and been heard before either changes its port.
+	waitFor(t, "media observed in each direction", 10*time.Second, func() bool { return byDevice.Load() > 0 && byHost.Load() > 0 })
 	for _, c := range []struct {
 		name     string
 		mover    *engine.Engine

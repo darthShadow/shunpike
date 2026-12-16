@@ -12,6 +12,7 @@ import (
 
 	"github.com/tailscale/wireguard-go/conn"
 	"tailscale.com/types/key"
+	"tailscale.com/wgengine/magicsock"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
@@ -372,9 +373,25 @@ func (p *packetConn) SetGSO(enabled bool) { p.mu.Lock(); p.gso = enabled; p.mu.U
 // SupportsGSO reports whether quic-go may submit a paced train of datagrams.
 func (p *packetConn) SupportsGSO() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.gso }
 
-// WriteSegments splits a train into independent buffers with Geneve headroom.
-// A zero segment size sends one datagram. Send borrows buffers only until return.
-// Address, deadline, and loss-like errors follow WriteTo's contract.
+// segmentSender is implemented by a bind that sends a train of datagrams from
+// one buffer, so the caller need not split it. The Tailscale fork's magicsock
+// Conn implements it, and sends the train as one UDP GSO message where the
+// path allows it. The segments are size bytes each, the last one shorter if
+// need be. The bind borrows b only until it returns.
+type segmentSender interface {
+	SendSegments(b []byte, size int, ep conn.Endpoint) error
+}
+
+// A fork without SendSegments would fail to compile here rather than split
+// every train in silence.
+var _ segmentSender = (*magicsock.Conn)(nil)
+
+// WriteSegments sends a train of datagrams of size bytes each, the last one
+// shorter if need be. A bind that is a segmentSender takes the train as it is.
+// With any other bind, WriteSegments splits it into independent buffers with
+// Geneve headroom. A zero segment size sends one datagram. Send borrows buffers
+// only until return. Address, deadline, and loss-like errors follow WriteTo's
+// contract.
 func (p *packetConn) WriteSegments(b []byte, addr net.Addr, size uint16) (int, error) {
 	if size == 0 {
 		return p.WriteTo(b, addr)
@@ -405,6 +422,29 @@ func (p *packetConn) writeSegments(b []byte, addr net.Addr, size int) (int, erro
 	if size > DirectPacketLimit {
 		return 0, syscall.EMSGSIZE
 	}
+	var err error
+	if train, ok := p.bind.(segmentSender); ok && len(b) > 0 {
+		p.mu.Lock()
+		p.counts.BindSends++
+		p.counts.SendDatagrams += uint64((len(b) + size - 1) / size)
+		p.mu.Unlock()
+		err = train.SendSegments(b, size, ep)
+	} else {
+		err = p.sendSplit(b, size, ep)
+	}
+	// These are the pinned implementation's unexported loss-like refusals.
+	if err != nil && (err.Error() == "magicsock: network down" || err.Error() == "no UDP or DERP addr" || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)) {
+		err = nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+// sendSplit copies each segment of b into its own buffer with Geneve headroom
+// and sends them as one batch.
+func (p *packetConn) sendSplit(b []byte, size int, ep conn.Endpoint) error {
 	var buffers [][]byte
 	var borrowed []*[]byte
 	defer func() {
@@ -426,15 +466,7 @@ func (p *packetConn) writeSegments(b []byte, addr net.Addr, size int) (int, erro
 	p.counts.BindSends++
 	p.counts.SendDatagrams += uint64(len(buffers))
 	p.mu.Unlock()
-	err := p.bind.Send(buffers, ep, sendHeadroom)
-	// These are the pinned implementation's unexported loss-like refusals.
-	if err != nil && (err.Error() == "magicsock: network down" || err.Error() == "no UDP or DERP addr" || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)) {
-		err = nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	return len(b), nil
+	return p.bind.Send(buffers, ep, sendHeadroom)
 }
 func (p *packetConn) Close() error {
 	var err error

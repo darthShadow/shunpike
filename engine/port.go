@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
@@ -71,14 +72,45 @@ func (e *Engine) Rebind() {
 		e.mu.Unlock()
 		return
 	}
+	e.dropConfirmationsLocked()
+	e.mu.Unlock()
+	e.notifyRegistration()
+	e.magic.Rebind()
+	// After the socket rebinds, so a probe sent while it rebound still carries
+	// the old generation and reports no round trip, and so a path that
+	// magicsock validated on the old socket after the first drop is dropped too:
+	// its callback runs under the Conn lock, so it ran before the rebind, and
+	// its confirmation is in e.pongs now. A path validated after the rebind is
+	// dropped as well, and the next probe confirms it again.
+	e.mu.Lock()
+	reconfirmed := len(e.pongs) > 0
+	e.dropConfirmationsLocked()
+	e.resetRTTLocked()
+	e.mu.Unlock()
+	if reconfirmed {
+		e.notifyRegistration()
+	}
+	_ = e.checkPort(false)
+	e.magic.ReSTUN("engine-explicit-rebind")
+}
+
+// dropConfirmationsLocked forgets every confirmation, the engine's own and the
+// peers' leased ones.
+func (e *Engine) dropConfirmationsLocked() {
 	e.pongs = map[key.NodePublic]protocol.Confirmation{}
 	for k, p := range e.peerConfig {
 		p.Confirmation = nil
 		e.peerConfig[k] = p
 	}
-	e.mu.Unlock()
-	e.notifyRegistration()
-	e.magic.Rebind()
-	_ = e.checkPort(false)
-	e.magic.ReSTUN("engine-explicit-rebind")
+}
+
+// resetRTTLocked forgets every peer's minimum round trip and ignores the round
+// trip of any probe sent before now: the socket changed, so the old minimum
+// describes a path that is gone.
+func (e *Engine) resetRTTLocked() {
+	e.rttGen++
+	for k, d := range e.discovery {
+		d.minRTT, d.rttAt = 0, netip.AddrPort{}
+		e.discovery[k] = d
+	}
 }

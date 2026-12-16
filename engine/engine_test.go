@@ -85,7 +85,7 @@ func TestConfirmationRefreshSendsNoChange(t *testing.T) {
 	k := keys[0]
 	changes := 0
 	for i := range 20 {
-		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641", LatencySeconds: float64(i)})
+		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641", LatencySeconds: float64(i)}, 0)
 		select {
 		case <-e.RegistrationChanged():
 			changes++
@@ -101,7 +101,7 @@ func TestConfirmationEndpointChangeSignals(t *testing.T) {
 	e, keys := confirmationEngine(1)
 	k := keys[0]
 	for _, endpoint := range []string{"192.0.2.1:41641", "192.0.2.2:41641"} {
-		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: endpoint})
+		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: endpoint}, 0)
 		select {
 		case <-e.RegistrationChanged():
 		default:
@@ -123,7 +123,7 @@ func TestEngineChangedCoalesces(t *testing.T) {
 	go func() {
 		defer close(done)
 		for _, ep := range []string{"192.0.2.1:41641", "192.0.2.2:41641"} {
-			e.recordPong(keys[0], e.peer(keys[0]).DiscoKey(), &ipnstate.PingResult{Endpoint: ep})
+			e.recordPong(keys[0], e.peer(keys[0]).DiscoKey(), &ipnstate.PingResult{Endpoint: ep}, 0)
 		}
 	}()
 	select {
@@ -216,7 +216,7 @@ func TestTimeToDirectStampedAtPong(t *testing.T) {
 		k := keys[0]
 		e.disco.(*confirmationDisco).status = func(sb *ipnstate.StatusBuilder) { sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: "192.0.2.1:41641"}) }
 		time.Sleep(123 * time.Millisecond)
-		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"})
+		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}, 0)
 		if got := e.discovery[k].direct.Sub(e.discovery[k].first); got != 123*time.Millisecond {
 			t.Fatalf("pong stamp=%s, want 123ms before any Path call", got)
 		}
@@ -246,7 +246,7 @@ func TestObservedPath(t *testing.T) {
 				sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: tc.cur, Relay: tc.relay, PeerRelay: tc.peerRelay})
 			}
 			if tc.pong {
-				e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: tc.cur})
+				e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: tc.cur}, 0)
 			}
 			if got := e.Path(nodeKey(k)).Class; got != tc.want {
 				t.Fatalf("path=%q, want %q", got, tc.want)
@@ -261,6 +261,42 @@ func TestPathWithoutPongIsNotDirect(t *testing.T) {
 	e.disco.(*confirmationDisco).status = func(sb *ipnstate.StatusBuilder) { sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: "192.0.2.20:41641"}) }
 	if got := e.Path(nodeKey(k)).Class; got != "none" {
 		t.Fatalf("path without pong=%q, want none", got)
+	}
+}
+
+// A peer that re-registers with a new endpoint list keeps its confirmed direct
+// path; a peer that comes back with a new disco key does not.
+func TestSetPeersKeepsPongOnlyForEndpointChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Peer)
+		want   PathClass
+	}{
+		{"endpoint only", func(p *Peer) { p.Endpoints = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.30:48188")} }, PathDirect},
+		{"disco key", func(p *Peer) { p.DiscoKey = discoKey(key.NewDisco().Public()) }, PathNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, keys := confirmationEngine(1)
+			k := keys[0]
+			e.disco.(*confirmationDisco).status = func(sb *ipnstate.StatusBuilder) { sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: "192.0.2.20:41641"}) }
+			e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.20:41641"}, 0)
+			if got := e.Path(nodeKey(k)).Class; got != PathDirect {
+				t.Fatalf("path before the update=%q, want direct", got)
+			}
+			p := e.peerConfig[k]
+			tc.change(&p)
+			if err := e.SetPeers([]Peer{p}); err != nil {
+				t.Fatal(err)
+			}
+			if got := e.Path(nodeKey(k)).Class; got != tc.want {
+				t.Fatalf("path after the update=%q, want %q", got, tc.want)
+			}
+			select {
+			case <-e.probeChanged:
+			default:
+				t.Fatal("update did not trigger an immediate probe")
+			}
+		})
 	}
 }
 
@@ -422,7 +458,7 @@ func TestRecoveryProbesTrackedConnections(t *testing.T) {
 	e.connections = map[*quic.Conn]key.NodePublic{new(quic.Conn): peer, new(quic.Conn): peer, new(quic.Conn): key.NewNode().Public()}
 	var lines []string
 	opts.Logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	opts.DirectPathValidatedFunc(peer)
+	opts.DirectPathValidatedFunc(peer, netip.MustParseAddrPort("192.0.2.1:41641"), key.NewDisco().Public())
 	want := "engine: path validated peer=" + peer.ShortString() + " probe_now=2"
 	if len(lines) != 1 || lines[0] != want {
 		t.Fatalf("callback logs=%q, want %q", lines, want)
