@@ -2,7 +2,8 @@
 // phone, tablet, TV or computer. It decides when the engine runs, advises the
 // app to use the direct path or its own network stack, and carries direct
 // requests through a token-scoped loopback gateway. The app keeps its own
-// sign-in, HTTP stack and player; the app's API credentials never enter it.
+// sign-in, HTTP stack and player; a route holds the media headers the app
+// gives it, such as its authorization, in memory only.
 //
 // The API is unreleased until the core release tag: signatures can still change
 // before it.

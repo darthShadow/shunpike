@@ -9,6 +9,10 @@ const (
 	// ReadinessBudget is how long a strict Advise and a waiting route wait for
 	// a ready path.
 	ReadinessBudget = 3 * time.Second
+	// StrictStartBudget is how long a strict Advise waits for a credential and a
+	// ready path: enrollment takes a server round trip, so it is longer than
+	// ReadinessBudget. A starting value for the lab to set.
+	StrictStartBudget = 10 * time.Second
 	// ProgressWindow is how long a direct route's reads can make no progress on
 	// a path that is not direct before the watch cancels them.
 	ProgressWindow = time.Second
@@ -45,6 +49,14 @@ const (
 	UDPBlockedExpiry = 5 * time.Minute
 	// UDPSlowExpiry is the lifetime of the udp_slow fact.
 	UDPSlowExpiry = 10 * time.Minute
+	// EnrollRetryMin is the wait after the first enrollment the app could not
+	// answer; each deferral in a row doubles it up to EnrollRetryMax. It is no less
+	// than the server's fixed Retry-After of 5 s. A starting value for the lab to
+	// set.
+	EnrollRetryMin = 5 * time.Second
+	// EnrollRetryMax caps the enrollment back-off. A starting value for the lab to
+	// set.
+	EnrollRetryMax = time.Minute
 	// SampleMaxBytes and SampleMaxMs cap the read an ActionSample asks for.
 	//
 	// Set from conformance cell 2 (slow UDP), tuning run 2026-12-13. On the 40

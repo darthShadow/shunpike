@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/darthShadow/shunpike/device/internal/policy"
 	"github.com/darthShadow/shunpike/engine"
 )
 
@@ -28,6 +29,28 @@ type credential struct {
 type credRequest struct {
 	id     string
 	reason string
+}
+
+// enrollBackoff is the wait after an enrollment the app could not answer.
+type enrollBackoff struct {
+	until  time.Time // no request is raised before it
+	defers int       // deferrals in a row; each doubles the wait
+	retry  bool      // a deferral still waits for its new request
+}
+
+// reset ends the wait and its doubling. A deferral that still waits for its new
+// request keeps waiting for it, so the next tick raises it.
+func (b *enrollBackoff) reset() { b.until, b.defers = time.Time{}, 0 }
+
+// waiting reports whether the back-off holds at now.
+func (b enrollBackoff) waiting(now time.Time) bool { return now.Before(b.until) }
+
+// enrollWait is the back-off after the n-th deferral in a row.
+func enrollWait(n int) time.Duration {
+	if n > 8 {
+		return policy.EnrollRetryMax
+	}
+	return min(policy.EnrollRetryMin<<(n-1), policy.EnrollRetryMax)
 }
 
 // credOKLocked reports whether the credential counts for advice now.
@@ -51,9 +74,10 @@ func (c *Client) clearRequestLocked() {
 }
 
 // demandCredentialLocked asks for a credential when demand needs coordination
-// and the Client holds none and has none outstanding or refused.
+// and the Client holds none and has none outstanding or refused. It asks for
+// nothing while an enrollment back-off holds.
 func (c *Client) demandCredentialLocked() {
-	if !c.host.Available || c.cred.counts || c.pending != nil || c.refused != "" {
+	if !c.host.Available || c.cred.counts || c.pending != nil || c.refused != "" || c.enroll.waiting(c.now()) {
 		return
 	}
 	reason := "missing"
@@ -91,6 +115,7 @@ func (c *Client) SetCredential(requestID string, h http.Header, expires time.Tim
 		return fmt.Errorf("%w: the credential has already expired", ErrInvalid)
 	}
 	c.cred = credential{set: true, headers: h.Clone(), expires: expires, renewAt: now.Add(expires.Sub(now) / 2), valid: true, counts: true}
+	c.enroll.defers = 0 // an enrollment that succeeded ends the run of deferrals
 	c.clearRequestLocked()
 	c.settleLocked()
 	c.mu.Unlock()
@@ -114,6 +139,42 @@ func (c *Client) RefuseCredential(requestID, reason string) error {
 	c.clearRequestLocked()
 	c.settleLocked()
 	return nil
+}
+
+// DeferCredential answers requestID when the app could not enroll: it retires
+// the request and starts a back-off of policy.EnrollRetryMin, doubling with each
+// deferral in a row up to policy.EnrollRetryMax. While it holds, no demand and
+// no renewal raises a new request. When it ends, the next tick raises one with a
+// new ID if demand still needs a credential, or renewal is due. A credential the
+// Client already holds stays valid. SetCredential ends the doubling; SetHost,
+// SetStrict and a new route epoch end the wait and the doubling, and the request
+// the deferral waits for is then raised on the next tick. It returns ErrStale
+// when the request was superseded or already answered.
+func (c *Client) DeferCredential(requestID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.answerLocked(requestID); err != nil {
+		return err
+	}
+	c.enroll.defers++
+	c.enroll.until = c.now().Add(enrollWait(c.enroll.defers))
+	c.enroll.retry = true
+	c.clearRequestLocked()
+	c.settleLocked()
+	return nil
+}
+
+// retryEnrollLocked raises the request a deferral waits for, once its back-off
+// has ended and demand still needs a credential. A renewal is raised by
+// renewLocked when it is due.
+func (c *Client) retryEnrollLocked(now time.Time) {
+	if !c.enroll.retry || c.enroll.waiting(now) {
+		return
+	}
+	c.enroll.retry = false
+	if c.warm.Wants() {
+		c.demandCredentialLocked()
+	}
 }
 
 // RotateKey answers requestID by making a new node key. The credential bound to
@@ -158,9 +219,10 @@ func (c *Client) headersGen(context.Context) (http.Header, int64, error) {
 }
 
 // renewLocked raises a renewal request at half of the credential's life, unless
-// the app refused one: the refusal holds until SetHost or SetStrict clears it.
+// the app refused one: the refusal holds until SetHost or SetStrict clears it. A
+// back-off after a deferral holds it too.
 func (c *Client) renewLocked(now time.Time) {
-	if c.cred.set && c.cred.valid && c.pending == nil && c.refused == "" && c.host.Available && !now.Before(c.cred.renewAt) {
+	if c.cred.set && c.cred.valid && c.pending == nil && c.refused == "" && c.host.Available && !c.enroll.waiting(now) && !now.Before(c.cred.renewAt) {
 		c.requestCredentialLocked("renew")
 	}
 }

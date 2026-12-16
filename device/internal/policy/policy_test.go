@@ -11,9 +11,9 @@ var t0 = time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 
 // allInputs yields every combination of the advice inputs.
 func allInputs(yield func(Inputs)) {
-	for bits := 0; bits < 1<<7; bits++ {
+	for bits := 0; bits < 1<<6; bits++ {
 		refused := ""
-		if bits&(1<<6) != 0 {
+		if bits&(1<<5) != 0 {
 			refused = "device_limit"
 		}
 		yield(Inputs{
@@ -21,15 +21,14 @@ func allInputs(yield func(Inputs)) {
 			Credential:    bits&2 != 0,
 			Strict:        bits&4 != 0,
 			Local:         bits&8 != 0,
-			LowPower:      bits&16 != 0,
-			PathDirect:    bits&32 != 0,
+			PathDirect:    bits&16 != 0,
 			Refused:       refused,
 		})
 	}
 }
 
-// states yields a State for every subset of the facts, with and without a regular
-// reading slower than the need.
+// states yields a State for every subset of the facts, with and without a slow
+// regular reading.
 func states(yield func(name string, s *State)) {
 	facts := []Fact{UDPBlocked, UDPSlow, DirectUnavailable}
 	for subset := 0; subset < 1<<len(facts); subset++ {
@@ -40,7 +39,6 @@ func states(yield func(name string, s *State)) {
 					s.Note(0, f, t0)
 				}
 			}
-			s.NoteNeed(8000)
 			if slow {
 				if err := s.Record(false, Reading{Kbps: 1000, Lanes: 1, Started: t0}, t0); err != nil {
 					panic(err)
@@ -51,13 +49,14 @@ func states(yield func(name string, s *State)) {
 	}
 }
 
-// A strict client with a host, a credential and no Local route is advised
-// direct whatever the facts, low power or path say, and it waits for the path.
+// A strict client with an available host, no refusal and no Local route is
+// advised direct whatever the credential, facts or path say, and it waits for
+// the credential and the path.
 func TestStrictAdviceIsDirectOutsideLocal(t *testing.T) {
 	states(func(name string, s *State) {
 		allInputs(func(in Inputs) {
 			d := s.Decide(in, t0)
-			applies := in.Strict && in.HostAvailable && in.Credential && in.Refused == "" && !in.Local
+			applies := in.Strict && in.HostAvailable && in.Refused == "" && !in.Local
 			if applies && (!d.Direct || !d.Wait || d.RequireHTTP11) {
 				t.Fatalf("%s %+v: strict advice = %+v, want direct with a wait", name, in, d)
 			}
@@ -122,10 +121,10 @@ func TestAdviceOrder(t *testing.T) {
 		{"no host", func(i Inputs) Inputs { i.HostAvailable = false; return i }, nil, false, ReasonHostUnavailable, false},
 		{"refused", func(i Inputs) Inputs { i.Refused = "device_limit"; return i }, nil, false, "device_limit", false},
 		{"no credential", func(i Inputs) Inputs { i.Credential = false; return i }, nil, false, ReasonNoCredential, false},
+		{"strict with no credential waits for one", func(i Inputs) Inputs { i.Credential, i.Strict = false, true; return i }, nil, true, "", false},
 		{"udp blocked", func(i Inputs) Inputs { return i }, func(s *State) { s.Note(0, UDPBlocked, t0) }, false, "udp_blocked", true},
 		{"udp slow", func(i Inputs) Inputs { return i }, func(s *State) { s.Note(0, UDPSlow, t0) }, false, "udp_slow", true},
 		{"direct unavailable", func(i Inputs) Inputs { return i }, func(s *State) { s.Note(0, DirectUnavailable, t0) }, false, "direct_unavailable", false},
-		{"low power", func(i Inputs) Inputs { i.LowPower = true; return i }, nil, false, ReasonLowPower, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -136,6 +135,38 @@ func TestAdviceOrder(t *testing.T) {
 			d := s.Decide(c.in(ok), t0)
 			if d.Direct != c.direct || d.Reason != c.reason || d.RequireHTTP11 != c.http11 {
 				t.Fatalf("advice %+v, want direct=%v reason=%q http11=%v", d, c.direct, c.reason, c.http11)
+			}
+		})
+	}
+}
+
+// After its start wait a strict client is Direct only on a credential and a
+// confirmed path; otherwise the reason names what is still missing.
+func TestStrictStartNamesWhatIsMissing(t *testing.T) {
+	cases := []struct {
+		name   string
+		in     Inputs
+		fact   Fact
+		direct bool
+		reason string
+	}{
+		{"credential and path", Inputs{Credential: true, PathDirect: true}, "", true, ""},
+		{"a fact does not outweigh a confirmed path", Inputs{Credential: true, PathDirect: true}, UDPBlocked, true, ""},
+		{"no credential", Inputs{PathDirect: true}, UDPBlocked, false, ReasonNoCredential},
+		{"no path", Inputs{Credential: true}, "", false, ReasonPathUnconfirmed},
+		{"udp blocked", Inputs{Credential: true}, UDPBlocked, false, "udp_blocked"},
+		{"udp slow", Inputs{Credential: true}, UDPSlow, false, "udp_slow"},
+		{"direct unavailable", Inputs{Credential: true}, DirectUnavailable, false, "direct_unavailable"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := New(t0)
+			if c.fact != "" {
+				s.Note(0, c.fact, t0)
+			}
+			d := s.StrictStart(c.in, t0)
+			if d.Direct != c.direct || d.Reason != c.reason || d.Wait || d.RequireHTTP11 {
+				t.Fatalf("StrictStart = %+v, want direct=%v reason=%q", d, c.direct, c.reason)
 			}
 		})
 	}
@@ -173,42 +204,17 @@ func TestOldEpochEvidenceWritesNothing(t *testing.T) {
 	}
 }
 
-func TestEpochChangeDropsReadingsAndNeed(t *testing.T) {
+func TestEpochChangeDropsReadings(t *testing.T) {
 	s := New(t0)
-	s.NoteNeed(8000)
 	if err := s.Record(false, Reading{Kbps: 500, Lanes: 1, Started: t0}, t0); err != nil {
 		t.Fatal(err)
 	}
 	s.SetEpoch(1, t0.Add(time.Second))
-	if s.need != 0 || s.Regular(t0.Add(time.Second)) != nil {
-		t.Fatalf("epoch change kept need %d and reading %v", s.need, s.Regular(t0.Add(time.Second)))
+	if s.Regular(t0.Add(time.Second)) != nil {
+		t.Fatalf("epoch change kept reading %v", s.Regular(t0.Add(time.Second)))
 	}
 	if err := s.Record(false, Reading{Kbps: 500, Lanes: 1, Started: t0}, t0.Add(2*time.Second)); err != ErrEpoch {
 		t.Fatalf("a reading that started before the epoch: err = %v, want ErrEpoch", err)
-	}
-}
-
-// Low power follows the latest regular reading against the need of the last
-// route: known too slow, the remaining rules decide; otherwise regular.
-func TestLowPowerReadsTheLastNeed(t *testing.T) {
-	in := Inputs{HostAvailable: true, Credential: true, LowPower: true, PathDirect: true}
-	s := New(t0)
-	if d := s.Decide(in, t0); d.Direct || d.Reason != ReasonLowPower || !d.RequireHTTP11 {
-		t.Fatalf("no reading: %+v, want regular low_power over HTTP/1.1", d)
-	}
-	s.NoteNeed(8000)
-	if err := s.Record(false, Reading{Kbps: 4000, Lanes: 1, Started: t0}, t0); err != nil {
-		t.Fatal(err)
-	}
-	if d := s.Decide(in, t0); !d.Direct {
-		t.Fatalf("regular 4000 against need 8000: %+v, want direct", d)
-	}
-	s.NoteNeed(2000)
-	if d := s.Decide(in, t0); d.Direct {
-		t.Fatalf("regular 4000 against need 2000: %+v, want regular", d)
-	}
-	if d := s.Decide(in, t0.Add(ReadingTTL)); d.Direct || d.Reason != ReasonLowPower {
-		t.Fatalf("stale reading: %+v, want regular low_power", d)
 	}
 }
 

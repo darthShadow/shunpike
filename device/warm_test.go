@@ -16,7 +16,7 @@ func TestRegularRouteReleasesAColdCommittedEngine(t *testing.T) {
 	if st := r.c.Status(); st.Engine != "active" {
 		t.Fatalf("engine = %q", st.Engine)
 	}
-	if urls, err := r.c.OpenRoute(Route{ID: "r", NeedKbps: 4000, Regular: true}); urls != nil || err != nil {
+	if urls, err := r.c.openRoute(Route{ID: "r", NeedKbps: 4000, Regular: true}); urls != nil || err != nil {
 		t.Fatalf("regular route: %v, %v", urls, err)
 	}
 	s := r.session(1)

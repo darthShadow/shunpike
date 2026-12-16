@@ -73,10 +73,10 @@ func sameKnobs(a, b Host) bool {
 // generation and revokes every open route that was opened for another origin,
 // node key or pin, since the route's requests would reach the new peer, and
 // raises each revoked plan route's fallback or stop action (nothing for a
-// one-shot probe); a changed knob applies to connections dialed from then on;
-// every call clears a
-// credential refusal and an ActionRefused, and restarts coordination that a
-// refusal stopped.
+// one-shot probe); it also ends every stage made for another identity, so that
+// stage's Activate returns ErrNotReady. A changed knob applies to connections
+// dialed from then on; every call clears a credential refusal and an
+// ActionRefused, and restarts coordination that a refusal stopped.
 func (c *Client) SetHost(h Host) error {
 	if err := validateHost(h); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalid, err)
@@ -95,6 +95,7 @@ func (c *Client) SetHost(h Host) error {
 	old := c.host
 	c.host = h
 	c.refused = ""
+	c.enroll.reset()
 	c.coord.stopped = false
 	c.dropActionsLocked(func(a Action) bool { return a.Kind == ActionRefused })
 	var fx effects
@@ -105,12 +106,19 @@ func (c *Client) SetHost(h Host) error {
 			if !rt.oneShot {
 				// The player lost its URL, so it needs the fallback or stop that any
 				// other dead path raises.
-				c.failLocked(id, policy.SiteOpen, "no_path")
+				c.failLocked(rt.ref(), policy.SiteOpen, "no_path")
 			}
 			fx.add(func() {
-				c.gw.Close(id)
-				c.warm.Closed(id)
+				c.gw.Close(rt.ref())
+				c.warm.Closed(rt.warmKey)
 			})
+		}
+	}
+	// A stage made for another host identity would carry its requests to the new
+	// peer, so it ends with the routes that the identity change revokes.
+	for _, s := range c.stages {
+		if !h.Available || s.origin != h.Origin || s.key != h.NodeKey || s.pin != h.TLSPin {
+			c.discardStageLocked(s, &fx)
 		}
 	}
 	switch {
@@ -158,6 +166,7 @@ func (c *Client) SetStrict(strict bool) {
 	c.strict = strict
 	c.cred.counts = false
 	c.refused = ""
+	c.enroll.reset()
 	if c.host.Available {
 		c.requestCredentialLocked("policy_changed")
 	} else {
@@ -168,8 +177,8 @@ func (c *Client) SetStrict(strict bool) {
 }
 
 // SetLocalRoute says that the app's own nearer route is in use. While it is, no
-// probe is served over Direct: a probe that is open ends at once, as Silo's rule
-// for media_transport=direct needs.
+// probe is served over Direct: a probe that is open ends at once, as the server's
+// rule for media_transport=direct needs.
 func (c *Client) SetLocalRoute(active bool) {
 	c.mu.Lock()
 	if c.closed || c.local == active {
@@ -183,8 +192,8 @@ func (c *Client) SetLocalRoute(active bool) {
 			if rt.oneShot {
 				delete(c.routes, id)
 				fx.add(func() {
-					c.gw.Close(id)
-					c.warm.Closed(id)
+					c.gw.Close(rt.ref())
+					c.warm.Closed(rt.warmKey)
 				})
 			}
 		}

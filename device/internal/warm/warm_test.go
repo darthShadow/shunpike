@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -232,4 +234,107 @@ func TestDisabledHostHasNoEngine(t *testing.T) {
 	h.want(t, "start1")
 	h.c.Enable(false)
 	h.want(t, "start1", "idle1", "close1")
+}
+
+// gatedSession is an engine whose Close waits for the test.
+type gatedSession struct {
+	gate   <-chan struct{}
+	closed atomic.Bool
+}
+
+func (*gatedSession) CloseIdle()      {}
+func (*gatedSession) Rebind()         {}
+func (*gatedSession) Confirmed() bool { return true }
+func (s *gatedSession) Close() error {
+	<-s.gate
+	s.closed.Store(true)
+	return nil
+}
+
+// The engine's Close can take long, so the call that retires the last demand
+// returns before it finishes, and the controller's own Close still waits for it.
+func TestReleaseOffCaller(t *testing.T) {
+	gate := make(chan struct{})
+	var once sync.Once
+	finish := func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(finish)
+	sess := &gatedSession{gate: gate}
+	c := New(Config[*gatedSession]{Start: func(context.Context) (*gatedSession, error) { return sess, nil }})
+
+	c.Open("a")
+	for deadline := time.Now().Add(5 * time.Second); c.State() != "active"; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the engine never started")
+		}
+	}
+	hidden := make(chan struct{})
+	go func() {
+		c.SetVisible(false)
+		close(hidden)
+	}()
+	select {
+	case <-hidden:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetVisible waited for the engine's Close")
+	}
+	if c.State() != "off" || sess.closed.Load() {
+		t.Fatalf("state %q, engine closed %v; want off with the release still running", c.State(), sess.closed.Load())
+	}
+
+	done := make(chan struct{})
+	go func() {
+		c.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("Close returned before the release finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	finish()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the release finished")
+	}
+	if !sess.closed.Load() {
+		t.Fatal("Close returned with the engine still open")
+	}
+}
+
+// A start that is under way when the host goes away and comes back was begun for
+// the old host: its engine is closed and a new one starts.
+func TestAStartThatStraddlesADisableIsDiscarded(t *testing.T) {
+	proceed := make(chan struct{})
+	open := make(chan struct{})
+	close(open)
+	var starts atomic.Int32
+	sessions := make(chan *gatedSession, 4)
+	c := New(Config[*gatedSession]{Start: func(context.Context) (*gatedSession, error) {
+		if starts.Add(1) == 1 {
+			<-proceed
+		}
+		s := &gatedSession{gate: open}
+		sessions <- s
+		return s, nil
+	}})
+	t.Cleanup(c.Close)
+	until := func(what string, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+
+	c.Open("a")
+	until("the first start", func() bool { return starts.Load() == 1 })
+	c.Enable(false)
+	c.Enable(true)
+	close(proceed)
+
+	first := <-sessions
+	until("the old engine to close", first.closed.Load)
+	until("a new engine", func() bool { return starts.Load() == 2 && c.State() == "active" })
 }

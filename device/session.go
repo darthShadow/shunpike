@@ -40,8 +40,6 @@ type session interface {
 	RoundTripper() http.RoundTripper
 	// SetPolicy applies a policy to connections dialed from now on.
 	SetPolicy(p peerhttp3.Policy) error
-	// Mapped reports whether the engine registers a port-mapped endpoint.
-	Mapped() bool
 }
 
 // launchArgs is what a new engine generation is built from.
@@ -141,19 +139,6 @@ func (s *liveSession) SetPolicy(p peerhttp3.Policy) error { return s.tr.SetPolic
 func (s *liveSession) CloseIdle() { s.tr.CloseIdleConnections() }
 
 func (s *liveSession) Confirmed() bool { return s.eng.Path(s.host).Class == engine.PathDirect }
-
-func (s *liveSession) Mapped() bool {
-	eps, err := s.eng.Endpoints()
-	if err != nil {
-		return false
-	}
-	for _, ep := range eps {
-		if ep.Source == engine.SourcePortMapped {
-			return true
-		}
-	}
-	return false
-}
 
 // Close closes the transport first, so no request is left on a closed engine.
 func (s *liveSession) Close() error {

@@ -55,7 +55,20 @@ func newGateway(t *testing.T, up *upstream, mod func(*Config)) *Gateway {
 	return g
 }
 
-// do serves a request for the URL Open returned, at the handler seam.
+// open stages s and activates it at once, as a caller with nothing to check in
+// between does, and returns the route's URLs.
+func open(g *Gateway, s Spec) ([]string, error) {
+	st, err := g.Stage(s)
+	if err != nil {
+		return nil, err
+	}
+	if err := g.Activate(st); err != nil {
+		return nil, err
+	}
+	return st.URLs, nil
+}
+
+// do serves a request for the URL open returned, at the handler seam.
 func do(g *Gateway, method, target string, hdr http.Header) *httptest.ResponseRecorder {
 	u, err := url.Parse(target)
 	if err != nil {
@@ -92,7 +105,7 @@ func tokenOf(t *testing.T, target string) string {
 func TestOpenReturnsLoopbackURLs(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "") }}
 	g := newGateway(t, up, nil)
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{
 		{Path: "/files/42"},
 		{Path: "/sub/1", Query: QueryExact, RawQuery: "a=1"},
 	}})
@@ -113,7 +126,7 @@ func TestOpenReturnsLoopbackURLs(t *testing.T) {
 func TestOpenRefusesNonCanonicalResources(t *testing.T) {
 	g := newGateway(t, &upstream{}, nil)
 	for _, p := range []string{"", "files", "/a/../b", "/a//b", "/a/", "/a?x=1"} {
-		if _, err := g.Open(Spec{ID: "x", Host: "h", Resources: []Resource{{Path: p}}}); err == nil {
+		if _, err := open(g, Spec{ID: "x", Host: "h", Resources: []Resource{{Path: p}}}); err == nil {
 			t.Errorf("Open accepted resource path %q", p)
 		}
 	}
@@ -123,7 +136,7 @@ func TestOpenRefusesNonCanonicalResources(t *testing.T) {
 func TestScopeMissesReachNoUpstream(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "media") }}
 	g := newGateway(t, up, nil)
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{
 		{Path: "/files/42"},
 		{Path: "/hls/s1/segment", Child: true},
 		{Path: "/sub/1", Query: QueryIdentity, RawQuery: "lang=en&n=2", Extra: []string{"position"}},
@@ -180,11 +193,11 @@ func TestClosedAndReplacedTokensGet404(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "x") }}
 	g := newGateway(t, up, nil)
 	spec := Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}}
-	first, err := g.Open(spec)
+	first, err := open(g, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := g.Open(spec)
+	second, err := open(g, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +207,7 @@ func TestClosedAndReplacedTokensGet404(t *testing.T) {
 	if rec := do(g, "GET", second[0], nil); rec.Code != 200 {
 		t.Fatalf("current token: status %d, want 200", rec.Code)
 	}
-	g.Close("p1")
+	g.Close(RouteRef{ID: "p1"})
 	if rec := do(g, "GET", second[0], nil); rec.Code != 404 {
 		t.Fatalf("closed token: status %d, want 404", rec.Code)
 	}
@@ -203,7 +216,7 @@ func TestClosedAndReplacedTokensGet404(t *testing.T) {
 func TestOneShotAllowsOneGet(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "probe") }}
 	g := newGateway(t, up, nil)
-	urls, err := g.Open(Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", Query: QueryExact, RawQuery: "size=1", OneShot: true}}})
+	urls, err := open(g, Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", Query: QueryExact, RawQuery: "size=1", OneShot: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +238,7 @@ func TestOneShotExpires(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "probe") }}
 	var now atomic.Int64
 	g := newGateway(t, up, func(c *Config) { c.Now = func() time.Time { return time.Unix(0, now.Load()) } })
-	urls, err := g.Open(Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}})
+	urls, err := open(g, Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +256,7 @@ func TestForwardsTheCheckedRequest(t *testing.T) {
 		return reply(r, 206, "0123456789", "Content-Range", "bytes 0-9/100", "Connection", "x-hop", "X-Hop", "1", "Keep-Alive", "timeout=5", "X-Reply", "kept")
 	}}
 	g := newGateway(t, up, nil)
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test:8443", Resources: []Resource{{Path: "/files/42"}}})
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test:8443", Resources: []Resource{{Path: "/files/42"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,8 +282,11 @@ func TestForwardsTheCheckedRequest(t *testing.T) {
 	if got.Host != "files.test:8443" {
 		t.Fatalf("upstream Host = %q, want the logical host", got.Host)
 	}
-	if got.Header.Get("Authorization") != "Bearer secret" || got.Header.Get("Range") != "bytes=0-9" {
+	if got.Header.Get("Range") != "bytes=0-9" {
 		t.Fatalf("end-to-end request headers lost: %v", got.Header)
+	}
+	if got.Header.Get("Authorization") != "" {
+		t.Fatalf("the player's Authorization reached upstream: %v", got.Header)
 	}
 	if got.Header.Get("X-Client-Hop") != "" || got.Header.Get("Te") != "" || got.Header.Get("Connection") != "" {
 		t.Fatalf("hop-by-hop request headers reached upstream: %v", got.Header)
@@ -283,7 +299,7 @@ func TestRedirectBecomesBadGatewayAndNotModifiedPasses(t *testing.T) {
 		return reply(r, status, "", "Location", "https://elsewhere.test/x", "Etag", "\"v1\"")
 	}}
 	g := newGateway(t, up, nil)
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +324,7 @@ func TestMisdirectedPassesAndNotifies(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 421, "wrong host") }}
 	var got []string
 	g := newGateway(t, up, func(c *Config) { c.Hooks.Misdirected = func(ref RouteRef) { got = append(got, ref.ID) } })
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +348,7 @@ func TestFailureHoldsNoSecrets(t *testing.T) {
 	g := newGateway(t, up, func(c *Config) {
 		c.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	})
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +377,7 @@ func TestPortSurvivesAnUpstreamSwap(t *testing.T) {
 	cur.Store(first)
 	g := New(Config{Transport: func() (http.RoundTripper, error) { return cur.Load(), nil }})
 	t.Cleanup(g.Stop)
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,8 +398,8 @@ func TestShutdownRevokesEveryTokenAndRebindsOnResume(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "x") }}
 	g := newGateway(t, up, nil)
 	spec := func(id string) Spec { return Spec{ID: id, Host: "files.test", Resources: []Resource{{Path: "/" + id}}} }
-	a, _ := g.Open(spec("a"))
-	b, _ := g.Open(spec("b"))
+	a, _ := open(g, spec("a"))
+	b, _ := open(g, spec("b"))
 	g.Shutdown()
 	if g.Addr() != "" {
 		t.Fatal("the listener is still bound after Shutdown")
@@ -393,14 +409,14 @@ func TestShutdownRevokesEveryTokenAndRebindsOnResume(t *testing.T) {
 			t.Fatalf("revoked token: status %d, want 404", rec.Code)
 		}
 	}
-	if _, err := g.Open(spec("a")); !errors.Is(err, ErrSuspended) {
+	if _, err := open(g, spec("a")); !errors.Is(err, ErrSuspended) {
 		t.Fatalf("Open while suspended: err = %v, want ErrSuspended", err)
 	}
 	if g.Addr() != "" {
 		t.Fatal("Open bound a listener while suspended")
 	}
 	g.Resume()
-	c, err := g.Open(spec("a"))
+	c, err := open(g, spec("a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +429,7 @@ func TestShutdownRevokesEveryTokenAndRebindsOnResume(t *testing.T) {
 func TestEndedOneShotReleasesTheListener(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "probe") }}
 	g := newGateway(t, up, nil)
-	urls, err := g.Open(Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}})
+	urls, err := open(g, Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,10 +446,10 @@ func TestSweepEndsAnUnfetchedOneShotAndReleasesTheListener(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "probe") }}
 	var now atomic.Int64
 	g := newGateway(t, up, func(c *Config) { c.Now = func() time.Time { return time.Unix(0, now.Load()) } })
-	if _, err := g.Open(Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}}); err != nil {
+	if _, err := open(g, Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.Open(Spec{ID: "plan", Host: "files.test", Resources: []Resource{{Path: "/plan"}}}); err != nil {
+	if _, err := open(g, Spec{ID: "plan", Host: "files.test", Resources: []Resource{{Path: "/plan"}}}); err != nil {
 		t.Fatal(err)
 	}
 	g.Sweep()
@@ -445,11 +461,11 @@ func TestSweepEndsAnUnfetchedOneShotAndReleasesTheListener(t *testing.T) {
 	if g.Has("probe") || !g.Has("plan") || g.Addr() == "" {
 		t.Fatalf("after the life: probe open %v, plan open %v, listener %q; want the plan only", g.Has("probe"), g.Has("plan"), g.Addr())
 	}
-	g.Close("plan")
+	g.Close(RouteRef{ID: "plan"})
 	if g.Addr() != "" {
 		t.Fatal("the listener stayed bound with no route open")
 	}
-	if _, err := g.Open(Spec{ID: "probe2", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}}); err != nil {
+	if _, err := open(g, Spec{ID: "probe2", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}}); err != nil {
 		t.Fatal(err)
 	}
 	now.Store(int64(3 * OneShotLife))
@@ -477,7 +493,7 @@ func TestLateRequestDoesNotCancelTheClaimedOne(t *testing.T) {
 	}}
 	var now atomic.Int64
 	g := newGateway(t, up, func(c *Config) { c.Now = func() time.Time { return time.Unix(0, now.Load()) } })
-	urls, err := g.Open(Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}})
+	urls, err := open(g, Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,14 +523,14 @@ func TestReplacedRouteSurvivesTheEndOfTheOldOne(t *testing.T) {
 		return reply(r, 200, "new")
 	}}
 	g := newGateway(t, up, nil)
-	old, err := g.Open(Spec{ID: "p", Host: "files.test", Resources: []Resource{{Path: "/old", OneShot: true}}})
+	old, err := open(g, Spec{ID: "p", Host: "files.test", Resources: []Resource{{Path: "/old", OneShot: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
 	go func() { do(g, "GET", old[0], nil); close(done) }()
 	<-entered
-	if _, err := g.Open(Spec{ID: "p", Host: "files.test", Resources: []Resource{{Path: "/new"}}}); err != nil {
+	if _, err := open(g, Spec{ID: "p", Host: "files.test", Resources: []Resource{{Path: "/new"}}}); err != nil {
 		t.Fatal(err)
 	}
 	<-done
@@ -526,17 +542,17 @@ func TestReplacedRouteSurvivesTheEndOfTheOldOne(t *testing.T) {
 func TestListenerClosesWhenTheLastRouteCloses(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "x") }}
 	g := newGateway(t, up, nil)
-	if _, err := g.Open(Spec{ID: "a", Host: "files.test", Resources: []Resource{{Path: "/a"}}}); err != nil {
+	if _, err := open(g, Spec{ID: "a", Host: "files.test", Resources: []Resource{{Path: "/a"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.Open(Spec{ID: "b", Host: "files.test", Resources: []Resource{{Path: "/b"}}}); err != nil {
+	if _, err := open(g, Spec{ID: "b", Host: "files.test", Resources: []Resource{{Path: "/b"}}}); err != nil {
 		t.Fatal(err)
 	}
-	g.Close("a")
+	g.Close(RouteRef{ID: "a"})
 	if g.Addr() == "" {
 		t.Fatal("the listener closed while a route was open")
 	}
-	g.Close("b")
+	g.Close(RouteRef{ID: "b"})
 	if g.Addr() != "" {
 		t.Fatal("the listener stayed bound with no route open")
 	}
@@ -545,7 +561,7 @@ func TestListenerClosesWhenTheLastRouteCloses(t *testing.T) {
 func TestStopRefusesLaterOpens(t *testing.T) {
 	g := New(Config{Transport: func() (http.RoundTripper, error) { return nil, errors.New("none") }})
 	g.Stop()
-	if _, err := g.Open(Spec{ID: "a", Host: "h", Resources: []Resource{{Path: "/a"}}}); err == nil {
+	if _, err := open(g, Spec{ID: "a", Host: "h", Resources: []Resource{{Path: "/a"}}}); err == nil {
 		t.Fatal("Open succeeded after Stop")
 	}
 }
@@ -560,7 +576,7 @@ func TestStalledCountsOnlyTimeWaitingForUpstream(t *testing.T) {
 	var now atomic.Int64
 	now.Store(int64(time.Hour)) // a zero instant reads as "not waiting"
 	g := newGateway(t, up, func(c *Config) { c.Now = func() time.Time { return time.Unix(0, now.Load()) } })
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -574,7 +590,10 @@ func TestStalledCountsOnlyTimeWaitingForUpstream(t *testing.T) {
 	if !g.Stalled("p1", time.Unix(0, now.Load()).Add(window), window) {
 		t.Fatal("not stalled after the window")
 	}
-	if n := g.Cancel("p1"); n != 1 {
+	if n := g.Cancel(RouteRef{ID: "p1", Serial: 9}); n != 0 {
+		t.Fatalf("Cancel of another serial canceled %d requests, want 0", n)
+	}
+	if n := g.Cancel(RouteRef{ID: "p1"}); n != 1 {
 		t.Fatalf("Cancel canceled %d requests, want 1", n)
 	}
 	if rec := <-done; rec.Code != http.StatusBadGateway {
@@ -632,7 +651,7 @@ func TestMeterWindowSpansShortRequests(t *testing.T) {
 		c.Window = 2 * time.Second
 		c.Hooks.Window = func(_ RouteRef, kbps int64, _ Totals) { got = append(got, kbps) }
 	})
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -686,7 +705,7 @@ func TestMeterCountsOverlappingRequestsOnce(t *testing.T) {
 		c.Window = 2 * time.Second
 		c.Hooks.Window = func(_ RouteRef, kbps int64, at Totals) { windows <- kbps; ats <- at }
 	})
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,7 +770,7 @@ func TestMeteredRouteReportsWindows(t *testing.T) {
 		c.Window = time.Second
 		c.Hooks.Window = func(_ RouteRef, kbps int64, _ Totals) { got = append(got, kbps) }
 	})
-	urls, err := g.Open(Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
+	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +778,7 @@ func TestMeteredRouteReportsWindows(t *testing.T) {
 	if len(got) == 0 {
 		t.Fatal("a metered route reported no window")
 	}
-	unmetered, err := g.Open(Spec{ID: "p2", Host: "files.test", Resources: []Resource{{Path: "/files/43"}}})
+	unmetered, err := open(g, Spec{ID: "p2", Host: "files.test", Resources: []Resource{{Path: "/files/43"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -778,7 +797,7 @@ func TestNoUpstreamFailureHonorsACanceledRequest(t *testing.T) {
 		c.Transport = func() (http.RoundTripper, error) { return nil, errors.New("no engine is running") }
 		c.Hooks.Failed = func(ref RouteRef) { failed = append(failed, ref) }
 	})
-	urls, err := g.Open(Spec{ID: "p1", Serial: 7, Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
+	urls, err := open(g, Spec{ID: "p1", Serial: 7, Host: "files.test", Resources: []Resource{{Path: "/files/42"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -814,7 +833,7 @@ func TestSetWindowResizesTheWindowNowFilling(t *testing.T) {
 		c.Window = 2 * time.Second
 		c.Hooks.Window = func(_ RouteRef, kbps int64, _ Totals) { got = append(got, kbps) }
 	})
-	urls, err := g.Open(Spec{ID: "p1", Serial: 7, Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
+	urls, err := open(g, Spec{ID: "p1", Serial: 7, Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
 	if err != nil {
 		t.Fatal(err)
 	}

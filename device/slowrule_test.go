@@ -1,6 +1,9 @@
 package device
 
 import (
+	"context"
+	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -151,6 +154,50 @@ func TestZeroKbpsWindowDemotesOnTheNextWindowNotOnItsSample(t *testing.T) {
 	}
 	r.window("a", 0)
 	if fb := r.find(ActionFallback); len(fb) != 1 || fb[0].Reason != "udp_slow" {
+		t.Fatalf("actions = %+v", r.c.Status().Actions)
+	}
+}
+
+// A sample the app cannot take is retired with no reading: the comparison and the
+// advice stay as they were, the route never asks for another sample, and the
+// sample's ID is stale from then on.
+func TestFailSampleRetiresTheSampleAndTheRouteNeverAsksAgain(t *testing.T) {
+	r, s := sampled(t)
+	cmp, advice := r.c.Comparison(), r.c.Advise(context.Background())
+	if err := r.c.FailSample(s.SampleID); err != nil {
+		t.Fatal(err)
+	}
+	if left := r.find(ActionSample); len(left) != 0 {
+		t.Fatalf("the failed sample stayed: %+v", left)
+	}
+	if got := r.c.Comparison(); !reflect.DeepEqual(got, cmp) {
+		t.Fatalf("comparison = %+v, want %+v", got, cmp)
+	}
+	if got := r.c.Advise(context.Background()); got != advice {
+		t.Fatalf("advice = %+v, want %+v", got, advice)
+	}
+	r.window("a", 800)
+	if left := r.find(ActionSample); len(left) != 0 {
+		t.Fatalf("the next slow window asked again: %+v", left)
+	}
+	if err := r.c.FailSample(s.SampleID); !errors.Is(err, ErrStale) {
+		t.Fatalf("a second FailSample gave %v, want ErrStale", err)
+	}
+	if err := r.c.RecordReading(r.reading(false, 20000, "h2", "sample", s.SampleID)); !errors.Is(err, ErrStale) {
+		t.Fatalf("a reading for the failed sample gave %v, want ErrStale", err)
+	}
+}
+
+// A failed sample leaves the rule open to a later one-lane regular reading.
+func TestFailSampleLeavesTheRuleOpenToALaterReading(t *testing.T) {
+	r, s := sampled(t)
+	if err := r.c.FailSample(s.SampleID); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.c.RecordReading(r.reading(false, 20000, "h2", "manual", "")); err != nil {
+		t.Fatal(err)
+	}
+	if fb := r.find(ActionFallback); len(fb) != 1 || fb[0].Reason != "udp_slow" || fb[0].RouteID != "a" {
 		t.Fatalf("actions = %+v", r.c.Status().Actions)
 	}
 }

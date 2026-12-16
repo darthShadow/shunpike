@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -29,6 +30,10 @@ type Resource struct {
 	Query    QueryRule
 	Extra    []string
 	OneShot  bool // one GET; the route's token is revoked when it ends
+	// Headers are sent upstream on this resource's requests. A name here wins over
+	// the same name in the route's Headers. The player's own header of any of these
+	// names never reaches upstream.
+	Headers http.Header
 }
 
 // match reports whether a request path and raw query are in the resource's scope.

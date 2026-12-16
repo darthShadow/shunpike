@@ -1,6 +1,6 @@
 // Package policy holds the rules that decide which path an app should use: the
-// advice order, the network facts, low power, the slow-UDP comparison and the
-// outcome of a failure. It has no clock, engine or lock of its own: the caller
+// advice order, the network facts, the slow-UDP comparison and the outcome of a
+// failure. It has no clock, engine or lock of its own: the caller
 // serializes access and supplies the time, so every decision replays exactly.
 package policy
 
@@ -27,7 +27,6 @@ const (
 	ReasonLocal           = "local_route"
 	ReasonNoCredential    = "no_credential"
 	ReasonHostUnavailable = "host_unavailable"
-	ReasonLowPower        = "low_power"
 	ReasonPathUnconfirmed = "path_unconfirmed"
 )
 
@@ -50,7 +49,6 @@ type Inputs struct {
 	Credential    bool   // a credential counts for advice
 	Strict        bool
 	Local         bool
-	LowPower      bool
 	PathDirect    bool // the host's path is confirmed direct
 }
 
@@ -60,7 +58,8 @@ type Decision struct {
 	RequireHTTP11 bool
 	Reason        string // why the answer is regular; empty for direct
 	// Wait is set when Direct holds because the client is strict: the caller
-	// waits for the path before it answers the app.
+	// asks for a credential, then waits for it and for the path before it answers
+	// the app.
 	Wait bool
 }
 
@@ -69,7 +68,6 @@ type State struct {
 	epoch      int64
 	epochSince time.Time
 	facts      map[Fact]time.Time // fact to expiry
-	need       int64              // NeedKbps of the last route opened on this epoch
 	regular    *Reading
 	direct     *Reading
 }
@@ -82,15 +80,15 @@ func New(now time.Time) *State {
 // Epoch returns the current route epoch.
 func (s *State) Epoch() int64 { return s.epoch }
 
-// SetEpoch makes e the current route epoch. A change drops every fact, reading
-// and need of the old epoch and reports true.
+// SetEpoch makes e the current route epoch. A change drops every fact and
+// reading of the old epoch and reports true.
 func (s *State) SetEpoch(e int64, now time.Time) bool {
 	if e == s.epoch {
 		return false
 	}
 	s.epoch, s.epochSince = e, now
 	s.facts = map[Fact]time.Time{}
-	s.need, s.regular, s.direct = 0, nil, nil
+	s.regular, s.direct = nil, nil
 	return true
 }
 
@@ -132,10 +130,6 @@ func (s *State) Facts(now time.Time) []Fact {
 	slices.Sort(out)
 	return out
 }
-
-// NoteNeed records the need of a plan route opened on this epoch, Regular
-// routes included and one-shot probes not. Low power reads it.
-func (s *State) NoteNeed(kbps int64) { s.need = kbps }
 
 // Record stores r as the latest reading of its class. It refuses a reading
 // that started before the current epoch began.
@@ -213,8 +207,9 @@ func SlowWindowFor(rtt time.Duration) time.Duration {
 	return max(SlowWindow, SlowWindowRTTs*rtt)
 }
 
-// Decide applies the advice rules in order. The first four rules end the
-// answer; strict mode ends it next; then low power, the facts and the path.
+// Decide applies the advice rules in order. The first three rules end the
+// answer; strict mode ends it next, ahead of the credential rule because a
+// strict start waits for enrollment; then the credential, the facts and the path.
 func (s *State) Decide(in Inputs, now time.Time) Decision {
 	switch {
 	case in.Local:
@@ -223,19 +218,10 @@ func (s *State) Decide(in Inputs, now time.Time) Decision {
 		return Decision{Reason: ReasonHostUnavailable}
 	case in.Refused != "":
 		return Decision{Reason: in.Refused}
+	case in.Strict:
+		return Decision{Direct: true, Wait: true}
 	case !in.Credential:
 		return Decision{Reason: ReasonNoCredential}
-	}
-	if in.Strict {
-		return Decision{Direct: true, Wait: true}
-	}
-	if in.LowPower {
-		r := s.Regular(now)
-		if r == nil || s.need <= 0 || r.Kbps >= s.need {
-			return Decision{RequireHTTP11: true, Reason: ReasonLowPower}
-		}
-		// The regular path is known to be too slow for the last route: the
-		// remaining rules decide.
 	}
 	for _, f := range []Fact{UDPBlocked, UDPSlow} {
 		if s.Has(f, now) {
@@ -247,6 +233,26 @@ func (s *State) Decide(in Inputs, now time.Time) Decision {
 	}
 	if in.PathDirect {
 		return Decision{Direct: true}
+	}
+	return Decision{Reason: ReasonPathUnconfirmed}
+}
+
+// StrictStart answers a strict client once its start wait is over: Direct when a
+// credential counts and the path is confirmed. Otherwise the answer is not
+// Direct, and its reason says what the start still lacks, in Decide's order: the
+// credential, a live fact, then the unconfirmed path. A strict client has no
+// regular path, so the caller turns that answer into a stop.
+func (s *State) StrictStart(in Inputs, now time.Time) Decision {
+	switch {
+	case in.Credential && in.PathDirect:
+		return Decision{Direct: true}
+	case !in.Credential:
+		return Decision{Reason: ReasonNoCredential}
+	}
+	for _, f := range []Fact{UDPBlocked, UDPSlow, DirectUnavailable} {
+		if s.Has(f, now) {
+			return Decision{Reason: string(f)}
+		}
 	}
 	return Decision{Reason: ReasonPathUnconfirmed}
 }

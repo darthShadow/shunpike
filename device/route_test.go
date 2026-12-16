@@ -40,7 +40,7 @@ func TestRouteURLsSurviveAnEngineGenerationSwap(t *testing.T) {
 
 func TestRouteWithoutAConfirmedPathRaisesTheFailureAction(t *testing.T) {
 	open := func(r *rig) error {
-		_, err := r.c.OpenRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
+		_, err := r.c.openRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
 		return err
 	}
 	t.Run("fallback", func(t *testing.T) {
@@ -54,9 +54,11 @@ func TestRouteWithoutAConfirmedPathRaisesTheFailureAction(t *testing.T) {
 		if len(acts) != 1 || acts[0].RouteID != "a" || acts[0].Reason != "no_path" || acts[0].RequireHTTP11 {
 			t.Fatalf("actions = %+v", r.c.Status().Actions)
 		}
-		r.c.CloseRoute("a")
+		if err := r.c.DismissAction(acts[0].ID, ""); err != nil {
+			t.Fatal(err)
+		}
 		if left := r.find(ActionFallback); len(left) != 0 {
-			t.Fatalf("CloseRoute left %+v", left)
+			t.Fatalf("DismissAction left %+v", left)
 		}
 	})
 	t.Run("stop when strict", func(t *testing.T) {
@@ -80,17 +82,20 @@ func TestRouteWithoutAConfirmedPathRaisesTheFailureAction(t *testing.T) {
 			t.Fatalf("actions = %+v", r.c.Status().Actions)
 		}
 	})
-	t.Run("an app that rejects the plan abandons the route", func(t *testing.T) {
+	t.Run("an app that rejects the plan fails the open and revokes nothing", func(t *testing.T) {
 		r := newRig(t, nil)
 		r.ready()
-		r.open("a", 0)
-		r.c.Abandon("a", "plan_needs_extra_resource")
+		u := r.open("a", 0)
+		ref := r.c.FailOpen("a", "plan_needs_extra_resource")
 		acts := r.find(ActionFallback)
 		if len(acts) != 1 || acts[0].Reason != "plan_needs_extra_resource" {
 			t.Fatalf("actions = %+v", r.c.Status().Actions)
 		}
-		if r.c.gw.Has("a") {
-			t.Fatal("the abandoned route's token still works")
+		if ref.ID != "a" || ref.Serial == 0 || ref.Serial == r.c.routes["a"].serial {
+			t.Fatalf("FailOpen ref = %+v, want a new serial of route a", ref)
+		}
+		if rec := r.get(u); rec.Code != http.StatusOK {
+			t.Fatalf("the live route stopped serving after a failed open: status %d", rec.Code)
 		}
 	})
 }
@@ -98,13 +103,13 @@ func TestRouteWithoutAConfirmedPathRaisesTheFailureAction(t *testing.T) {
 func TestOpenRouteRefusesAnInvalidRoute(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
-	if _, err := r.c.OpenRoute(Route{Resources: []Resource{{Path: "/a"}}}); !errors.Is(err, ErrInvalid) {
+	if _, err := r.c.openRoute(Route{Resources: []Resource{{Path: "/a"}}}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("no ID: %v", err)
 	}
-	if _, err := r.c.OpenRoute(Route{ID: "a"}); !errors.Is(err, ErrInvalid) {
+	if _, err := r.c.openRoute(Route{ID: "a"}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("no resource: %v", err)
 	}
-	if _, err := r.c.OpenRoute(Route{ID: "a", Resources: []Resource{{Path: "/a/../b"}}}); !errors.Is(err, ErrInvalid) {
+	if _, err := r.c.openRoute(Route{ID: "a", Resources: []Resource{{Path: "/a/../b"}}}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("non-canonical path: %v", err)
 	}
 }
@@ -279,11 +284,11 @@ func TestSlowGoodputRaisesOneBoundedSamplePerRoute(t *testing.T) {
 func TestPacedAndUnknownNeedRoutesAreNotJudged(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
-	if _, err := r.c.OpenRoute(Route{ID: "paced", NeedKbps: 8000, Paced: true, Resources: []Resource{{Path: "/a"}}}); err != nil {
+	if _, err := r.c.openRoute(Route{ID: "paced", NeedKbps: 8000, Paced: true, Resources: []Resource{{Path: "/a"}}}); err != nil {
 		t.Fatal(err)
 	}
 	r.window("paced", 100)
-	if _, err := r.c.OpenRoute(Route{ID: "unknown", Resources: []Resource{{Path: "/b"}}}); err != nil {
+	if _, err := r.c.openRoute(Route{ID: "unknown", Resources: []Resource{{Path: "/b"}}}); err != nil {
 		t.Fatal(err)
 	}
 	r.window("unknown", 100)
@@ -401,7 +406,7 @@ func TestWaitRouteHoldsDemandFromTheWaitToTheOpenRoute(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		urls, err := r.c.OpenRoute(Route{ID: "a", Wait: true, Resources: []Resource{{Path: "/media/a.bin"}}})
+		urls, err := r.c.openRoute(Route{ID: "a", Wait: true, Resources: []Resource{{Path: "/media/a.bin"}}})
 		done <- result{urls, err}
 	}()
 	awaitReadyCalls(t, r, 2) // the readiness watch and the route's wait
@@ -431,7 +436,7 @@ func TestTimedOutWaitRouteReturnsNotReadyWithNoActionAndDropsItsDemand(t *testin
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := r.c.OpenRoute(Route{ID: "a", Wait: true, Resources: []Resource{{Path: "/media/a.bin"}}})
+		_, err := r.c.openRoute(Route{ID: "a", Wait: true, Resources: []Resource{{Path: "/media/a.bin"}}})
 		done <- err
 	}()
 	awaitReadyCalls(t, r, 2)
@@ -458,7 +463,7 @@ func probeRoute(id string) Route {
 func TestEndedProbeReleasesTheListenerAndItsDemand(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
-	urls, err := r.c.OpenRoute(probeRoute("p"))
+	urls, err := r.c.openRoute(probeRoute("p"))
 	if err != nil || len(urls) != 1 {
 		t.Fatalf("OpenRoute = %v, %v", urls, err)
 	}
@@ -478,7 +483,7 @@ func TestEndedProbeReleasesTheListenerAndItsDemand(t *testing.T) {
 func TestUnfetchedProbeEndsWhenItsLifeDoes(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
-	if _, err := r.c.OpenRoute(probeRoute("p")); err != nil {
+	if _, err := r.c.openRoute(probeRoute("p")); err != nil {
 		t.Fatal(err)
 	}
 	r.advance(gateway.OneShotLife - 2*time.Second)
@@ -495,11 +500,11 @@ func TestUnfetchedProbeEndsWhenItsLifeDoes(t *testing.T) {
 	}
 }
 
-// An open that is between its path check and the gateway, or between the gateway
-// and the Client's record, when the app goes to the background binds nothing and
-// is not runnable.
+// An open that is between its path check and the gateway, or between the stage
+// and its activation, when the app goes to the background binds nothing: before
+// the gateway stages it, it is not runnable; before it activates, it is not ready.
 func TestOpenInFlightAcrossABackgroundTransitionBindsNothing(t *testing.T) {
-	for _, stage := range []string{"bind", "publish"} {
+	for stage, want := range map[string]error{"bind": ErrNotRunnable, "publish": ErrNotReady} {
 		t.Run(stage, func(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			r := newRig(t, func(o *clientOptions) {
@@ -513,7 +518,7 @@ func TestOpenInFlightAcrossABackgroundTransitionBindsNothing(t *testing.T) {
 			r.ready()
 			done := make(chan error, 1)
 			go func() {
-				_, err := r.c.OpenRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
+				_, err := r.c.openRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
 				done <- err
 			}()
 			select {
@@ -523,8 +528,8 @@ func TestOpenInFlightAcrossABackgroundTransitionBindsNothing(t *testing.T) {
 			}
 			SetPlatform(Platform{})
 			close(release)
-			if err := <-done; !errors.Is(err, ErrNotRunnable) {
-				t.Fatalf("err = %v, want ErrNotRunnable", err)
+			if err := <-done; !errors.Is(err, want) {
+				t.Fatalf("err = %v, want %v", err, want)
 			}
 			if addr := r.c.gw.Addr(); addr != "" || r.c.gw.Has("a") {
 				t.Fatalf("the gateway holds listener %q and route a = %v while suspended", addr, r.c.gw.Has("a"))
@@ -577,7 +582,7 @@ func TestWaitRouteWithNoHostReturnsNotReadyAndRaisesNoAction(t *testing.T) {
 	r := newRig(t, nil)
 	rt := probeRoute("p")
 	rt.Wait = true
-	if _, err := r.c.OpenRoute(rt); !errors.Is(err, ErrNotReady) {
+	if _, err := r.c.openRoute(rt); !errors.Is(err, ErrNotReady) {
 		t.Fatalf("err = %v, want ErrNotReady", err)
 	}
 	if acts := r.c.Status().Actions; len(acts) != 0 {
@@ -591,7 +596,7 @@ func TestRegularRouteWithTheSameIDRetiresTheDirectRoute(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
 	u := r.open("a", 8000)
-	if urls, err := r.c.OpenRoute(Route{ID: "a", NeedKbps: 3000, Regular: true}); err != nil || len(urls) != 0 {
+	if urls, err := r.c.openRoute(Route{ID: "a", NeedKbps: 3000, Regular: true}); err != nil || len(urls) != 0 {
 		t.Fatalf("regular open = %v, %v", urls, err)
 	}
 	if rec := r.get(u); rec.Code != http.StatusNotFound {
@@ -617,7 +622,7 @@ func TestUnavailableHostRaisesTheFallbackOfEachRevokedPlanRoute(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
 	u := r.open("a", 0)
-	if _, err := r.c.OpenRoute(probeRoute("p")); err != nil {
+	if _, err := r.c.openRoute(probeRoute("p")); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.c.SetHost(Host{}); err != nil {
@@ -637,7 +642,7 @@ func TestUnavailableHostRaisesTheFallbackOfEachRevokedPlanRoute(t *testing.T) {
 func TestMisdirectedProbeRaisesNoPlanAction(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
-	urls, err := r.c.OpenRoute(probeRoute("p"))
+	urls, err := r.c.openRoute(probeRoute("p"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -746,7 +751,7 @@ func TestFailedUpstreamRequestOnALostPathFallsBack(t *testing.T) {
 func TestLateMisdirectedFromARetiredRouteChangesNothing(t *testing.T) {
 	retire := map[string]func(r *rig){
 		"regular plan of the same ID": func(r *rig) {
-			if _, err := r.c.OpenRoute(Route{ID: "a", Regular: true}); err != nil {
+			if _, err := r.c.openRoute(Route{ID: "a", Regular: true}); err != nil {
 				r.t.Fatal(err)
 			}
 		},
@@ -761,7 +766,7 @@ func TestLateMisdirectedFromARetiredRouteChangesNothing(t *testing.T) {
 			r.ready()
 			var target string
 			if name == "probe expired" {
-				urls, err := r.c.OpenRoute(probeRoute("a"))
+				urls, err := r.c.openRoute(probeRoute("a"))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -801,7 +806,7 @@ func TestProbeIsNeverServedWhileTheLocalRouteIsActive(t *testing.T) {
 			r.c.SetLocalRoute(true)
 			rt := probeRoute("p")
 			rt.Wait = wait
-			if _, err := r.c.OpenRoute(rt); !errors.Is(err, ErrNotReady) {
+			if _, err := r.c.openRoute(rt); !errors.Is(err, ErrNotReady) {
 				t.Fatalf("wait=%v: err = %v, want ErrNotReady", wait, err)
 			}
 			if r.c.gw.Has("p") || r.c.gw.Addr() != "" || len(r.find(ActionFallback))+len(r.find(ActionStop)) != 0 {
@@ -822,7 +827,7 @@ func TestProbeIsNeverServedWhileTheLocalRouteIsActive(t *testing.T) {
 		rt.Wait = true
 		done := make(chan error, 1)
 		go func() {
-			_, err := r.c.OpenRoute(rt)
+			_, err := r.c.openRoute(rt)
 			done <- err
 		}()
 		awaitReadyCalls(t, r, 2)
@@ -839,7 +844,7 @@ func TestProbeIsNeverServedWhileTheLocalRouteIsActive(t *testing.T) {
 		r := newRig(t, nil)
 		r.ready()
 		plan := r.open("a", 0)
-		urls, err := r.c.OpenRoute(probeRoute("p"))
+		urls, err := r.c.openRoute(probeRoute("p"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -849,6 +854,195 @@ func TestProbeIsNeverServedWhileTheLocalRouteIsActive(t *testing.T) {
 		}
 		if rec := r.get(plan); rec.Code != http.StatusOK {
 			t.Fatalf("a plan route answered %d, want it untouched", rec.Code)
+		}
+	})
+}
+
+// A close names one open. After the app opens a plan again under the same ID, a
+// close of the first open reaches nothing of the second.
+func TestCloseRef(t *testing.T) {
+	t.Run("a retired open's close leaves its successor serving", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		r.open("a", 0)
+		first := r.liveRef("a")
+		SetPlatform(Platform{})
+		SetPlatform(Platform{Foreground: true})
+		waitFor(t, func() bool { return r.sessionCount() == 2 })
+		second := r.open("a", 0)
+		r.c.CloseRoute(first)
+		r.expectServing(second, "the second open after a close of the first")
+		if got := r.liveRef("a"); got == first {
+			t.Fatalf("the reopen kept serial %d", got.Serial)
+		}
+	})
+	t.Run("the live open's close revokes it and satisfies only its own actions", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		u := r.open("a", 8000)
+		live := r.liveRef("a")
+		r.window("a", 1000)
+		if len(r.find(ActionSample)) != 1 {
+			t.Fatalf("actions = %+v, want the open's sample", r.c.Status().Actions)
+		}
+		r.c.FailOpen("a", "plan_needs_extra_resource") // another open's action
+		r.c.CloseRoute(live)
+		r.expectGone(u, "the closed open's token")
+		if len(r.find(ActionSample)) != 0 {
+			t.Fatalf("the closed open's sample stayed: %+v", r.c.Status().Actions)
+		}
+		if acts := r.find(ActionFallback); len(acts) != 1 || acts[0].Reason != "plan_needs_extra_resource" {
+			t.Fatalf("the other open's action = %+v, want it kept", r.c.Status().Actions)
+		}
+	})
+	t.Run("a close never drops a reopen entry", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		r.open("a", 0)
+		ref := r.liveRef("a")
+		SetPlatform(Platform{})
+		SetPlatform(Platform{Foreground: true})
+		r.c.CloseRoute(ref)
+		if acts := r.find(ActionReopen); len(acts) != 1 || len(acts[0].RouteIDs) != 1 {
+			t.Fatalf("actions = %+v, want the reopen request kept", r.c.Status().Actions)
+		}
+	})
+	t.Run("a Regular open closes by its serial", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		st := r.stage(Route{ID: "a", Regular: true})
+		if err := st.Activate(); err != nil {
+			t.Fatal(err)
+		}
+		r.c.CloseRoute(RouteRef{ID: "a", Serial: st.Ref().Serial + 1})
+		r.c.mu.Lock()
+		kept := r.c.regular["a"]
+		r.c.mu.Unlock()
+		if kept != st.Ref().Serial {
+			t.Fatal("another serial's close dropped the Regular open")
+		}
+		r.c.CloseRoute(st.Ref())
+		r.c.mu.Lock()
+		_, still := r.c.regular["a"]
+		r.c.mu.Unlock()
+		if still {
+			t.Fatal("the Regular open's own close left it recorded")
+		}
+	})
+}
+
+// A close satisfies the actions of the open it names even when that open is not
+// live: a stage that failed, or a route that a host change revoked.
+func TestCloseRefClearsItsOwnActions(t *testing.T) {
+	t.Run("a failed stage", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		live := r.open("a", 0)
+		r.session(1).setClass(engine.PathNone)
+		_, err := r.c.StageRoute(context.Background(), mediaRoute("a"))
+		var oe *OpenError
+		if !errors.As(err, &oe) {
+			t.Fatalf("err = %v, want an *OpenError", err)
+		}
+		if len(r.find(ActionFallback)) != 1 {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+		r.c.CloseRoute(oe.Ref)
+		if left := r.find(ActionFallback); len(left) != 0 {
+			t.Fatalf("the failed stage's action stayed: %+v", left)
+		}
+		r.expectServing(live, "the live route after closing a failed stage's ref")
+	})
+	t.Run("a route that a host change revoked", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		r.open("a", 0)
+		old := r.liveRef("a")
+		h := testHost()
+		h.NodeKey[1] = 9
+		if err := r.c.SetHost(h); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.find(ActionFallback)) != 1 {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+		r.c.CloseRoute(old)
+		if left := r.find(ActionFallback); len(left) != 0 {
+			t.Fatalf("the revoked route's action stayed: %+v", left)
+		}
+	})
+	t.Run("another open's action stays", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		first := r.c.FailOpen("a", "one")
+		second := r.c.FailOpen("a", "two")
+		r.c.CloseRoute(first)
+		left := r.find(ActionFallback)
+		if len(left) != 1 || left[0].Reason != "two" || left[0].serial != second.Serial {
+			t.Fatalf("actions = %+v, want only the second open's", r.c.Status().Actions)
+		}
+	})
+}
+
+// An action leaves with the call that handles it; a gone one is stale.
+func TestDismiss(t *testing.T) {
+	t.Run("a retired action is stale and changes nothing", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		u := r.open("a", 0)
+		r.c.FailOpen("a", "")
+		id := r.find(ActionFallback)[0].ID
+		if err := r.c.DismissAction(id, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.c.DismissAction(id, ""); !errors.Is(err, ErrStale) {
+			t.Fatalf("second dismissal: %v, want ErrStale", err)
+		}
+		if err := r.c.DismissAction("a-never-raised", ""); !errors.Is(err, ErrStale) {
+			t.Fatalf("an unknown action: %v, want ErrStale", err)
+		}
+		r.expectServing(u, "the live route after a dismissal")
+	})
+	t.Run("one plan of a reopen request leaves the other listed", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		r.open("a", 0)
+		r.open("b", 0)
+		SetPlatform(Platform{})
+		SetPlatform(Platform{Foreground: true})
+		act := r.find(ActionReopen)[0]
+		if err := r.c.DismissAction(act.ID, "a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.c.DismissAction(act.ID, "a"); !errors.Is(err, ErrStale) {
+			t.Fatalf("the same entry again: %v, want ErrStale", err)
+		}
+		left := r.find(ActionReopen)
+		if len(left) != 1 || len(left[0].RouteIDs) != 1 || left[0].RouteIDs[0] != "b" {
+			t.Fatalf("actions = %+v, want the request to list b", r.c.Status().Actions)
+		}
+		if err := r.c.DismissAction(act.ID, "b"); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.find(ActionReopen)) != 0 {
+			t.Fatalf("the emptied request stayed: %+v", r.c.Status().Actions)
+		}
+	})
+	t.Run("an action with its own answering call is refused", func(t *testing.T) {
+		r := newRig(t, nil)
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentCommitted)
+		acts := r.find(ActionCredential)
+		if len(acts) != 1 {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+		if err := r.c.DismissAction(acts[0].ID, ""); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("a credential request: %v, want ErrInvalid", err)
+		}
+		if len(r.find(ActionCredential)) != 1 {
+			t.Fatal("the credential request was dropped")
 		}
 	})
 }

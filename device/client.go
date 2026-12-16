@@ -39,9 +39,9 @@ type Client struct {
 	budget func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc)
 	// probe reports whether a STUN probe of the servers got no reply.
 	probe func(ctx context.Context, log *slog.Logger, servers []string) bool
-	// openHook is a test's step between the stages of OpenRoute that run outside
-	// the lock: "bind" before the gateway opens the route, "publish" before the
-	// Client records it.
+	// openHook is a test's step between the stages of an open that run outside the
+	// lock: "bind" before the gateway stages the route, "publish" before Activate
+	// rechecks and records it.
 	openHook func(stage string)
 	warm     *warm.Controller[session]
 	gw       *gateway.Gateway
@@ -61,6 +61,7 @@ type Client struct {
 	cred    credential
 	pending *credRequest
 	refused string
+	enroll  enrollBackoff
 	nextReq int
 	nextAct int
 	// nextSample numbers sample requests.
@@ -71,6 +72,11 @@ type Client struct {
 	actions     []Action
 	state       *policy.State
 	routes      map[string]*route
+	// stages are the routes that StageRoute made and Activate has not yet made live,
+	// by serial. regular maps the ID of each Regular open to its serial: such an open
+	// serves nothing, so suspension, metering and reopen never see it.
+	stages  map[uint64]*stage
+	regular map[string]uint64
 	// readDirect and readRegular are the full readings behind the state's
 	// evidence, for Comparison; they follow the state's epoch.
 	readDirect, readRegular *Reading
@@ -78,7 +84,10 @@ type Client struct {
 	// reopen lists the routes it closed.
 	suspended bool
 	reopen    []string
-	coord     coordState
+	// backgroundMedia is this Client's claim that the app plays its media in the
+	// background; it keeps the Client visible while the app is away.
+	backgroundMedia bool
+	coord           coordState
 }
 
 // clientOptions replace the Client's clocks, launcher and loops in tests.
@@ -114,6 +123,7 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 	c := &Client{
 		log: cfg.Logger, now: o.now, launch: o.launch, sleep: o.sleep, budget: o.budget, probe: o.probe, tlsBase: o.tlsBase, openHook: o.openHook,
 		stop: make(chan struct{}), changed: make(chan struct{}), routes: map[string]*route{},
+		stages: map[uint64]*stage{}, regular: map[string]uint64{},
 		priv: priv, key: engine.NodePrivateFromBytes(priv),
 	}
 	if c.log == nil {
@@ -152,7 +162,7 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 		Inline:  o.inline,
 	})
 	c.warm.Enable(false)
-	c.warm.SetVisible(p.Foreground || p.BackgroundMedia)
+	c.warm.SetVisible(p.Foreground)
 	c.settleNow()
 	registerClient(c)
 	if !o.noTick {
@@ -260,9 +270,6 @@ func (c *Client) statusLocked() Status {
 		st.Path = "local"
 	case c.host.Available && c.pathDirectLocked():
 		st.Path = "direct"
-		if sess, ok := c.warm.Session(); ok && sess.Mapped() {
-			st.Path = "direct_mapped"
-		}
 	}
 	for _, f := range c.state.Facts(now) {
 		st.Facts = append(st.Facts, string(f))
@@ -336,11 +343,15 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.backgroundMedia = false
 	c.cancelCoordLocked()
+	var fx effects
+	c.discardStagesLocked(&fx)
 	close(c.stop)
 	close(c.changed)
 	c.changed = make(chan struct{})
 	c.mu.Unlock()
+	fx.run()
 	unregisterClient(c)
 	c.warm.Close()
 	c.gw.Stop()

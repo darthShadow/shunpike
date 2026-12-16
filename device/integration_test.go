@@ -209,7 +209,7 @@ func TestKnobChangeKeepsOneEngineAndBothReadsFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	urls, err := c.OpenRoute(Route{ID: "hold", Wait: true, Resources: []Resource{{Path: "/hold"}}})
+	urls, err := c.openRoute(Route{ID: "hold", Wait: true, Resources: []Resource{{Path: "/hold"}}})
 	if err != nil {
 		t.Fatalf("OpenRoute(hold): %v", err)
 	}
@@ -232,7 +232,7 @@ func TestKnobChangeKeepsOneEngineAndBothReadsFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	quickURLs, err := c.OpenRoute(Route{ID: "quick", Wait: true, Resources: []Resource{{Path: "/quick"}}})
+	quickURLs, err := c.openRoute(Route{ID: "quick", Wait: true, Resources: []Resource{{Path: "/quick"}}})
 	if err != nil {
 		t.Fatalf("OpenRoute(quick): %v", err)
 	}

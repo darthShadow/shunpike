@@ -30,9 +30,15 @@ import (
 	"time"
 )
 
-// OneShotLife is how long after Open a route with a one-shot resource stays
+// OneShotLife is how long after Activate a route with a one-shot resource stays
 // valid when its request never arrives.
 const OneShotLife = 10 * time.Second
+
+// StageLife is how long a staged route stays valid when nothing activates it.
+// It is a starting value for the lab to set: a stage waits for its caller to
+// decode the plan and check for a cancel, so it is a wide margin beyond the
+// readiness wait that precedes it.
+const StageLife = 30 * time.Second
 
 const bufferSize = 32 << 10
 
@@ -40,9 +46,25 @@ const bufferSize = 32 << 10
 // still being written before its connection is cut.
 const drainTime = 5 * time.Second
 
-// ErrSuspended is returned by Open between Shutdown and Resume: nothing may bind
+// ErrSuspended is returned by Stage between Shutdown and Resume: nothing may bind
 // a listener while the app is suspended.
 var ErrSuspended = errors.New("gateway: suspended")
+
+// ErrNotStaged is returned by Activate for a stage that was already activated or
+// discarded, that expired, or that a shutdown swept away.
+var ErrNotStaged = errors.New("gateway: not staged")
+
+// ErrNoRoute is returned by SetHeaders when ref is not the live route: it never
+// opened, ended, or a newer route of the same ID replaced it.
+var ErrNoRoute = errors.New("gateway: no such route")
+
+// The refusals of route headers name the field and never hold a value, because
+// the caller passes the text on to an app.
+var (
+	errHeaderName  = errors.New("gateway: a route header name is not allowed")
+	errHeaderValue = errors.New("gateway: a route header value is not allowed")
+	errHeaderCount = errors.New("gateway: route headers need one set per resource")
+)
 
 // Hooks receive upstream events. They run on request goroutines, outside the
 // gateway's locks, and return promptly. A nil hook is skipped.
@@ -90,6 +112,12 @@ type Spec struct {
 	// Window is the read time of the route's goodput window; zero means
 	// Config.Window.
 	Window time.Duration
+	// Headers are sent upstream on every request of the route, in memory only; a
+	// resource's own Headers win over them. The player's Authorization, Cookie and
+	// any header of a name that the route or the matched resource injects are
+	// dropped from its request first, so the player can neither read nor replace
+	// them.
+	Headers http.Header
 }
 
 type route struct {
@@ -97,11 +125,24 @@ type route struct {
 	serial    uint64
 	host      string
 	token     string
+	headers   http.Header // injected on every request; canonical names; guarded by Gateway.mu once live
 	resources []Resource
 	meter     *routeMeter // nil when the route is not metered
-	deadline  time.Time   // set when a resource is one-shot
+	deadline  time.Time   // set at activation when a resource is one-shot
+	stagedAt  time.Time   // when Stage minted the route
 	claimed   bool        // a one-shot request has started
 	requests  map[*request]struct{}
+}
+
+// Staged is a route that Stage minted and Activate has not made live. Its token
+// is not served until then. It holds the token and nothing of the gateway's own
+// state: Activate and Discard look the stage up, so a caller's copy reaches no
+// route.
+type Staged struct {
+	// URLs are the loopback URLs, one per resource, that the route serves once
+	// it is active.
+	URLs  []string
+	token string
 }
 
 func (r *route) ref() RouteRef { return RouteRef{ID: r.id, Serial: r.serial} }
@@ -134,15 +175,18 @@ type Gateway struct {
 	srv    *http.Server
 	routes map[string]*route
 	tokens map[string]*route
+	// stages holds the staged routes by token. A stage is not served, but it holds
+	// the listener open, because its URLs name the port.
+	stages map[string]*route
 	closed bool
-	// suspended is set by Shutdown and cleared by Resume; Open binds nothing
+	// suspended is set by Shutdown and cleared by Resume; Stage binds nothing
 	// while it is set.
 	suspended bool
 }
 
-// New returns a Gateway that listens on loopback when its first route opens.
+// New returns a Gateway that listens on loopback when its first route is staged.
 func New(c Config) *Gateway {
-	g := &Gateway{cfg: c, log: c.Logger, now: c.Now, routes: map[string]*route{}, tokens: map[string]*route{}}
+	g := &Gateway{cfg: c, log: c.Logger, now: c.Now, routes: map[string]*route{}, tokens: map[string]*route{}, stages: map[string]*route{}}
 	if g.log == nil {
 		g.log = slog.New(slog.DiscardHandler)
 	}
@@ -153,9 +197,11 @@ func New(c Config) *Gateway {
 	return g
 }
 
-// Open mints a token for s and returns one loopback URL per resource. Opening
-// an ID that is open replaces the route and revokes its old token.
-func (g *Gateway) Open(s Spec) ([]string, error) {
+// Stage mints a token for s and returns the route as a stage with one loopback
+// URL per resource. A stage serves nothing and replaces nothing until Activate
+// makes it live; it holds the listener open, so its URLs keep their port. A
+// stage that nothing activates ends after StageLife.
+func (g *Gateway) Stage(s Spec) (*Staged, error) {
 	if s.ID == "" || s.Host == "" || len(s.Resources) == 0 {
 		return nil, errors.New("gateway: a route needs an ID, a host and a resource")
 	}
@@ -169,15 +215,22 @@ func (g *Gateway) Open(s Spec) ([]string, error) {
 			}
 		}
 	}
+	hdr, err := copyHeaders(s.Headers)
+	if err != nil {
+		return nil, err
+	}
+	resources := slices.Clone(s.Resources)
+	for i := range resources {
+		if resources[i].Headers, err = copyHeaders(resources[i].Headers); err != nil {
+			return nil, err
+		}
+	}
 	var b [16]byte
 	_, _ = rand.Read(b[:])
-	rt := &route{id: s.ID, serial: s.Serial, host: s.Host, token: hex.EncodeToString(b[:]), resources: slices.Clone(s.Resources), requests: map[*request]struct{}{}}
+	rt := &route{id: s.ID, serial: s.Serial, host: s.Host, token: hex.EncodeToString(b[:]), headers: hdr, resources: resources, requests: map[*request]struct{}{}}
 	window := cmp.Or(s.Window, g.cfg.Window)
 	if s.Meter && g.cfg.Window > 0 {
 		rt.meter = newRouteMeter(window)
-	}
-	if rt.oneShot() {
-		rt.deadline = g.now().Add(OneShotLife)
 	}
 	g.mu.Lock()
 	if g.closed {
@@ -192,8 +245,8 @@ func (g *Gateway) Open(s Spec) ([]string, error) {
 		g.mu.Unlock()
 		return nil, err
 	}
-	g.revokeLocked(g.routes[s.ID])
-	g.routes[rt.id], g.tokens[rt.token] = rt, rt
+	rt.stagedAt = g.now()
+	g.stages[rt.token] = rt
 	addr := g.ln.Addr().String()
 	g.mu.Unlock()
 	urls := make([]string, len(rt.resources))
@@ -204,7 +257,149 @@ func (g *Gateway) Open(s Spec) ([]string, error) {
 			urls[i] += "?" + res.RawQuery
 		}
 	}
-	return urls, nil
+	return &Staged{URLs: urls, token: rt.token}, nil
+}
+
+// copyHeaders returns a deep copy of h with canonical names, or the refusal of a
+// name or value the gateway will not send. It returns nil for a nil or empty h.
+func copyHeaders(h http.Header) (http.Header, error) {
+	if len(h) == 0 {
+		return nil, nil
+	}
+	out := make(http.Header, len(h))
+	for k, vs := range h {
+		if !validHeaderName(k) {
+			return nil, errHeaderName
+		}
+		for _, v := range vs {
+			// Every control byte but HTAB: a line break splits the header, and the
+			// others are no part of a value.
+			if strings.IndexFunc(v, func(r rune) bool { return r < ' ' && r != '\t' || r == 0x7f }) >= 0 {
+				return nil, errHeaderValue
+			}
+		}
+		ck := http.CanonicalHeaderKey(k)
+		out[ck] = append(out[ck], vs...)
+	}
+	return out, nil
+}
+
+// validHeaderName reports whether name is an RFC 9110 token that the gateway may
+// inject: the request's Host and framing, and the hop-by-hop headers, are the
+// gateway's own.
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	ck := http.CanonicalHeaderKey(name)
+	return ck != "Host" && ck != "Content-Length" && !slices.Contains(hopByHop, ck)
+}
+
+// SetHeaders replaces the route's injected headers and, when resources is not nil,
+// each resource's, for requests that start after the call; a request in flight
+// keeps what it started with. h replaces the route's set. resources has one
+// element per resource: a nil element keeps that resource's headers, any other
+// element, an empty one too, replaces them. It returns ErrNoRoute when ref is not
+// the live route, so a call about a retired route reaches nothing of its
+// successor, and changes nothing when it refuses a header.
+func (g *Gateway) SetHeaders(ref RouteRef, h http.Header, resources []http.Header) error {
+	hdr, err := copyHeaders(h)
+	if err != nil {
+		return err
+	}
+	set := make([]http.Header, len(resources))
+	for i, rh := range resources {
+		if rh == nil {
+			continue
+		}
+		if set[i], err = copyHeaders(rh); err != nil {
+			return err
+		}
+		if set[i] == nil {
+			set[i] = http.Header{}
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	rt := g.routes[ref.ID]
+	if rt == nil || rt.serial != ref.Serial {
+		return ErrNoRoute
+	}
+	if resources != nil && len(resources) != len(rt.resources) {
+		return errHeaderCount
+	}
+	rt.headers = hdr
+	for i, rh := range set {
+		if rh != nil {
+			rt.resources[i].Headers = rh
+		}
+	}
+	return nil
+}
+
+// Activate makes a stage live: its token is served from now on, and a live route
+// of the same ID is replaced and its old token revoked. A one-shot route's life
+// starts here. It fails with ErrNotStaged for a stage that was activated,
+// discarded, swept or lost to a shutdown, and with ErrSuspended or net.ErrClosed
+// while the gateway is not serving.
+func (g *Gateway) Activate(st *Staged) error {
+	if st == nil {
+		return ErrNotStaged
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return net.ErrClosed
+	}
+	if g.suspended {
+		g.mu.Unlock()
+		return ErrSuspended
+	}
+	rt := g.stages[st.token]
+	if rt == nil {
+		g.mu.Unlock()
+		return ErrNotStaged
+	}
+	delete(g.stages, rt.token)
+	if !g.now().Before(rt.stagedAt.Add(StageLife)) {
+		closeIdle := g.detachIdleLocked()
+		g.mu.Unlock()
+		if closeIdle != nil {
+			closeIdle()
+		}
+		return ErrNotStaged
+	}
+	if rt.oneShot() {
+		rt.deadline = g.now().Add(OneShotLife)
+	}
+	g.revokeLocked(g.routes[rt.id])
+	g.routes[rt.id], g.tokens[rt.token] = rt, rt
+	g.mu.Unlock()
+	return nil
+}
+
+// Discard ends a stage that was not activated. It does nothing for a stage that
+// is live or gone. When nothing else holds the listener it closes.
+func (g *Gateway) Discard(st *Staged) {
+	if st == nil {
+		return
+	}
+	g.mu.Lock()
+	delete(g.stages, st.token)
+	closeIdle := g.detachIdleLocked()
+	g.mu.Unlock()
+	if closeIdle != nil {
+		closeIdle()
+	}
 }
 
 func (g *Gateway) listenLocked() error {
@@ -246,10 +441,15 @@ func (g *Gateway) Addr() string {
 	return g.ln.Addr().String()
 }
 
-// Close revokes route id at once. When no route is left the listener closes.
-func (g *Gateway) Close(id string) {
+// Close revokes the route ref names at once. It does nothing when the route
+// under that ID is a newer generation, so a close that a retired route raised
+// late cannot revoke the route that replaced it. When no route or stage is left
+// the listener closes.
+func (g *Gateway) Close(ref RouteRef) {
 	g.mu.Lock()
-	g.revokeLocked(g.routes[id])
+	if rt := g.routes[ref.ID]; rt != nil && rt.serial == ref.Serial {
+		g.revokeLocked(rt)
+	}
 	closeIdle := g.detachIdleLocked()
 	g.mu.Unlock()
 	if closeIdle != nil {
@@ -257,12 +457,12 @@ func (g *Gateway) Close(id string) {
 	}
 }
 
-// detachIdleLocked detaches the server when no route is open and returns the
-// function that closes it, for the caller to run after it releases g.mu. The
-// listener stops accepting at once; a response still being written finishes
-// first, because the caller may be that response's own handler.
+// detachIdleLocked detaches the server when no route is open and no stage waits,
+// and returns the function that closes it, for the caller to run after it
+// releases g.mu. The listener stops accepting at once; a response still being
+// written finishes first, because the caller may be that response's own handler.
 func (g *Gateway) detachIdleLocked() func() {
-	if len(g.routes) > 0 || g.srv == nil {
+	if len(g.routes) > 0 || len(g.stages) > 0 || g.srv == nil {
 		return nil
 	}
 	srv, ln := g.srv, g.ln
@@ -280,13 +480,19 @@ func (g *Gateway) detachIdleLocked() func() {
 }
 
 // Sweep revokes every one-shot route whose life has ended, whether or not its
-// request came, and closes the listener when no route is left.
+// request came, ends every stage older than StageLife, and closes the listener
+// when no route or stage is left.
 func (g *Gateway) Sweep() {
 	now := g.now()
 	g.mu.Lock()
 	for _, rt := range g.routes {
 		if rt.oneShot() && !now.Before(rt.deadline) {
 			g.revokeLocked(rt)
+		}
+	}
+	for tok, rt := range g.stages {
+		if !now.Before(rt.stagedAt.Add(StageLife)) {
+			delete(g.stages, tok)
 		}
 	}
 	closeIdle := g.detachIdleLocked()
@@ -296,14 +502,15 @@ func (g *Gateway) Sweep() {
 	}
 }
 
-// Shutdown closes the listener and revokes every token. Open fails with
-// ErrSuspended until Resume.
+// Shutdown closes the listener, revokes every token and ends every stage. Stage
+// and Activate fail with ErrSuspended until Resume.
 func (g *Gateway) Shutdown() {
 	g.mu.Lock()
 	g.suspended = true
 	for _, rt := range g.routes {
 		g.revokeLocked(rt)
 	}
+	clear(g.stages)
 	srv := g.srv
 	g.srv, g.ln = nil, nil
 	g.mu.Unlock()
@@ -312,14 +519,14 @@ func (g *Gateway) Shutdown() {
 	}
 }
 
-// Resume lets Open bind a listener again after Shutdown.
+// Resume lets Stage bind a listener again after Shutdown.
 func (g *Gateway) Resume() {
 	g.mu.Lock()
 	g.suspended = false
 	g.mu.Unlock()
 }
 
-// Stop shuts the gateway down for good: a later Open fails.
+// Stop shuts the gateway down for good: a later Stage fails.
 func (g *Gateway) Stop() {
 	g.mu.Lock()
 	g.closed = true
@@ -327,13 +534,14 @@ func (g *Gateway) Stop() {
 	g.Shutdown()
 }
 
-// Cancel cancels the open requests of route id and reports how many it
-// canceled. The route stays open.
-func (g *Gateway) Cancel(id string) int {
+// Cancel cancels the open requests of the route ref names and reports how many it
+// canceled. The route stays open. A ref of another open of the same ID, one that a
+// later open replaced, cancels nothing.
+func (g *Gateway) Cancel(ref RouteRef) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	rt := g.routes[id]
-	if rt == nil {
+	rt := g.routes[ref.ID]
+	if rt == nil || rt.serial != ref.Serial {
 		return 0
 	}
 	for rq := range rt.requests {
@@ -396,35 +604,37 @@ func (g *Gateway) Has(id string) bool {
 	return g.routes[id] != nil
 }
 
-// lookup finds the route and resource a request is allowed to reach, and the
-// path to forward. It reports false for every request outside every scope.
-func (g *Gateway) lookup(r *http.Request) (rt *route, res Resource, rest string, ok bool) {
+// lookup finds the route and resource a request is allowed to reach, the path to
+// forward, and the headers to inject: one snapshot of the route's and the
+// resource's sets, taken as the request starts, the resource's name winning. It
+// reports false for every request outside every scope.
+func (g *Gateway) lookup(r *http.Request) (rt *route, res Resource, rest string, inject http.Header, ok bool) {
 	u := r.URL
 	if u == nil || u.RawPath != "" || u.Path == "" || path.Clean(u.Path) != u.Path {
-		return nil, Resource{}, "", false
+		return nil, Resource{}, "", nil, false
 	}
 	p, found := strings.CutPrefix(u.Path, "/d/")
 	if !found {
-		return nil, Resource{}, "", false
+		return nil, Resource{}, "", nil, false
 	}
 	i := strings.IndexByte(p, '/')
 	if i <= 0 {
-		return nil, Resource{}, "", false
+		return nil, Resource{}, "", nil, false
 	}
 	token, rest := p[:i], p[i:]
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		return nil, Resource{}, "", false
+		return nil, Resource{}, "", nil, false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	rt = g.tokens[token]
 	if rt == nil {
-		return nil, Resource{}, "", false
+		return nil, Resource{}, "", nil, false
 	}
 	// A request after the life ended is refused; revoking, and so cancelling a
 	// request that is already open, belongs to Sweep.
 	if rt.oneShot() && !g.now().Before(rt.deadline) {
-		return nil, Resource{}, "", false
+		return nil, Resource{}, "", nil, false
 	}
 	for _, c := range rt.resources {
 		if !c.match(rest, u.RawQuery) {
@@ -432,13 +642,30 @@ func (g *Gateway) lookup(r *http.Request) (rt *route, res Resource, rest string,
 		}
 		if c.OneShot {
 			if r.Method != http.MethodGet || rt.claimed {
-				return nil, Resource{}, "", false
+				return nil, Resource{}, "", nil, false
 			}
 			rt.claimed = true
 		}
-		return rt, c, rest, true
+		inject = make(http.Header, len(rt.headers)+len(c.Headers))
+		for k, vs := range rt.headers {
+			inject[k] = slices.Clone(vs)
+		}
+		for k, vs := range c.Headers {
+			inject[k] = slices.Clone(vs)
+		}
+		return rt, c, rest, inject, true
 	}
-	return nil, Resource{}, "", false
+	return nil, Resource{}, "", nil, false
+}
+
+// dropHeaders removes every header of h whose canonical name is in names.
+func dropHeaders(h http.Header, names http.Header) {
+	for k := range h {
+		ck := http.CanonicalHeaderKey(k)
+		if _, ok := names[ck]; ok || ck == "Authorization" || ck == "Cookie" {
+			delete(h, k)
+		}
+	}
 }
 
 var hopByHop = []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade"}
@@ -467,7 +694,7 @@ func isRedirect(code int) bool {
 
 // ServeHTTP implements http.Handler.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rt, res, rest, ok := g.lookup(r)
+	rt, res, rest, inject, ok := g.lookup(r)
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -517,11 +744,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	copyEndToEnd(req.Header, r.Header)
+	// The player's own credentials never reach upstream, and neither does a header
+	// of a name the route injects: what upstream sees of those names is the
+	// route's, or nothing.
+	dropHeaders(req.Header, inject)
+	for k, vs := range inject {
+		req.Header[k] = slices.Clone(vs)
+	}
 	req.Host = rt.host
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		if ctx.Err() == nil {
-			g.logUpstreamError(rt.id, err, r)
+			g.logUpstreamError(rt.id, err, r, inject)
 			g.failed(rt)
 		}
 		http.Error(w, "bad gateway", http.StatusBadGateway)
@@ -596,24 +830,50 @@ func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, body io.Rea
 }
 
 // logUpstreamError logs err without the request's query, token or header
-// values, which an error text from a transport can carry.
-func (g *Gateway) logUpstreamError(id string, err error, r *http.Request) {
+// values, which an error text from a transport can carry. The injected values are
+// not in the request the player sent, so they are listed too: each value as sent
+// and, for a bearer, the token alone. A value the player sent is redacted from four
+// bytes up, so a short header such as a range does not blank the text; an injected
+// value is redacted at any length, because the gateway cannot tell which header
+// holds a secret. The longest value goes first, so a short one never splits a
+// longer one that holds it and leaves part of it in the text.
+func (g *Gateway) logUpstreamError(id string, err error, r *http.Request, inject http.Header) {
 	if ue, ok := errors.AsType[*url.Error](err); ok {
 		err = ue.Err
 	}
 	msg := err.Error()
-	secrets := []string{r.URL.RawQuery}
+	var secrets []string
+	fromPlayer := func(s string) {
+		if len(s) >= 4 {
+			secrets = append(secrets, s)
+		}
+	}
+	fromPlayer(r.URL.RawQuery)
 	if p, ok := strings.CutPrefix(r.URL.Path, "/d/"); ok {
 		token, _, _ := strings.Cut(p, "/")
-		secrets = append(secrets, token)
+		fromPlayer(token)
 	}
 	for _, vs := range r.Header {
-		secrets = append(secrets, vs...)
-	}
-	for _, s := range secrets {
-		if len(s) >= 4 {
-			msg = strings.ReplaceAll(msg, s, "[redacted]")
+		for _, v := range vs {
+			fromPlayer(v)
 		}
+	}
+	injected := func(s string) {
+		if s != "" {
+			secrets = append(secrets, s)
+		}
+	}
+	for _, vs := range inject {
+		for _, v := range vs {
+			injected(v)
+			if scheme, token, ok := strings.Cut(v, " "); ok && strings.EqualFold(scheme, "Bearer") {
+				injected(token)
+			}
+		}
+	}
+	slices.SortFunc(secrets, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	for _, s := range secrets {
+		msg = strings.ReplaceAll(msg, s, "[redacted]")
 	}
 	g.log.Warn("upstream request failed", "route", id, "error", msg)
 }

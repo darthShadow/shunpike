@@ -50,7 +50,6 @@ type fakeSession struct {
 	idle       int
 	rebinds    int
 	closed     bool
-	mapped     bool
 	// localDenied is what LocalNetworkDenied answers.
 	localDenied bool
 }
@@ -108,7 +107,6 @@ func (s *fakeSession) SetPolicy(p peerhttp3.Policy) error {
 	s.mu.Unlock()
 	return nil
 }
-func (s *fakeSession) Mapped() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.mapped }
 
 // makeReady gives the session a confirmed direct path and ends every Ready wait.
 func (s *fakeSession) makeReady() {
@@ -395,9 +393,22 @@ func (r *rig) find(k ActionKind) []Action {
 	return out
 }
 
+// openRoute stages r and activates it at once, as an app with nothing to check
+// between the two does, and returns the route's URLs.
+func (c *Client) openRoute(r Route) ([]string, error) {
+	st, err := c.StageRoute(context.Background(), r)
+	if err != nil {
+		return nil, err
+	}
+	if err := st.Activate(); err != nil {
+		return nil, err
+	}
+	return st.URLs(), nil
+}
+
 func (r *rig) open(id string, need int64) string {
 	r.t.Helper()
-	urls, err := r.c.OpenRoute(Route{ID: id, NeedKbps: need, Resources: []Resource{{Path: "/media/a.bin"}}})
+	urls, err := r.c.openRoute(Route{ID: id, NeedKbps: need, Resources: []Resource{{Path: "/media/a.bin"}}})
 	if err != nil {
 		r.t.Fatalf("OpenRoute(%s): %v", id, err)
 	}

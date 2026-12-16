@@ -51,8 +51,9 @@ type Config[S Session] struct {
 	OnError func(error)
 	Now     func() time.Time // nil: time.Now
 	Column  Column           // zero: the lab constant
-	// Inline starts the engine on the caller's goroutine, so a test sees the
-	// start finish before the call that caused it returns.
+	// Inline starts and releases the engine on the caller's goroutine, so a test
+	// sees the start or the release finish before the call that caused it returns.
+	// Without it, a release that demand's end causes runs on its own goroutine.
 	Inline bool
 }
 
@@ -77,6 +78,10 @@ type Controller[S Session] struct {
 	routes         map[string]struct{}
 	lastTick       time.Time
 	rebindBy       time.Time
+	// releasing counts the releases that run off the caller's goroutine; idle
+	// wakes Close when it falls to zero.
+	releasing int
+	idle      *sync.Cond
 }
 
 // New returns a Controller with no demand.
@@ -85,6 +90,7 @@ func New[S Session](c Config[S]) *Controller[S] {
 		c.Column = Cold
 	}
 	k := &Controller[S]{cfg: c, now: c.Now, routes: map[string]struct{}{}}
+	k.idle = sync.NewCond(&k.mu)
 	if k.now == nil {
 		k.now = time.Now
 	}
@@ -154,17 +160,32 @@ func (c *Controller[S]) Regular() {
 // SetVisible says whether the client is in the foreground or plays background
 // media. Without either, the engine is released.
 func (c *Controller[S]) SetVisible(visible bool) {
-	c.mu.Lock()
-	c.hidden = !visible
-	c.mu.Unlock()
+	c.MarkVisible(visible)
 	c.reconcile()
 }
 
+// MarkVisible records visibility and starts or stops nothing. A caller that
+// changes visibility while it holds its own lock marks it there, so two changes
+// land in the order the caller made them, and calls Reconcile after it unlocks.
+func (c *Controller[S]) MarkVisible(visible bool) {
+	c.mu.Lock()
+	c.hidden = !visible
+	c.mu.Unlock()
+}
+
+// Reconcile starts or stops the engine to match the demand and flags now.
+func (c *Controller[S]) Reconcile() { c.reconcile() }
+
 // Enable says whether the host can be reached at all. A client with no
-// available host has no engine.
+// available host has no engine, and a start that was under way when the host
+// went away is begun for the old host: it is discarded when it finishes, even if
+// the host comes back first.
 func (c *Controller[S]) Enable(on bool) {
 	c.mu.Lock()
 	c.disabled = !on
+	if !on {
+		c.gen++
+	}
 	c.mu.Unlock()
 	c.reconcile()
 }
@@ -179,6 +200,14 @@ func (c *Controller[S]) Block(until time.Time) {
 
 // Unblock lifts a Block, as a new route epoch does.
 func (c *Controller[S]) Unblock() { c.Block(time.Time{}) }
+
+// Wants reports whether demand now asks for the engine to run: an intent, a
+// route or the grace period, on a client that is visible, enabled and not blocked.
+func (c *Controller[S]) Wants() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wantLocked(c.now())
+}
 
 // Column returns the column the controller follows.
 func (c *Controller[S]) Column() Column { return c.cfg.Column }
@@ -214,13 +243,19 @@ func (c *Controller[S]) Restart() {
 	c.reconcile()
 }
 
-// Close releases the engine for good.
+// Close releases the engine for good. It returns once every release has
+// finished, including the ones that began off the caller's goroutine.
 func (c *Controller[S]) Close() {
 	c.mu.Lock()
 	c.closed = true
 	old, had := c.detachLocked()
 	c.mu.Unlock()
 	c.release(old, had)
+	c.mu.Lock()
+	for c.releasing > 0 {
+		c.idle.Wait()
+	}
+	c.mu.Unlock()
 }
 
 // Tick ends expired demand and detects a suspend: a wall-clock gap longer than
@@ -286,6 +321,30 @@ func (c *Controller[S]) release(s S, had bool) {
 	c.changed()
 }
 
+// beginReleaseLocked reports whether the release of a detached session runs off
+// the caller's goroutine, and if so counts it. The count rises under the same
+// hold of c.mu that detached the session, so Close, which takes that lock, never
+// misses a release in flight.
+func (c *Controller[S]) beginReleaseLocked(had bool) bool {
+	if !had || c.cfg.Inline {
+		return false
+	}
+	c.releasing++
+	return true
+}
+
+// releaseAsync releases s on its own goroutine, so the engine's Close does not
+// hold the call that retired the last demand.
+func (c *Controller[S]) releaseAsync(s S) {
+	go func() {
+		c.release(s, true)
+		c.mu.Lock()
+		c.releasing--
+		c.idle.Broadcast()
+		c.mu.Unlock()
+	}()
+}
+
 func (c *Controller[S]) changed() {
 	if c.cfg.Changed != nil {
 		c.cfg.Changed()
@@ -298,7 +357,7 @@ func (c *Controller[S]) reconcile() {
 	now := c.now()
 	want := c.wantLocked(now)
 	var old S
-	var had, start bool
+	var had, start, async bool
 	var gen int64
 	switch {
 	case want && !c.has && !c.starting && !now.Before(c.retryAt):
@@ -307,9 +366,14 @@ func (c *Controller[S]) reconcile() {
 		gen, start = c.gen, true
 	case !want && c.has:
 		old, had = c.detachLocked()
+		async = c.beginReleaseLocked(had)
 	}
 	c.mu.Unlock()
-	c.release(old, had)
+	if async {
+		c.releaseAsync(old)
+	} else {
+		c.release(old, had)
+	}
 	if !start {
 		return
 	}

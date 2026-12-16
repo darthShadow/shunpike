@@ -112,17 +112,78 @@ func TestPlatformJSONKeepsDefaultsAndRefusesGarbage(t *testing.T) {
 	}
 }
 
+// The OS's visibility is process-wide, but the background claim is each Client's:
+// one Client's playing media does not keep another Client of the process alive.
+func TestBackgroundClaim(t *testing.T) {
+	away := func(r *rig) (suspended bool) {
+		return r.session(1).isClosed() && r.c.gw.Addr() == ""
+	}
+	t.Run("only the claiming client stays up", func(t *testing.T) {
+		one, two := newRig(t, nil), newRig(t, nil)
+		one.ready()
+		two.ready()
+		u := one.open("a", 0)
+		two.open("b", 0)
+		one.c.SetBackgroundMedia(true)
+		SetPlatform(Platform{})
+		if away(one) {
+			t.Fatal("the client that claims background media was suspended")
+		}
+		one.expectServing(u, "the claiming client's route")
+		if !away(two) {
+			t.Fatalf("the client with no claim stayed up: engine closed %v, listener %q", two.session(1).isClosed(), two.c.gw.Addr())
+		}
+		one.c.SetBackgroundMedia(false)
+		if !away(one) {
+			t.Fatal("dropping the claim did not suspend the client")
+		}
+	})
+	t.Run("a claim ends with its client", func(t *testing.T) {
+		one, two := newRig(t, nil), newRig(t, nil)
+		one.ready()
+		two.ready()
+		two.open("b", 0)
+		one.c.SetBackgroundMedia(true)
+		SetPlatform(Platform{})
+		if err := one.c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		one.c.mu.Lock()
+		held := one.c.backgroundMedia
+		one.c.mu.Unlock()
+		if held {
+			t.Fatal("Close kept the claim")
+		}
+		if !away(two) {
+			t.Fatal("a closed client's claim kept the other client up")
+		}
+	})
+	t.Run("a claim made while the app is in the foreground changes nothing until it leaves", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.ready()
+		u := r.open("a", 0)
+		r.c.SetBackgroundMedia(true)
+		r.expectServing(u, "the route while the app is in the foreground")
+		SetPlatform(Platform{})
+		r.expectServing(u, "the route after the app left")
+		SetPlatform(Platform{Foreground: true})
+		r.c.SetBackgroundMedia(false)
+		r.expectServing(u, "the route after the claim dropped in the foreground")
+	})
+}
+
 func TestBackgroundClosesTheGatewayAndEngineAndReturnAsksToReopen(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
 	u := r.open("a", 0)
 
-	SetPlatform(Platform{BackgroundMedia: true}) // playing audio: stays up
+	r.c.SetBackgroundMedia(true)
+	SetPlatform(Platform{}) // the app is away and its media plays: the client stays up
 	if rec := r.get(u); rec.Code != http.StatusOK {
 		t.Fatalf("a background media route answered %d", rec.Code)
 	}
 
-	SetPlatform(Platform{})
+	r.c.SetBackgroundMedia(false)
 	if closed, listening := r.session(1).isClosed(), r.c.gw.Addr() != ""; !closed || listening {
 		t.Fatalf("engine closed = %v, gateway listening = %v", closed, listening)
 	}
@@ -145,16 +206,49 @@ func TestBackgroundClosesTheGatewayAndEngineAndReturnAsksToReopen(t *testing.T) 
 	}
 }
 
-// A route the app closes while the gateway is shut is not listed when it returns.
-func TestRouteClosedWhileSuspendedIsNotReopened(t *testing.T) {
+// SetPlatform hands each client the state it installed, and a client can apply it
+// after a newer one. The current state decides, so a late call with an old
+// foreground flag does not wake a client that the app has left.
+func TestVisibilityFollowsTheCurrentPlatform(t *testing.T) {
+	r := newRig(t, nil)
+	r.ready()
+	r.open("a", 0)
+	SetPlatform(Platform{})
+	if !r.session(1).isClosed() || r.c.gw.Addr() != "" {
+		t.Fatal("setup: the client did not suspend")
+	}
+
+	r.c.platformChanged(Platform{}, Platform{Foreground: true}, false) // the older state, applied late
+	if r.c.gw.Addr() != "" {
+		t.Fatal("a stale foreground state resumed the gateway")
+	}
+	if n := r.sessionCount(); n != 1 {
+		t.Fatalf("a stale foreground state started the engine: %d sessions", n)
+	}
+	if len(r.find(ActionReopen)) != 0 {
+		t.Fatal("a stale foreground state asked to reopen while the app is away")
+	}
+}
+
+// A close of the open that the suspension ended reaches no route and leaves the
+// reopen list alone; the app declines a plan on that list with DismissAction.
+func TestDismissDropsAPlanFromTheReopenRequest(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
 	r.open("a", 0)
 	r.open("b", 0)
+	ref := r.liveRef("a")
 	SetPlatform(Platform{})
-	r.c.CloseRoute("a")
+	r.c.CloseRoute(ref)
 	SetPlatform(Platform{Foreground: true})
 	acts := r.find(ActionReopen)
+	if len(acts) != 1 || !slices.Equal(acts[0].RouteIDs, []string{"a", "b"}) {
+		t.Fatalf("reopen = %+v, want both routes", r.c.Status().Actions)
+	}
+	if err := r.c.DismissAction(acts[0].ID, "a"); err != nil {
+		t.Fatal(err)
+	}
+	acts = r.find(ActionReopen)
 	if len(acts) != 1 || len(acts[0].RouteIDs) != 1 || acts[0].RouteIDs[0] != "b" {
 		t.Fatalf("reopen = %+v, want route b only", r.c.Status().Actions)
 	}
@@ -165,7 +259,7 @@ func TestProbeIsNotListedForReopen(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
 	r.open("a", 0)
-	if _, err := r.c.OpenRoute(probeRoute("p")); err != nil {
+	if _, err := r.c.openRoute(probeRoute("p")); err != nil {
 		t.Fatal(err)
 	}
 	SetPlatform(Platform{})
@@ -202,7 +296,7 @@ func TestReopenedRoutesWaitForTheEngineThatIsStillStarting(t *testing.T) {
 	results := make(chan result, 2)
 	for _, id := range acts[0].RouteIDs {
 		go func() {
-			urls, err := r.c.OpenRoute(Route{ID: id, Resources: []Resource{{Path: "/media/a.bin"}}})
+			urls, err := r.c.openRoute(Route{ID: id, Resources: []Resource{{Path: "/media/a.bin"}}})
 			results <- result{urls, err}
 		}()
 	}
@@ -239,7 +333,7 @@ func TestReopenedRouteThatGetsNoPathRaisesItsFallback(t *testing.T) {
 	SetPlatform(Platform{Foreground: true})
 	done := make(chan error, 1)
 	go func() {
-		_, err := r.c.OpenRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
+		_, err := r.c.openRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
 		done <- err
 	}()
 	waitFor(t, func() bool { return r.sessionCount() == 2 && len(r.session(2).entered) >= 2 })
@@ -271,11 +365,13 @@ func TestPlanClosedWhileItsReopenWaitsEndsTheOpenQuietly(t *testing.T) {
 			SetPlatform(Platform{Foreground: true})
 			done := make(chan error, 1)
 			go func() {
-				_, err := r.c.OpenRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
+				_, err := r.c.openRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
 				done <- err
 			}()
 			waitFor(t, func() bool { return r.sessionCount() == 2 && len(r.session(2).entered) >= 2 })
-			r.c.CloseRoute("a")
+			if err := r.c.DismissAction(r.find(ActionReopen)[0].ID, "a"); err != nil {
+				t.Fatal(err)
+			}
 			if outcome == "engine ready" {
 				r.session(2).makeReady()
 			} else {

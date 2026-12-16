@@ -73,6 +73,33 @@ func (c *Client) RecordReading(r Reading) error {
 	return nil
 }
 
+// FailSample says the app could not take the sample sampleID asked for. It
+// retires the ActionSample and writes no reading. The route keeps the sample it
+// was given, so it never asks again; a one-lane regular reading recorded later
+// still judges it. It returns ErrStale when the sample is gone.
+func (c *Client) FailSample(sampleID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
+	pending := false
+	for _, a := range c.actions {
+		pending = pending || (a.Kind == ActionSample && a.SampleID == sampleID)
+	}
+	if !pending {
+		return ErrStale
+	}
+	c.dropActionsLocked(func(a Action) bool { return a.Kind == ActionSample && a.SampleID == sampleID })
+	for _, rt := range c.routes {
+		if rt.sampleID == sampleID {
+			rt.sampleID = ""
+		}
+	}
+	c.settleLocked()
+	return nil
+}
+
 // judgeLocked applies a regular reading to the routes it can judge: the sampled
 // route, or else every route with a direct window below its need.
 //
@@ -80,7 +107,7 @@ func (c *Client) RecordReading(r Reading) error {
 // finds no low reading, because a later window met the need, has nothing left
 // to judge. A low reading of 0 kbps is not judged and leaves the rule armed.
 func (c *Client) judgeLocked(r Reading, sampled *route) {
-	if c.strict || c.local || currentPlatform().LowPower {
+	if c.strict || c.local {
 		return
 	}
 	for id, rt := range c.routes {
@@ -109,7 +136,7 @@ func (c *Client) judgeLocked(r Reading, sampled *route) {
 		if !h3 {
 			demote = evidence < rt.need && policy.Beats(policy.Reading{Kbps: r.Kbps}, policy.Reading{Kbps: evidence})
 			if demote {
-				c.failLocked(id, policy.SiteSlow, "")
+				c.failLocked(rt.ref(), policy.SiteSlow, "")
 			}
 		}
 		c.log.Debug("slow judgment", "route", id, "regular_kbps", r.Kbps, "low_kbps", rt.low.kbps, "since_kbps", since, "since_read", read, "demoted", demote)

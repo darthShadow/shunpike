@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -17,8 +19,12 @@ import (
 
 // route is the Client's record of an open direct route.
 type route struct {
-	id      string
-	serial  uint64 // names this generation of the route in gateway hooks
+	id     string
+	serial uint64 // names this generation of the route in gateway hooks
+	// warmKey is the key the route's engine demand is held under. It is the key its
+	// stage held it under, so the demand never changes hands at activation and a
+	// stage that fails can release nothing of another open of the same ID.
+	warmKey string
 	need    int64
 	paced   bool
 	oneShot bool
@@ -52,39 +58,91 @@ func (rt *route) ref() gateway.RouteRef { return gateway.RouteRef{ID: rt.id, Ser
 // metered reports whether the route's goodput is counted.
 func (rt *route) metered() bool { return !rt.paced && !rt.oneShot }
 
+// stage is one StageRoute that has not been made live. The Client's lock guards
+// every field that StageRoute sets after it registers the stage.
+type stage struct {
+	ref     gateway.RouteRef
+	warmKey string
+	at      time.Time // when the stage began; its life counts from here
+	need    int64
+	paced   bool
+	regular bool // a Regular stage records nothing until it is activated
+	oneShot bool
+	listed  bool // a pending reopen request listed the route
+	// origin, key and pin are the host identity the stage was made for.
+	origin string
+	key    protocol.NodeKey
+	pin    string
+	window time.Duration
+	gs     *gateway.Staged
+	urls   []string
+	// discarded is set when the stage ended without going live; done, when it went
+	// live. Either one refuses a later Activate.
+	discarded, done bool
+}
+
+// Staged is a route that StageRoute validated and Activate has not yet made live.
+// Until then its token serves nothing and no live route changes.
+type Staged struct {
+	c *Client
+	s *stage
+}
+
+// Ref names the open this stage makes. A live route of the same ID has another
+// serial.
+func (s *Staged) Ref() RouteRef { return RouteRef(s.s.ref) }
+
+// URLs returns the loopback URLs, one per resource, that the route serves once it
+// is active. A Regular stage has none.
+func (s *Staged) URLs() []string { return slices.Clone(s.s.urls) }
+
+// Activate makes the stage live: its token is served, and a live route of the same
+// ID ends with its token and demand. It returns ErrClosed after Close, and
+// ErrNotReady for a stage that expired or was discarded, that ended with the app's
+// suspension or a new host identity, or that the recheck refuses: the host is
+// gone or changed, a probe's Local route is active, or a pending reopen no longer
+// lists the route. A refused stage changes nothing.
+func (s *Staged) Activate() error { return s.c.activate(s.s) }
+
+// Discard ends a stage that was not activated, with its token and demand. It does
+// nothing after Activate or a second call.
+func (s *Staged) Discard() { s.c.discardStage(s.s) }
+
 func gatewayResources(rs []Resource) []gateway.Resource {
 	out := make([]gateway.Resource, len(rs))
 	for i, r := range rs {
-		out[i] = gateway.Resource{Path: r.Path, RawQuery: r.RawQuery, Child: r.Child, Query: gateway.QueryRule(r.Query), Extra: append([]string(nil), r.Extra...), OneShot: r.OneShot}
+		out[i] = gateway.Resource{Path: r.Path, RawQuery: r.RawQuery, Child: r.Child, Query: gateway.QueryRule(r.Query), Extra: append([]string(nil), r.Extra...), OneShot: r.OneShot, Headers: r.Headers}
 	}
 	return out
 }
 
-// OpenRoute opens r and returns one loopback URL per resource.
+// StageRoute validates r and returns it as a stage; Activate makes it live. It
+// writes no live route, token, session entry or route demand.
 //
-// A Regular route serves nothing: it records its need, ends a committed intent's
-// demand and returns no URL. Any other route holds demand from the call until
-// CloseRoute. A Wait route that finds no ready path, because the host is gone,
-// the app is suspended or the wait ran out, returns ErrNotReady and raises no
-// action. Any other route opened with no confirmed path returns ErrNotRunnable,
-// and the route's fallback or stop action is raised. A route that serves a
-// one-shot resource is a probe: it does not record its need.
+// A Regular stage records nothing until it is activated: its activation ends the
+// open of the same ID and a committed intent's demand, and returns no URL. Any
+// other stage holds engine demand from the call until it is activated or ended,
+// and after Activate for as long as the route lives. A Wait route that finds no
+// ready path, because the host is gone, the app is suspended or the wait ran out,
+// returns ErrNotReady and raises no action. Any other route staged with no confirmed path returns an
+// OpenError that wraps ErrNotRunnable, and the route's fallback or stop action is
+// raised under the stage's own serial. A route that serves a one-shot resource is
+// a probe: the slow-UDP rule does not compare it.
 //
-// A Regular route replaces any direct route of the same ID: the old token, the
-// route and its demand end, so a recovery plan that keeps the plan ID leaves
-// nothing of the direct plan open.
-//
-// A route that a pending ActionReopen lists is opened while the engine is still
+// A route that a pending ActionReopen lists is staged while the engine is still
 // starting, so it waits for a ready path like a Wait route. When none comes it
-// is a failure like any other: ErrNotRunnable, the route's fallback or stop
-// action, and the route leaves the reopen request. A ClosePlan that arrives
-// while the route waits ends the open: it returns ErrNotReady, binds nothing and
-// raises nothing.
+// is a failure like any other: the route's fallback or stop action, and the route
+// leaves the reopen request. A close of the listed plan while the route waits ends
+// the stage: it returns ErrNotReady, stages nothing and raises nothing. A canceled
+// ctx ends the wait the same way and returns the context's error.
 //
 // A one-shot route (a probe) is never served while the app's Local route is
 // active: it returns ErrNotReady and raises no action, whether Local was active
-// at the call, became active during the wait or after the route opened.
-func (c *Client) OpenRoute(r Route) ([]string, error) {
+// at the call or became active before Activate.
+//
+// A stage that nothing activates ends after gateway.StageLife. The app's
+// suspension, Close and a SetHost that revokes routes end every stage.
+func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 	if r.ID == "" {
 		return nil, fmt.Errorf("%w: a route needs an ID", ErrInvalid)
 	}
@@ -93,112 +151,236 @@ func (c *Client) OpenRoute(r Route) ([]string, error) {
 		c.mu.Unlock()
 		return nil, ErrClosed
 	}
+	serial := c.routeSerial.Add(1)
+	s := &stage{ref: gateway.RouteRef{ID: r.ID, Serial: serial}, warmKey: "stage/" + strconv.FormatUint(serial, 10), at: c.now(), need: r.NeedKbps, paced: r.Paced, regular: r.Regular}
 	if r.Regular {
-		c.state.NoteNeed(r.NeedKbps)
-		delete(c.routes, r.ID)
-		c.satisfyRouteLocked(r.ID)
-		c.settleLocked()
 		c.mu.Unlock()
-		c.gw.Close(r.ID)
-		c.warm.Closed(r.ID)
-		c.warm.Regular()
-		return nil, nil
+		return &Staged{c: c, s: s}, nil
 	}
 	if len(r.Resources) == 0 {
 		c.mu.Unlock()
 		return nil, fmt.Errorf("%w: a route needs a resource", ErrInvalid)
 	}
-	oneShot := false
 	for _, res := range r.Resources {
-		oneShot = oneShot || res.OneShot
+		s.oneShot = s.oneShot || res.OneShot
 	}
 	h, suspended := c.host, c.suspended
 	authority := ""
 	if u, err := url.Parse(h.Origin); err == nil {
 		authority = u.Host
 	}
-	listed := c.reopenListedLocked(r.ID)
-	wait := r.Wait || listed
+	s.listed = c.reopenListedLocked(r.ID)
+	wait := r.Wait || s.listed
 	if wait {
 		c.demandCredentialLocked()
 	}
-	localProbe := oneShot && c.local
+	usable := h.Available && !suspended && (!s.oneShot || !c.local)
+	if usable {
+		s.origin, s.key, s.pin = h.Origin, h.NodeKey, h.TLSPin
+		c.stages[serial] = s
+	}
 	c.settleLocked()
 	c.mu.Unlock()
 	// unavailable is the answer when direct cannot carry the route: a Wait route
 	// or a probe is not ready, any other raises its failure action. A listed
 	// route whose reopen entry is gone was closed meanwhile: nothing to raise.
 	unavailable := func() error {
-		if r.Wait || oneShot {
+		if r.Wait || s.oneShot {
 			return ErrNotReady
 		}
-		return c.notRunnable(r.ID, "no_path", listed)
+		return c.notRunnable(s.ref, "no_path", s.listed)
 	}
-	if !h.Available || suspended || localProbe {
+	// refuse ends the stage and answers: the context's error when the caller
+	// canceled, ErrClosed after Close, else unavailable.
+	refuse := func() error {
+		c.discardStage(s)
+		// An event that discarded the stage before warm.Open ran released nothing, so
+		// the stage's own key is released here as well; Closed does nothing twice.
+		c.warm.Closed(s.warmKey)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return ErrClosed
+		}
+		return unavailable()
+	}
+	if !usable {
 		return nil, unavailable()
 	}
 
-	c.warm.Open(r.ID)
+	c.warm.Open(s.warmKey)
 	var sess session
 	if wait {
-		s, ok := c.waitReady(context.Background())
+		ready, ok := c.waitReady(ctx)
 		if !ok {
-			c.warm.Closed(r.ID)
-			return nil, unavailable()
+			return nil, refuse()
 		}
-		sess = s
-	} else if s, ok := c.warm.Session(); ok {
-		sess = s
+		sess = ready
+	} else if cur, ok := c.warm.Session(); ok {
+		sess = cur
 	}
 	var st engine.PathStatus
 	if sess != nil {
 		st = sess.Path(h.NodeKey)
 	}
 	if st.Class != engine.PathDirect {
-		c.warm.Closed(r.ID)
-		return nil, unavailable()
+		return nil, refuse()
 	}
 	c.hook("bind")
-	serial := c.routeSerial.Add(1)
 	window := policy.SlowWindowFor(st.MinRTT)
-	urls, err := c.gw.Open(gateway.Spec{ID: r.ID, Host: authority, Resources: gatewayResources(r.Resources), Meter: !r.Paced && !oneShot, Serial: serial, Window: window})
+	gs, err := c.gw.Stage(gateway.Spec{ID: r.ID, Host: authority, Resources: gatewayResources(r.Resources), Headers: r.Headers, Meter: !r.Paced && !s.oneShot, Serial: serial, Window: window})
 	if err != nil {
-		c.warm.Closed(r.ID)
-		if errors.Is(err, gateway.ErrSuspended) {
-			return nil, unavailable()
+		switch {
+		case errors.Is(err, gateway.ErrSuspended):
+			return nil, refuse()
+		case errors.Is(err, net.ErrClosed):
+			c.discardStage(s)
+			c.warm.Closed(s.warmKey)
+			return nil, ErrClosed
 		}
+		c.discardStage(s)
+		c.warm.Closed(s.warmKey)
 		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	// An event that ended the stage while the gateway staged it could not reach the
+	// gateway's stage, so it ends here.
+	c.mu.Lock()
+	if c.closed || s.discarded {
+		c.mu.Unlock()
+		c.gw.Discard(gs)
+		return nil, refuse()
+	}
+	// The stage's life counts from here: the wait before it is bounded by the
+	// readiness budget, and a stage that is still waiting has nothing to expire.
+	s.gs, s.urls, s.window, s.at = gs, gs.URLs, window, c.now()
+	c.mu.Unlock()
+	return &Staged{c: c, s: s}, nil
+}
+
+// activate makes stage s live.
+func (c *Client) activate(s *stage) error {
+	if s.regular {
+		return c.activateRegular(s)
 	}
 	c.hook("publish")
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		c.gw.Close(r.ID)
-		return nil, ErrClosed
+		return ErrClosed
 	}
-	// The open ran outside the lock. A close of the listed plan, a suspension, a
-	// Local route for a probe or a new host identity since then has revoked the
-	// route or must not carry it.
-	if listed && !c.reopenListedLocked(r.ID) {
-		c.mu.Unlock()
-		c.gw.Close(r.ID)
-		c.warm.Closed(r.ID)
-		return nil, ErrNotReady
-	}
-	if c.suspended || (oneShot && c.local) || !c.host.Available || c.host.Origin != h.Origin || c.host.NodeKey != h.NodeKey || c.host.TLSPin != h.TLSPin || !c.gw.Has(r.ID) {
-		c.mu.Unlock()
-		c.gw.Close(r.ID)
-		c.warm.Closed(r.ID)
-		return nil, unavailable()
-	}
-	if !oneShot {
-		c.state.NoteNeed(r.NeedKbps)
-	}
-	c.routes[r.ID] = &route{id: r.ID, serial: serial, need: r.NeedKbps, paced: r.Paced, oneShot: oneShot, origin: h.Origin, key: h.NodeKey, pin: h.TLSPin, epoch: c.state.Epoch(), window: window}
-	c.satisfyRouteLocked(r.ID)
+	var fx effects
+	err := c.activateLocked(s, &fx)
 	c.settleLocked()
 	c.mu.Unlock()
-	return urls, nil
+	fx.run()
+	return err
+}
+
+// activateLocked rechecks everything that can have changed since the stage was
+// made, then makes the route live. Under the Client's lock it takes the gateway's
+// lock, in that order, to swap in the staged token; the old route of the same ID
+// loses its token there and its demand when fx runs.
+func (c *Client) activateLocked(s *stage, fx *effects) error {
+	if s.done || s.discarded {
+		return ErrNotReady
+	}
+	id, h := s.ref.ID, c.host
+	switch {
+	case !c.now().Before(s.at.Add(gateway.StageLife)),
+		c.suspended,
+		s.oneShot && c.local,
+		!h.Available || h.Origin != s.origin || h.NodeKey != s.key || h.TLSPin != s.pin,
+		s.listed && !c.reopenListedLocked(id):
+		c.discardStageLocked(s, fx)
+		return ErrNotReady
+	}
+	if err := c.gw.Activate(s.gs); err != nil {
+		c.discardStageLocked(s, fx)
+		if errors.Is(err, net.ErrClosed) {
+			return ErrClosed
+		}
+		return ErrNotReady
+	}
+	old := c.routes[id]
+	c.routes[id] = &route{id: id, serial: s.ref.Serial, warmKey: s.warmKey, need: s.need, paced: s.paced, oneShot: s.oneShot, origin: s.origin, key: s.key, pin: s.pin, epoch: c.state.Epoch(), window: s.window}
+	delete(c.regular, id)
+	delete(c.stages, s.ref.Serial)
+	s.done = true
+	c.satisfyRouteLocked(id)
+	if old != nil {
+		fx.add(func() { c.warm.Closed(old.warmKey) })
+	}
+	return nil
+}
+
+// activateRegular records a Regular open: the route of the same ID, if any, ends
+// with its token and demand, and the committed intent's demand ends.
+func (c *Client) activateRegular(s *stage) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	if s.done || s.discarded || !c.now().Before(s.at.Add(gateway.StageLife)) {
+		c.mu.Unlock()
+		return ErrNotReady
+	}
+	s.done = true
+	id := s.ref.ID
+	old := c.routes[id]
+	delete(c.routes, id)
+	c.regular[id] = s.ref.Serial
+	c.satisfyRouteLocked(id)
+	c.settleLocked()
+	c.mu.Unlock()
+	if old != nil {
+		c.gw.Close(old.ref())
+		c.warm.Closed(old.warmKey)
+	}
+	c.warm.Regular()
+	return nil
+}
+
+// discardStage ends stage s that was not activated.
+func (c *Client) discardStage(s *stage) {
+	c.mu.Lock()
+	var fx effects
+	c.discardStageLocked(s, &fx)
+	c.mu.Unlock()
+	fx.run()
+}
+
+// discardStageLocked marks s ended and leaves the gateway's stage and the demand
+// to fx, which runs after the Client's lock drops: the controller calls back into
+// the Client. A stage whose StageRoute has not yet reached the gateway has none to
+// discard; StageRoute sees the mark and discards its own.
+func (c *Client) discardStageLocked(s *stage, fx *effects) {
+	if s.discarded || s.done {
+		return
+	}
+	s.discarded = true
+	delete(c.stages, s.ref.Serial)
+	if s.regular {
+		return
+	}
+	gs, key := s.gs, s.warmKey
+	fx.add(func() {
+		if gs != nil {
+			c.gw.Discard(gs)
+		}
+		c.warm.Closed(key)
+	})
+}
+
+// discardStagesLocked ends every stage, whatever its age.
+func (c *Client) discardStagesLocked(fx *effects) {
+	for _, s := range c.stages {
+		c.discardStageLocked(s, fx)
+	}
 }
 
 // reopenListedLocked reports whether a pending ActionReopen lists route id.
@@ -217,60 +399,160 @@ func (c *Client) hook(stage string) {
 	}
 }
 
-// notRunnable raises the fallback or stop action of a route that cannot open and
-// returns ErrNotRunnable. A route that a reopen request listed leaves it: its
-// action carries the obligation now. When the plan was closed meanwhile, its
-// reopen entry is gone and nothing is raised: it returns ErrNotReady.
-func (c *Client) notRunnable(id, reason string, listed bool) error {
+// notRunnable raises the fallback or stop action of a stage that cannot open, under
+// the stage's own serial, and returns it in an OpenError that wraps ErrNotRunnable.
+// A route that a reopen request listed leaves it: its action carries the
+// obligation now. When the plan was closed meanwhile, its reopen entry is gone and
+// nothing is raised: it returns ErrNotReady.
+func (c *Client) notRunnable(ref gateway.RouteRef, reason string, listed bool) error {
 	c.mu.Lock()
 	if listed {
-		if !c.reopenListedLocked(id) {
+		if !c.reopenListedLocked(ref.ID) {
 			c.mu.Unlock()
 			return ErrNotReady
 		}
-		c.dropReopenEntryLocked(id)
+		c.dropReopenEntryLocked(ref.ID)
 	}
-	c.failLocked(id, policy.SiteOpen, reason)
+	c.failLocked(ref, policy.SiteOpen, reason)
 	c.settleLocked()
 	c.mu.Unlock()
-	return ErrNotRunnable
+	return &OpenError{Ref: RouteRef(ref), Err: ErrNotRunnable}
 }
 
-// Abandon says the app cannot run route id directly, as when it rejects a plan
-// that needs a resource the route does not cover. It revokes the route and
-// raises the route's fallback or stop action with reason.
-func (c *Client) Abandon(id, reason string) {
+// FailOpen says the app cannot run route id directly, as when it rejects a plan
+// that needs a resource the route does not cover. It raises the route's fallback or
+// stop action with reason under a new serial, and returns that open's ref. It
+// revokes nothing: a live route of the same ID keeps serving.
+func (c *Client) FailOpen(id, reason string) RouteRef {
 	if reason == "" {
 		reason = "no_path"
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	ref := gateway.RouteRef{ID: id, Serial: c.routeSerial.Add(1)}
 	if c.closed {
-		c.mu.Unlock()
-		return
+		return RouteRef(ref)
 	}
-	c.failLocked(id, policy.SiteOpen, reason)
-	delete(c.routes, id)
-	c.reopen = slices.DeleteFunc(c.reopen, func(r string) bool { return r == id })
+	c.dropReopenEntryLocked(id)
+	c.failLocked(ref, policy.SiteOpen, reason)
 	c.settleLocked()
-	c.mu.Unlock()
-	c.gw.Close(id)
-	c.warm.Closed(id)
+	return RouteRef(ref)
 }
 
-// CloseRoute closes route id, revokes its token at once and ends its demand. It
-// satisfies every pending action that names the route.
-func (c *Client) CloseRoute(id string) {
+// CloseRoute closes the open that ref names. It always satisfies the fallback,
+// stop and sample actions that this open raised, whether the open was a stage that
+// failed, a route that a host change revoked or the live route; serials are unique
+// per open, so no other open's action matches. It revokes the route's token and
+// ends its demand only when ref is the live open, so a close that a retired open
+// raised late cannot reach the open that replaced it. A ref with serial 0 names no
+// open. It never drops an entry of a reopen request: DismissAction does.
+func (c *Client) CloseRoute(ref RouteRef) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
-	delete(c.routes, id)
-	c.satisfyRouteLocked(id)
+	if ref.Serial == 0 {
+		c.mu.Unlock()
+		return
+	}
+	rt := c.routeLocked(gateway.RouteRef(ref))
+	if rt != nil {
+		delete(c.routes, ref.ID)
+	}
+	if c.regular[ref.ID] == ref.Serial {
+		delete(c.regular, ref.ID)
+	}
+	c.satisfyOpenLocked(ref)
 	c.settleLocked()
 	c.mu.Unlock()
-	c.gw.Close(id)
-	c.warm.Closed(id)
+	if rt != nil {
+		c.gw.Close(rt.ref())
+		c.warm.Closed(rt.warmKey)
+	}
+}
+
+// SetRouteHeaders replaces the headers the gateway sends on the live open ref's
+// requests that start after the call; a request in flight keeps what it started
+// with. h is required and replaces the route's set. resources is nil, which keeps
+// every resource's headers, or has one element per resource of the route in
+// Route.Resources order: a nil element keeps that resource's headers, any other
+// element, an empty one too, replaces them. Names are canonicalized and every map
+// is copied, so a later change to the caller's maps never reaches the route.
+//
+// It returns ErrStale when ref is not the live open, a Regular open included, and
+// ErrInvalid for a nil h, a wrong count or a header the gateway refuses; the
+// detail names the field and never holds a value.
+func (c *Client) SetRouteHeaders(ref RouteRef, h http.Header, resources []http.Header) error {
+	if h == nil {
+		return fmt.Errorf("%w: route headers are required", ErrInvalid)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
+	rt := c.routeLocked(gateway.RouteRef(ref))
+	if rt == nil {
+		return ErrStale
+	}
+	switch err := c.gw.SetHeaders(rt.ref(), h, resources); {
+	case err == nil:
+		return nil
+	case errors.Is(err, gateway.ErrNoRoute):
+		return ErrStale
+	default:
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+}
+
+// satisfyOpenLocked removes the fallback, stop and sample actions that the open
+// ref raised.
+func (c *Client) satisfyOpenLocked(ref RouteRef) {
+	c.dropActionsLocked(func(a Action) bool {
+		return a.RouteID == ref.ID && a.serial == ref.Serial && (a.Kind == ActionFallback || a.Kind == ActionStop || a.Kind == ActionSample)
+	})
+}
+
+// DismissAction retires the pending action that actionID names, as an app does
+// when it has handled it or declines it. With routeID it retires only that route's
+// entry of a reopen request, and the action stays while other entries remain. It
+// never closes a live route. It returns ErrStale when the action, or the entry,
+// is gone, and ErrInvalid for an action that has its own answering call: a
+// credential request or a refusal.
+func (c *Client) DismissAction(actionID, routeID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
+	i := slices.IndexFunc(c.actions, func(a Action) bool { return a.ID == actionID })
+	if i < 0 {
+		return ErrStale
+	}
+	a := c.actions[i]
+	switch {
+	case a.Kind == ActionCredential || a.Kind == ActionRefused:
+		return fmt.Errorf("%w: this action is answered by its own call", ErrInvalid)
+	case routeID != "" && a.Kind != ActionReopen:
+		return fmt.Errorf("%w: only a reopen request lists routes", ErrInvalid)
+	case routeID != "":
+		if !slices.Contains(a.RouteIDs, routeID) {
+			return ErrStale
+		}
+		c.dropReopenEntryLocked(routeID)
+	default:
+		c.dropActionsLocked(func(x Action) bool { return x.ID == actionID })
+		if a.Kind == ActionSample {
+			for _, rt := range c.routes {
+				if rt.sampleID == a.SampleID {
+					rt.sampleID = ""
+				}
+			}
+		}
+	}
+	c.settleLocked()
+	return nil
 }
 
 // satisfyRouteLocked removes the pending actions that name route id: its
@@ -311,20 +593,22 @@ func (c *Client) dropReopenEntryLocked(id string) {
 	c.actions = reopened
 }
 
-// failLocked raises what a failure of route id at site asks of the app: nothing
+// failLocked raises what a failure of the open ref at site asks of the app: nothing
 // when the app's Local route covers it, a stop for a strict client, else a
 // fallback. A path that was lost or answered 421 also writes direct_unavailable
-// for the epoch, and a route that lost to regular writes udp_slow. A route gets
+// for the epoch, and a route that lost to regular writes udp_slow. An open gets
 // one such action. A one-shot probe gets none: it is not a plan, so no app call
-// could satisfy the action.
-func (c *Client) failLocked(id string, site policy.Site, reason string) {
+// could satisfy the action. The action carries ref's serial, and only the live
+// route of that serial is marked failed, so a failed stage leaves the live route of
+// the same ID alone.
+func (c *Client) failLocked(ref gateway.RouteRef, site policy.Site, reason string) {
 	now := c.now()
 	// A path failure belongs to the epoch the route opened on: a failure of a
 	// route from an earlier network writes nothing for this one. Slow-UDP evidence
 	// is measured on the current network, since a handoff restarts the rule, so it
 	// belongs to the current epoch.
 	epoch := c.state.Epoch()
-	rt := c.routes[id]
+	rt := c.routeLocked(ref)
 	if rt != nil {
 		rt.failed = true
 		if site != policy.SiteSlow {
@@ -345,7 +629,7 @@ func (c *Client) failLocked(id string, site policy.Site, reason string) {
 		return
 	}
 	for _, a := range c.actions {
-		if a.RouteID == id && (a.Kind == ActionFallback || a.Kind == ActionStop) {
+		if a.RouteID == ref.ID && a.serial == ref.Serial && (a.Kind == ActionFallback || a.Kind == ActionStop) {
 			return
 		}
 	}
@@ -356,7 +640,7 @@ func (c *Client) failLocked(id string, site policy.Site, reason string) {
 	if o.Action == policy.Stop {
 		kind = ActionStop
 	}
-	c.addActionLocked(Action{Kind: kind, RouteID: id, Reason: reason, RequireHTTP11: o.RequireHTTP11})
+	c.addActionLocked(Action{Kind: kind, RouteID: ref.ID, serial: ref.Serial, Reason: reason, RequireHTTP11: o.RequireHTTP11})
 }
 
 // onMisdirected handles an upstream 421 on route id. It passes to the player;
@@ -369,7 +653,7 @@ func (c *Client) failLocked(id string, site policy.Site, reason string) {
 func (c *Client) onMisdirected(ref gateway.RouteRef) {
 	c.mu.Lock()
 	if !c.closed && c.routeLocked(ref) != nil {
-		c.failLocked(ref.ID, policy.SiteMisdirected, "")
+		c.failLocked(ref, policy.SiteMisdirected, "")
 		c.settleLocked()
 	}
 	c.mu.Unlock()
@@ -416,9 +700,7 @@ func (c *Client) onWindow(ref gateway.RouteRef, kbps int64, at gateway.Totals) {
 		return
 	}
 	rt.lastRead = at.Read
-	p := currentPlatform()
-	if rt.slowDone || rt.failed || rt.paced || rt.oneShot || rt.need <= 0 ||
-		c.strict || c.local || p.LowPower {
+	if rt.slowDone || rt.failed || rt.paced || rt.oneShot || rt.need <= 0 || c.strict || c.local {
 		return
 	}
 	if rt.skipWindow {
@@ -439,19 +721,19 @@ func (c *Client) onWindow(ref gateway.RouteRef, kbps int64, at gateway.Totals) {
 	case reg != nil && reg.Lanes == 1:
 		rt.slowDone = true
 		if policy.Beats(*reg, policy.Reading{Kbps: kbps}) {
-			c.failLocked(id, policy.SiteSlow, "")
+			c.failLocked(ref, policy.SiteSlow, "")
 		}
 	case !rt.sampled:
 		rt.sampled = true
 		c.nextSample++
 		rt.sampleID, rt.sampleEpoch = "s"+strconv.Itoa(c.nextSample), c.state.Epoch()
-		c.addActionLocked(Action{Kind: ActionSample, RouteID: id, SampleID: rt.sampleID, MaxBytes: policy.SampleMaxBytes, MaxMs: policy.SampleMaxMs, RequireHTTP11: true})
+		c.addActionLocked(Action{Kind: ActionSample, RouteID: id, serial: ref.Serial, SampleID: rt.sampleID, MaxBytes: policy.SampleMaxBytes, MaxMs: policy.SampleMaxMs, RequireHTTP11: true})
 	}
 	c.settleLocked()
 }
 
-// dropSamplesLocked cancels every pending sample: the epoch changed or low power
-// began, and a sample from before either proves nothing.
+// dropSamplesLocked cancels every pending sample: the epoch changed, and a sample
+// from before it proves nothing.
 func (c *Client) dropSamplesLocked() {
 	c.dropActionsLocked(func(a Action) bool { return a.Kind == ActionSample })
 	for _, rt := range c.routes {
@@ -460,11 +742,12 @@ func (c *Client) dropSamplesLocked() {
 }
 
 // tick reads the path, renews credentials and ends expired demand: a one-shot
-// route whose life ended is revoked, fetched or not, and so is its demand. The path
-// watch cancels the open requests of a direct route whose reads made no progress
-// for the progress window while the path is not direct, and raises its fallback
-// or stop action; a flowing read on a path whose pongs are late keeps playing.
-// A route whose upstream request failed outright raises the same action once the
+// route whose life ended is revoked, fetched or not, and so is its demand, and a
+// stage that nothing activated in its life ends the same way. The path watch
+// cancels the open requests of a direct route whose reads made no progress for
+// the progress window while the path is not direct, and raises its fallback or
+// stop action; a flowing read on a path whose pongs are late keeps playing. A
+// route whose upstream request failed outright raises the same action once the
 // path has stayed not direct for the progress window since that failure.
 func (c *Client) tick(now time.Time) {
 	c.warm.Tick(now)
@@ -475,7 +758,13 @@ func (c *Client) tick(now time.Time) {
 		return
 	}
 	var fx effects
+	c.retryEnrollLocked(now)
 	c.renewLocked(now)
+	for _, s := range c.stages {
+		if s.gs != nil && !now.Before(s.at.Add(gateway.StageLife)) {
+			c.discardStageLocked(s, &fx)
+		}
+	}
 	if len(c.routes) > 0 {
 		st, direct := c.pathStatusLocked()
 		window := policy.SlowWindowFor(st.MinRTT)
@@ -492,17 +781,18 @@ func (c *Client) tick(now time.Time) {
 				}
 			case rt.failed:
 			case c.gw.Stalled(id, now, policy.ProgressWindow):
-				c.failLocked(id, policy.SiteRead, "")
-				fx.add(func() { c.gw.Cancel(id) })
+				c.failLocked(rt.ref(), policy.SiteRead, "")
+				ref := rt.ref()
+				fx.add(func() { c.gw.Cancel(ref) })
 			case !rt.failedAt.IsZero() && now.Sub(rt.failedAt) >= policy.ProgressWindow:
-				c.failLocked(id, policy.SiteRead, "")
+				c.failLocked(rt.ref(), policy.SiteRead, "")
 			}
 		}
 	}
-	for id := range c.routes {
+	for id, rt := range c.routes {
 		if !c.gw.Has(id) {
 			delete(c.routes, id)
-			fx.add(func() { c.warm.Closed(id) })
+			fx.add(func() { c.warm.Closed(rt.warmKey) })
 		}
 	}
 	c.settleLocked()

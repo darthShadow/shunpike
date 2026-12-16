@@ -6,11 +6,14 @@ import "errors"
 var (
 	// ErrStale answers a credential call whose request was superseded.
 	ErrStale = errors.New("stale")
-	// ErrNotReady answers an OpenRoute with Wait that found no ready path: no
-	// host, a suspended app or the readiness budget ran out. It raises no action.
+	// ErrNotReady answers a StageRoute with Wait that found no ready path: no
+	// host, a suspended app or the readiness budget ran out. It also answers an
+	// Activate of a stage that expired, was discarded or that the recheck at
+	// activation refuses. It raises no action.
 	ErrNotReady = errors.New("not_ready")
-	// ErrNotRunnable answers an OpenRoute that cannot carry the route directly;
-	// the route's fallback or stop action is already in Status.
+	// ErrNotRunnable answers a StageRoute that cannot carry the route directly;
+	// the route's fallback or stop action is already in Status. StageRoute returns
+	// it inside an OpenError.
 	ErrNotRunnable = errors.New("plan_not_runnable")
 	// ErrClosed answers a call on a closed Client.
 	ErrClosed = errors.New("closed")
@@ -18,6 +21,25 @@ var (
 	// ": " as the detail.
 	ErrInvalid = errors.New("invalid_argument")
 )
+
+// RouteRef names one open of a route: its ID and the serial the Client minted for
+// it. A route opened again under the same ID has a new serial, so a call about
+// the retired open reaches nothing of the route that replaced it.
+type RouteRef struct {
+	ID     string
+	Serial uint64
+}
+
+// OpenError is the error StageRoute returns when it raised a failure action for
+// the stage's own serial. Err wraps ErrNotRunnable.
+type OpenError struct {
+	Ref RouteRef
+	Err error
+}
+
+func (e *OpenError) Error() string { return e.Err.Error() }
+
+func (e *OpenError) Unwrap() error { return e.Err }
 
 // Intent says how soon the app will use the direct path.
 type Intent int
@@ -61,18 +83,22 @@ const (
 	// request and status. The next SetHost satisfies it.
 	ActionRefused
 	// ActionFallback asks the app to play Action.RouteID on its own stack;
-	// Action.RequireHTTP11 says whether to pin HTTP/1.1. CloseRoute or an
-	// OpenRoute that replaces the route satisfies it.
+	// Action.RequireHTTP11 says whether to pin HTTP/1.1. CloseRoute of the open
+	// that raised it, DismissAction or the activation of a stage that replaces the
+	// route satisfies it.
 	ActionFallback
 	// ActionStop asks the app to stop Action.RouteID: strict mode never falls
-	// back. CloseRoute satisfies it.
+	// back. CloseRoute of the open that raised it or DismissAction satisfies it.
 	ActionStop
 	// ActionSample asks the app to read Action.MaxBytes within Action.MaxMs on
 	// its own stack and report the result through RecordReading with
-	// Action.SampleID. RecordReading or CloseRoute of Action.RouteID satisfies it.
+	// Action.SampleID. RecordReading, FailSample, DismissAction or CloseRoute of the
+	// open that raised it satisfies it.
 	ActionSample
 	// ActionReopen asks the app to open Action.RouteIDs again after the gateway
-	// restarted. OpenRoute or CloseRoute for each route satisfies it.
+	// restarted. The activation of a stage for a route, or DismissAction with that
+	// route, satisfies its entry; DismissAction without a route satisfies the whole
+	// request.
 	ActionReopen
 )
 
@@ -110,6 +136,9 @@ type Action struct {
 	// RouteIDs lists the routes of ActionReopen.
 	RouteID  string
 	RouteIDs []string
+	// serial is the serial of the open that raised a fallback, stop or sample, so a
+	// failed stage's action is told from the live route's of the same ID.
+	serial uint64
 	// SampleID, MaxBytes, MaxMs and RequireHTTP11 describe an ActionSample;
 	// ActionFallback also carries RequireHTTP11.
 	SampleID      string
@@ -131,19 +160,21 @@ const FactLocalNetworkDenied = "local_network_denied"
 // timer. Generation changes whenever anything else in Status does.
 type Status struct {
 	Generation int64
-	Engine     string // off, starting, active or quiet
-	Path       string // local, direct, direct_mapped or regular
+	Engine     string // off, starting or active
+	Path       string // local, direct or regular
 	Advice     string // direct or regular
 	// AdviceReason says why Advice is regular: local_route, no_credential,
-	// host_unavailable, a reason given to RefuseCredential, low_power,
-	// udp_blocked, udp_slow, direct_unavailable or path_unconfirmed. It is empty
-	// when Advice is direct.
+	// host_unavailable, a reason given to RefuseCredential, udp_blocked,
+	// udp_slow, direct_unavailable or path_unconfirmed. It is empty when Advice is
+	// direct.
 	AdviceReason string
 	// Facts are the live network facts, sorted: udp_blocked, udp_slow,
 	// direct_unavailable and local_network_denied. The last one says the OS
 	// denied a send to the local network, so the engine skips local candidates
 	// until the route epoch changes; it never changes advice.
-	Facts    []string
+	Facts []string
+	// LowPower mirrors the OS's low power switch. It changes no advice: low power
+	// only skips the detail-page pre-warm.
 	LowPower bool
 	Actions  []Action
 }
@@ -174,14 +205,13 @@ type Interface struct {
 // Platform is the process-wide platform state that the platform glue observes.
 type Platform struct {
 	LowPower bool `json:"low_power"` // the OS's low power switch is on
-	// Foreground is false when the app is not on screen. With BackgroundMedia
-	// false too, the gateway closes its listener and binds nothing, and the engine
-	// stops, until the app is in the foreground again. This holds on every
-	// platform; the glue of one that keeps the engine running in the background
-	// leaves Foreground true.
-	Foreground      bool  `json:"foreground"`
-	BackgroundMedia bool  `json:"background_media"`
-	RouteEpoch      int64 `json:"route_epoch"` // raised on each network change the glue observes
+	// Foreground is false when the app is not on screen. A Client that holds no
+	// background media claim (Client.SetBackgroundMedia) then closes its gateway
+	// listener, binds nothing and stops its engine, until the app is in the
+	// foreground again. This holds on every platform; the glue of one that keeps
+	// the engine running in the background leaves Foreground true.
+	Foreground bool  `json:"foreground"`
+	RouteEpoch int64 `json:"route_epoch"` // raised on each network change the glue observes
 	// Interfaces and DefaultRouteInterface are the interface snapshot of a
 	// platform whose engine cannot read it (Android).
 	Interfaces            []Interface `json:"interfaces,omitempty"`

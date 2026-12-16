@@ -18,7 +18,7 @@ import java.net.NetworkInterface
 
 /**
  * Watches the OS's network and battery saver and pushes the state to [sink] as one JSON object, the platform
- * state of the device core: `low_power`, `foreground`, `background_media`, `route_epoch`, `interfaces` and
+ * state of the device core: `low_power`, `foreground`, `route_epoch`, `interfaces` and
  * `default_route_interface`.
  *
  * The state is process-wide, so there is one observer per process: [start] returns the running one. The first
@@ -166,7 +166,6 @@ class PlatformObserver private constructor(
     private fun stateJson(): String = JSONObject()
         .put("low_power", lowPower)
         .put("foreground", true)
-        .put("background_media", false)
         .put("route_epoch", epoch)
         .put("interfaces", interfaces())
         .put("default_route_interface", defaultName)

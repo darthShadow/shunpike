@@ -327,3 +327,193 @@ func TestRetryAfterLengthensOnlyTheNextWait(t *testing.T) {
 		t.Fatalf("waits = %v, want %v", got, want)
 	}
 }
+
+// An enrollment the app cannot answer backs the bundle off: no demand raises a
+// new request until the wait ends, and each deferral in a row doubles the wait.
+func TestEnrollBackoffGatesEveryDemandAndDoubles(t *testing.T) {
+	r := newRig(t, nil)
+	if err := r.c.SetHost(testHost()); err != nil {
+		t.Fatal(err)
+	}
+	r.c.NoteIntent(IntentCommitted)
+	first := r.find(ActionCredential)
+	if len(first) != 1 {
+		t.Fatalf("actions = %+v", r.c.Status().Actions)
+	}
+	if err := r.c.DeferCredential(first[0].RequestID); err != nil {
+		t.Fatal(err)
+	}
+	if left := r.find(ActionCredential); len(left) != 0 {
+		t.Fatalf("the deferred request stayed: %+v", left)
+	}
+	if err := r.c.DeferCredential(first[0].RequestID); !errors.Is(err, ErrStale) {
+		t.Fatalf("an answer to the retired request gave %v, want ErrStale", err)
+	}
+
+	// Each demand that would ask for a credential waits out the back-off.
+	r.c.NoteIntent(IntentCommitted)
+	if _, err := r.c.openRoute(Route{ID: "a", Wait: true, Resources: []Resource{{Path: "/media/a.bin"}}}); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(4 * time.Second)
+	if got := r.find(ActionCredential); len(got) != 0 {
+		t.Fatalf("a request was raised inside the back-off: %+v", got)
+	}
+	r.advance(time.Second)
+	second := r.find(ActionCredential)
+	if len(second) != 1 || second[0].RequestID == first[0].RequestID || second[0].Reason != "missing" {
+		t.Fatalf("after the back-off: %+v", r.c.Status().Actions)
+	}
+
+	// A second deferral in a row waits twice as long.
+	if err := r.c.DeferCredential(second[0].RequestID); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(9 * time.Second)
+	if got := r.find(ActionCredential); len(got) != 0 {
+		t.Fatalf("a request was raised inside the doubled back-off: %+v", got)
+	}
+	r.advance(time.Second)
+	third := r.find(ActionCredential)
+	if len(third) != 1 || third[0].RequestID == second[0].RequestID {
+		t.Fatalf("after the doubled back-off: %+v", r.c.Status().Actions)
+	}
+}
+
+// A renewal the app cannot answer keeps the valid ticket: advice stays Direct,
+// and the renewal is asked again after the back-off.
+func TestEnrollBackoffKeepsAValidTicketOnADeferredRenewal(t *testing.T) {
+	r := newRig(t, nil)
+	r.ready()
+	r.open("a", 0)
+	r.advance(31 * time.Minute)
+	renew := r.find(ActionCredential)
+	if len(renew) != 1 || renew[0].Reason != "renew" {
+		t.Fatalf("actions = %+v", r.c.Status().Actions)
+	}
+	if err := r.c.DeferCredential(renew[0].RequestID); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(4 * time.Second)
+	if got := r.find(ActionCredential); len(got) != 0 {
+		t.Fatalf("the renewal was asked again inside the back-off: %+v", got)
+	}
+	if a := r.c.Advise(context.Background()); !a.Direct {
+		t.Fatalf("a deferred renewal lost the valid ticket: %+v", a)
+	}
+	r.advance(2 * time.Second)
+	again := r.find(ActionCredential)
+	if len(again) != 1 || again[0].Reason != "renew" || again[0].RequestID == renew[0].RequestID {
+		t.Fatalf("after the back-off: %+v", r.c.Status().Actions)
+	}
+}
+
+// A deferral waits for its new request. A host or epoch change that ends the wait
+// does not forget the request: the next tick raises it, with no new demand.
+func TestEnrollBackoffKeepsTheScheduledRetryAcrossAReset(t *testing.T) {
+	resets := map[string]func(r *rig){
+		"host":  func(r *rig) { _ = r.c.SetHost(testHost()) },
+		"epoch": func(*rig) { SetPlatform(Platform{Foreground: true, RouteEpoch: 1}) },
+	}
+	for name, reset := range resets {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			if err := r.c.SetHost(testHost()); err != nil {
+				t.Fatal(err)
+			}
+			r.c.NoteIntent(IntentCommitted)
+			first := r.find(ActionCredential)
+			if len(first) != 1 {
+				t.Fatalf("actions = %+v", r.c.Status().Actions)
+			}
+			if err := r.c.DeferCredential(first[0].RequestID); err != nil {
+				t.Fatal(err)
+			}
+			reset(r)
+			r.advance(time.Second)
+			if again := r.find(ActionCredential); len(again) != 1 || again[0].RequestID == first[0].RequestID {
+				t.Fatalf("the scheduled request was forgotten after the %s change: %+v", name, r.c.Status().Actions)
+			}
+		})
+	}
+}
+
+// A credential that was set ends the run of deferrals: the next deferral, however
+// much later, waits the first wait again.
+func TestEnrollBackoffRunEndsWhenACredentialIsSet(t *testing.T) {
+	r := newRig(t, nil)
+	if err := r.c.SetHost(testHost()); err != nil {
+		t.Fatal(err)
+	}
+	r.c.NoteIntent(IntentCommitted)
+	// Two deferrals in a row put the next wait at 10 s; the third request is answered.
+	for _, wait := range []time.Duration{5 * time.Second, 10 * time.Second} {
+		acts := r.find(ActionCredential)
+		if len(acts) != 1 {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+		if err := r.c.DeferCredential(acts[0].RequestID); err != nil {
+			t.Fatal(err)
+		}
+		r.advance(wait)
+	}
+	r.credential()
+	r.advance(31 * time.Minute) // the renewal falls due
+	renew := r.find(ActionCredential)
+	if len(renew) != 1 || renew[0].Reason != "renew" {
+		t.Fatalf("actions = %+v", r.c.Status().Actions)
+	}
+	if err := r.c.DeferCredential(renew[0].RequestID); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(5 * time.Second)
+	if again := r.find(ActionCredential); len(again) != 1 || again[0].RequestID == renew[0].RequestID {
+		t.Fatalf("the first wait after an answered request was not 5 s: %+v", r.c.Status().Actions)
+	}
+}
+
+// SetHost, SetStrict and a new route epoch each end the back-off and its
+// doubling: demand asks again at once, and the next deferral waits the first wait.
+func TestEnrollBackoffEndsOnHostStrictAndEpochChange(t *testing.T) {
+	resets := map[string]func(r *rig){
+		"host":   func(r *rig) { _ = r.c.SetHost(testHost()) },
+		"strict": func(r *rig) { r.c.SetStrict(true) },
+		"epoch":  func(*rig) { SetPlatform(Platform{Foreground: true, RouteEpoch: 1}) },
+	}
+	for name, reset := range resets {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, nil)
+			if err := r.c.SetHost(testHost()); err != nil {
+				t.Fatal(err)
+			}
+			r.c.NoteIntent(IntentCommitted)
+			// Three deferrals in a row put the back-off at 20 s.
+			for _, wait := range []time.Duration{5 * time.Second, 10 * time.Second, 0} {
+				acts := r.find(ActionCredential)
+				if len(acts) != 1 {
+					t.Fatalf("actions = %+v", r.c.Status().Actions)
+				}
+				if err := r.c.DeferCredential(acts[0].RequestID); err != nil {
+					t.Fatal(err)
+				}
+				r.advance(wait)
+			}
+			if got := r.find(ActionCredential); len(got) != 0 {
+				t.Fatalf("a request was raised inside the back-off: %+v", got)
+			}
+			reset(r)
+			r.c.NoteIntent(IntentCommitted)
+			acts := r.find(ActionCredential)
+			if len(acts) != 1 {
+				t.Fatalf("after the %s change: %+v", name, r.c.Status().Actions)
+			}
+			if err := r.c.DeferCredential(acts[0].RequestID); err != nil {
+				t.Fatal(err)
+			}
+			r.advance(5 * time.Second)
+			if again := r.find(ActionCredential); len(again) != 1 || again[0].RequestID == acts[0].RequestID {
+				t.Fatalf("the first wait after the %s change was not 5 s: %+v", name, r.c.Status().Actions)
+			}
+		})
+	}
+}

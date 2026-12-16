@@ -5,15 +5,15 @@ import UIKit
 #endif
 
 /// Watches the OS's network, low power switch and app visibility, and pushes the state to a sink as one JSON
-/// object, the platform state of the device core: `low_power`, `foreground`, `background_media` and `route_epoch`.
+/// object, the platform state of the device core: `low_power`, `foreground` and `route_epoch`.
 ///
 /// The state is process-wide, so there is one observer: `PlatformObserver.shared`. `route_epoch` rises on every path
 /// update, which is a network change the engine must read again. Interface lists are not pushed: the engine reads the
 /// default route from the OS on Apple platforms.
 ///
 /// Low power is read on iPhone and iPad only (`ProcessInfo.isLowPowerModeEnabled`); tvOS and macOS report false.
-/// Visibility is observed on iOS and tvOS; macOS stays in the foreground. An app that plays audio while it is in the
-/// background calls `setBackgroundMedia(true)` for as long as it does, so the core keeps its listener and engine.
+/// Visibility is observed on iOS and tvOS; macOS stays in the foreground. An app that plays media while it is in the
+/// background tells each core client so with `Client.SetBackgroundMedia`; the claim is per client, not part of this state.
 public final class PlatformObserver: @unchecked Sendable {
     public static let shared = PlatformObserver()
 
@@ -24,7 +24,6 @@ public final class PlatformObserver: @unchecked Sendable {
     private var epoch: Int64 = 0
     private var lowPower = false
     private var foreground = true
-    private var backgroundMedia = false
 
     private init() {}
 
@@ -79,15 +78,6 @@ public final class PlatformObserver: @unchecked Sendable {
         }
     }
 
-    /// Says whether the app plays media while it is in the background.
-    public func setBackgroundMedia(_ playing: Bool) {
-        queue.async { [self] in
-            guard playing != backgroundMedia else { return }
-            backgroundMedia = playing
-            push()
-        }
-    }
-
     private func setForeground(_ now: Bool) {
         guard now != foreground else { return }
         foreground = now
@@ -107,7 +97,6 @@ public final class PlatformObserver: @unchecked Sendable {
         let state: [String: Any] = [
             "low_power": lowPower,
             "foreground": foreground,
-            "background_media": backgroundMedia,
             "route_epoch": epoch,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: state), let text = String(data: data, encoding: .utf8) else { return }
