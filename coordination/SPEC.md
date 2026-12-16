@@ -38,7 +38,11 @@ header names.
 Keys are JSON strings: `nodekey:` or `discokey:` followed by exactly 64 lowercase
 hex digits. They represent 32 public-key bytes, not private keys. Wrong prefixes,
 uppercase hex and wrong lengths are invalid. A syntactically valid all-zero key
-cannot identify a node or discovery identity in a message. UDP endpoints use
+cannot identify a node or discovery identity in a message. Neither can a
+low-order X25519 key: a key whose X25519 product with a fixed clamped scalar is
+all zero. It covers the 14 encodings of the low-order points
+(`0`, `1`, the two points of order 8, `p-1`, `p` and `p+1` for `p = 2^255-19`,
+each with bit 255 clear or set), and no other key. UDP endpoints use
 `netip.AddrPort` text: `192.0.2.1:443` or `[2001:db8::1]:443`.
 
 | Object | Fields |
@@ -64,15 +68,17 @@ Field names match case-insensitively, as Go's `encoding/json` does.
 
 ## Validation and Conversion
 
-A registration requires nonzero node and discovery keys. Endpoints have a
-nonzero port and a valid address that is neither unspecified nor multicast.
-IPv4 and IPv6 are valid, including private and loopback unicast addresses.
-Confirmations have nonzero peer and discovery keys and a valid UDP endpoint;
-their peer is unique within a registration and differs from the registering
-node. An empty endpoint or confirmation list is valid.
+A registration requires node and discovery keys that are neither zero nor
+low-order. Endpoints have a nonzero port and a valid address that is neither
+unspecified nor multicast. IPv4 and IPv6 are valid, including private and
+loopback unicast addresses. Confirmations have peer and discovery keys that are
+neither zero nor low-order and a valid UDP endpoint; their peer is unique within
+a registration and differs from the registering node. An empty endpoint or
+confirmation list is valid.
 
-Each host has a valid label, a nonzero node key and a nonzero discovery key.
-Labels and node keys are unique in a netmap. Region identifiers are unique and
+Each host has a valid label and a node key and discovery key that are neither
+zero nor low-order. Labels and node keys are unique in a netmap. Region
+identifiers are unique and
 their URLs use HTTPS. Each host's `home_region` references a listed region. With
 no regions, the client uses one region at `BaseURL + "/signal"` and every
 `home_region` is 0. Empty and omitted `regions` have the same meaning.
@@ -141,6 +147,10 @@ between values. A client uses the direct path only when the revision it
 receives equals a value it knows. A change to the wire shapes, limits or decoder
 rules in this package, to signaling or discovery behavior, or to the HTTP/3 transport
 (QUIC v1, HTTP/3 with `h3`, TLS 1.3 pinned by `tls_pin`), needs a new value.
+The rejection of low-order X25519 keys is not such a change: it refuses only keys
+that no conforming implementation produces, because a public key made from a
+clamped scalar and the base point is never low-order. It stays within revision
+`"1"`.
 
 ## Netmap Version
 

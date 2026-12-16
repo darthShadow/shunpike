@@ -13,8 +13,10 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
-func node(n byte) protocol.NodeKey   { return protocol.NodeKey{n} }
-func disco(n byte) protocol.DiscoKey { return protocol.DiscoKey{n} }
+// node and disco put n in byte 31 with byte 30 set: a key with n in byte 0 can be a
+// low-order X25519 point (n = 1 is u = 1), which protocol validation refuses.
+func node(n byte) protocol.NodeKey   { return protocol.NodeKey{30: 1, 31: n} }
+func disco(n byte) protocol.DiscoKey { return protocol.DiscoKey{30: 1, 31: n} }
 func endpoint(n byte) netip.AddrPort {
 	return netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, n}), 1234)
 }

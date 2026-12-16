@@ -87,7 +87,8 @@ type Confirmation struct {
 }
 
 // Registration publishes one node's discovery identity, endpoints and confirmations.
-// Validate checks nonzero keys, endpoint bounds and unique confirmation peers.
+// Validate checks nonzero, non-low-order keys, endpoint bounds and unique
+// confirmation peers.
 type Registration struct {
 	// NodeKey identifies the registered node.
 	NodeKey NodeKey `json:"node_key"`
@@ -113,9 +114,9 @@ type Region struct {
 type Host struct {
 	// Label is a unique 1-64 byte name using lowercase letters, digits or ._:-.
 	Label string `json:"label"`
-	// NodeKey is the host's unique, nonzero node identity.
+	// NodeKey is the host's unique node identity, neither zero nor a low-order X25519 point.
 	NodeKey NodeKey `json:"node_key"`
-	// DiscoKey is the host's nonzero discovery identity.
+	// DiscoKey is the host's discovery identity, neither zero nor a low-order X25519 point.
 	DiscoKey DiscoKey `json:"disco_key"`
 	// Endpoints holds at most 64 unicast UDP endpoints.
 	Endpoints []netip.AddrPort `json:"endpoints"`

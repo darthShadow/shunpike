@@ -1585,7 +1585,7 @@
         },
         {
           "label": "node:126",
-          "node_key": "nodekey:0000000000000000000000000000000000000000000000000000000000000080",
+          "node_key": "nodekey:0000000000000000000000000000000000000000000000000000000000000200",
           "disco_key": "discokey:0000000000000000000000000000000000000000000000000000000000000002",
           "endpoints": [
             "192.0.2.2:443"
@@ -3907,7 +3907,7 @@
         },
         {
           "label": "node:126",
-          "node_key": "nodekey:0000000000000000000000000000000000000000000000000000000000000080",
+          "node_key": "nodekey:0000000000000000000000000000000000000000000000000000000000000200",
           "disco_key": "discokey:0000000000000000000000000000000000000000000000000000000000000002",
           "endpoints": [
             "192.0.2.2:443"
@@ -5251,6 +5251,33 @@
     "want": "invalid"
   },
   {
+    "name": "low-order-host-disco-key",
+    "body": {
+      "version": "",
+      "lease_seconds": 90,
+      "refresh_seconds": 30,
+      "regions": [
+        {
+          "id": 1,
+          "code": "default",
+          "url": "https://coord.example/signal"
+        }
+      ],
+      "hosts": [
+        {
+          "label": "node:one",
+          "node_key": "nodekey:0000000000000000000000000000000000000000000000000000000000000002",
+          "disco_key": "discokey:0100000000000000000000000000000000000000000000000000000000000000",
+          "endpoints": [
+            "192.0.2.2:443"
+          ],
+          "home_region": 1
+        }
+      ]
+    },
+    "want": "invalid"
+  },
+  {
     "name": "zero-host-node-key",
     "body": {
       "version": "",
@@ -5267,6 +5294,33 @@
         {
           "label": "node:one",
           "node_key": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+          "disco_key": "discokey:0000000000000000000000000000000000000000000000000000000000000002",
+          "endpoints": [
+            "192.0.2.2:443"
+          ],
+          "home_region": 1
+        }
+      ]
+    },
+    "want": "invalid"
+  },
+  {
+    "name": "low-order-host-node-key",
+    "body": {
+      "version": "",
+      "lease_seconds": 90,
+      "refresh_seconds": 30,
+      "regions": [
+        {
+          "id": 1,
+          "code": "default",
+          "url": "https://coord.example/signal"
+        }
+      ],
+      "hosts": [
+        {
+          "label": "node:one",
+          "node_key": "nodekey:0100000000000000000000000000000000000000000000000000000000000000",
           "disco_key": "discokey:0000000000000000000000000000000000000000000000000000000000000002",
           "endpoints": [
             "192.0.2.2:443"
@@ -5582,6 +5636,38 @@
     "want": "invalid"
   },
   {
+    "name": "host-confirmation-low-order-disco",
+    "body": {
+      "version": "",
+      "lease_seconds": 90,
+      "refresh_seconds": 30,
+      "regions": [
+        {
+          "id": 1,
+          "code": "default",
+          "url": "https://coord.example/signal"
+        }
+      ],
+      "hosts": [
+        {
+          "label": "node:one",
+          "node_key": "nodekey:0000000000000000000000000000000000000000000000000000000000000002",
+          "disco_key": "discokey:0000000000000000000000000000000000000000000000000000000000000002",
+          "endpoints": [
+            "192.0.2.2:443"
+          ],
+          "home_region": 1,
+          "confirmation": {
+            "peer": "nodekey:0000000000000000000000000000000000000000000000000000000000000001",
+            "disco_key": "discokey:0100000000000000000000000000000000000000000000000000000000000000",
+            "endpoint": "192.0.2.2:443"
+          }
+        }
+      ]
+    },
+    "want": "invalid"
+  },
+  {
     "name": "host-confirmation-zero-peer",
     "body": {
       "version": "",
@@ -5605,6 +5691,38 @@
           "home_region": 1,
           "confirmation": {
             "peer": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+            "disco_key": "discokey:0000000000000000000000000000000000000000000000000000000000000001",
+            "endpoint": "192.0.2.2:443"
+          }
+        }
+      ]
+    },
+    "want": "invalid"
+  },
+  {
+    "name": "host-confirmation-low-order-peer",
+    "body": {
+      "version": "",
+      "lease_seconds": 90,
+      "refresh_seconds": 30,
+      "regions": [
+        {
+          "id": 1,
+          "code": "default",
+          "url": "https://coord.example/signal"
+        }
+      ],
+      "hosts": [
+        {
+          "label": "node:one",
+          "node_key": "nodekey:0000000000000000000000000000000000000000000000000000000000000002",
+          "disco_key": "discokey:0000000000000000000000000000000000000000000000000000000000000002",
+          "endpoints": [
+            "192.0.2.2:443"
+          ],
+          "home_region": 1,
+          "confirmation": {
+            "peer": "nodekey:0100000000000000000000000000000000000000000000000000000000000000",
             "disco_key": "discokey:0000000000000000000000000000000000000000000000000000000000000001",
             "endpoint": "192.0.2.2:443"
           }

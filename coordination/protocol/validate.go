@@ -1,9 +1,11 @@
 package protocol
 
 import (
+	"crypto/ecdh"
 	"fmt"
 	"net/netip"
 	"net/url"
+	"sync"
 )
 
 const (
@@ -23,6 +25,9 @@ const (
 func (r Registration) Validate() error {
 	if r.NodeKey.IsZero() || r.DiscoKey.IsZero() {
 		return fmt.Errorf("%w: registration requires nonzero node and discovery keys", ErrInvalid)
+	}
+	if err := rejectLowOrder(r.NodeKey, r.DiscoKey); err != nil {
+		return err
 	}
 	if err := validateEndpoints(r.Endpoints); err != nil {
 		return err
@@ -64,6 +69,9 @@ func (m Netmap) Validate() error {
 	for _, host := range m.Hosts {
 		if !validLabel(host.Label) || host.NodeKey.IsZero() || host.DiscoKey.IsZero() {
 			return fmt.Errorf("%w: host label or identity", ErrInvalid)
+		}
+		if err := rejectLowOrder(host.NodeKey, host.DiscoKey); err != nil {
+			return err
 		}
 		if labels[host.Label] || keys[host.NodeKey] {
 			return fmt.Errorf("%w: duplicate host label or node key", ErrInvalid)
@@ -120,11 +128,48 @@ func ValidEndpoint(endpoint netip.AddrPort) bool {
 	return endpoint.IsValid() && endpoint.Port() != 0 && !addr.IsUnspecified() && !addr.IsMulticast()
 }
 
-// Validate returns an error wrapping ErrInvalid for zero peer or discovery keys
-// or an invalid unicast endpoint. It never mutates c.
+// Validate returns an error wrapping ErrInvalid for zero or low-order peer or
+// discovery keys or an invalid unicast endpoint. It never mutates c.
 func (c Confirmation) Validate() error {
 	if c.Peer.IsZero() || c.DiscoKey.IsZero() || !ValidEndpoint(c.Endpoint) {
 		return fmt.Errorf("%w: confirmation identity or endpoint", ErrInvalid)
+	}
+	return rejectLowOrder(c.Peer, c.DiscoKey)
+}
+
+// lowOrderProbe is a fixed X25519 private key whose scalar is 2^254, which is
+// already clamped. Its product with a public key is all zero exactly when the
+// key's order is a power of two: the points of order 2, 4 and 8 on the curve or
+// its twist, which are the low-order points. A key of any other order has an
+// odd prime factor that 2^254 does not share.
+//
+// crypto/ecdh refuses an all-zero product as a low-order peer key, and
+// golang.org/x/crypto/nacl/box.Precompute, which magicsock calls with a peer's
+// discovery key, panics on that refusal. Using the same X25519 here makes the
+// check match that refusal for every encoding, including the non-canonical ones:
+// X25519 ignores bit 255 and reduces u modulo 2^255-19.
+var lowOrderProbe = sync.OnceValues(func() (*ecdh.PrivateKey, error) {
+	scalar := make([]byte, 32)
+	scalar[31] = 0x40
+	return ecdh.X25519().NewPrivateKey(scalar)
+})
+
+// rejectLowOrder returns an error wrapping ErrInvalid for the first key that is
+// a low-order X25519 point, which no peer can use for a shared secret. It
+// returns a plain error when the platform cannot run X25519 at all.
+func rejectLowOrder(keys ...[32]byte) error {
+	probe, err := lowOrderProbe()
+	if err != nil {
+		return fmt.Errorf("x25519 probe: %w", err)
+	}
+	for _, key := range keys {
+		public, err := ecdh.X25519().NewPublicKey(key[:])
+		if err != nil {
+			return fmt.Errorf("x25519 public key: %w", err)
+		}
+		if _, err := probe.ECDH(public); err != nil {
+			return fmt.Errorf("%w: low-order X25519 key", ErrInvalid)
+		}
 	}
 	return nil
 }

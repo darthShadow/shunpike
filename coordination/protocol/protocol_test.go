@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,7 +113,8 @@ func TestNetmapVectors(t *testing.T) {
 }
 
 func TestConfirmationValidate(t *testing.T) {
-	valid := Confirmation{Peer: NodeKey{1}, DiscoKey: DiscoKey{2}, Endpoint: netip.MustParseAddrPort("192.0.2.1:443")}
+	// Byte 0 of a key is the low byte of u, so NodeKey{1} is the low-order point u = 1.
+	valid := Confirmation{Peer: NodeKey{2}, DiscoKey: DiscoKey{2}, Endpoint: netip.MustParseAddrPort("192.0.2.1:443")}
 	for _, tc := range []struct {
 		name string
 		c    Confirmation
@@ -126,6 +128,44 @@ func TestConfirmationValidate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assertVectorError(t, tc.want, tc.c.Validate())
 		})
+	}
+}
+
+// TestLowOrderKeyEncodings checks that no encoding of a low-order X25519 point is
+// a valid discovery key. The vectors check that each validated message applies the
+// rule to each of its keys; this test checks the rule's reach. The 14 encodings are u = 0, 1, the two
+// points of order 8, p-1, p and p+1, each with bit 255 clear and set; X25519
+// ignores bit 255 and reduces u modulo p = 2^255-19. The values are libsodium's
+// blocklist of low-order points, and each gives an all-zero product with a
+// clamped scalar in an independent RFC 7748 X25519.
+func TestLowOrderKeyEncodings(t *testing.T) {
+	high := strings.Repeat("ff", 30)
+	encodings := map[string]string{
+		"zero":     strings.Repeat("00", 32),
+		"one":      "01" + strings.Repeat("00", 31),
+		"order-8a": "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+		"order-8b": "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+		"p-1":      "ec" + high + "7f",
+		"p":        "ed" + high + "7f",
+		"p+1":      "ee" + high + "7f",
+	}
+	for encoding, text := range encodings {
+		for _, bit255 := range []bool{false, true} {
+			raw, err := hex.DecodeString(text)
+			if err != nil || len(raw) != 32 {
+				t.Fatalf("encoding %s: %v, %d bytes", encoding, err, len(raw))
+			}
+			name := encoding
+			if bit255 {
+				raw[31] |= 0x80
+				name += "-bit255"
+			}
+			t.Run(name, func(t *testing.T) {
+				var key DiscoKey
+				copy(key[:], raw)
+				assertVectorError(t, "invalid", Registration{NodeKey: NodeKey{2}, DiscoKey: key}.Validate())
+			})
+		}
 	}
 }
 
