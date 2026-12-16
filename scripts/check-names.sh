@@ -28,12 +28,14 @@ fi
 
 cd "$(dirname "$0")/.."
 # Include new files so a local run checks the current tree before staging.
+# The mobile glue's file types and go.mod are scanned too, so a product name in Kotlin, Swift, an
+# Android manifest or a module requirement is refused as it is in Go.
 files=$(git -c core.fsmonitor=false ls-files --cached --others --exclude-standard -- \
-  '*.go' '*.md' '*.json' '*.sh')
+  '*.go' '*.md' '*.json' '*.sh' '*.kt' '*.kts' '*.swift' '*.xml' 'go.mod' '*/go.mod')
 result=0
 while IFS= read -r file; do
   case "$file" in
-    ''|NOTICE|.github/workflows/ci.yml|scripts/testdata/names-bad.txt) continue ;;
+    ''|NOTICE|.github/workflows/ci.yml|scripts/testdata/names-bad.*) continue ;;
   esac
   if check_file "$file"; then
     :
