@@ -80,9 +80,9 @@ func (e *Engine) Registration() (protocol.Registration, error) {
 	for _, ep := range magicsock.CapEndpoints(e.endpoints, protocol.MaxEndpoints) {
 		r.Endpoints = append(r.Endpoints, ep.Addr)
 	}
-	for k := range e.pongs {
-		if c, ok := e.confirmedPongLocked(k); ok {
-			r.Confirmations = append(r.Confirmations, c)
+	for k := range e.paths {
+		if p, ok := e.liveDirectLocked(k); ok {
+			r.Confirmations = append(r.Confirmations, protocol.Confirmation{Peer: nodeKey(k), DiscoKey: discoKey(p.disco), Endpoint: p.addr})
 		}
 	}
 	slices.SortFunc(r.Confirmations, func(a, b protocol.Confirmation) int { return slices.Compare(a.Peer[:], b.Peer[:]) })

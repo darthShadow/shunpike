@@ -9,6 +9,7 @@ import (
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
@@ -21,7 +22,8 @@ type PathClass string
 const (
 	// PathNone means no live peer path is observed.
 	PathNone PathClass = "none"
-	// PathDirect means a confirmed direct UDP pong matches the peer's current address.
+	// PathDirect means magicsock published a usable direct address for the peer and
+	// its validity has not lapsed.
 	PathDirect PathClass = "direct"
 	// PathRelayed means the peer is active through a relay and relayed data is allowed for it.
 	PathRelayed PathClass = "relayed"
@@ -65,47 +67,113 @@ func directPong(p *ipnstate.PingResult) bool {
 	return err == nil && usableEndpoint(a)
 }
 
-// observedPath classifies a status snapshot without taking magicsock locks.
-func (e *Engine) observedPath(k key.NodePublic, c *protocol.Confirmation, sb *ipnstate.StatusBuilder) PathStatus {
-	s := PathStatus{Class: PathNone}
-	if p := sb.Status().Peer[k]; p != nil {
-		a, err := netip.ParseAddrPort(p.CurAddr)
-		if p.PeerRelay == "" && err == nil && usableEndpoint(a) && c != nil && c.Endpoint == a {
-			s.Class = PathDirect
-			s.Endpoint = a
-		} else if p.PeerRelay == "" && (err != nil || !usableEndpoint(a)) && p.Active && p.Relay != "" && e.relayedDataAllowed(nodeKey(k)) {
-			s.Class = PathRelayed
-		}
-	}
-	return s
+// leasedLocked reports whether k holds an unexpired lease on an open engine whose
+// packet permit is open. The caller holds e.mu.
+func (e *Engine) leasedLocked(k key.NodePublic) bool {
+	p, ok := e.peerConfig[k]
+	return ok && !e.closed && time.Now().Before(p.Expires) && e.packetPermitOpen()
 }
 
-// Path returns the current path for a live peer, or class PathNone. It never
-// stamps TimeToDirect; the direct pong callback owns that timestamp.
+// timely reports whether the record is inside both of its bounds: magicsock's
+// ValidUntil and confirmationLifetime after the last direct push.
+func (r directPath) timely(now time.Time, monoNow mono.Time) bool {
+	return !r.validUntil.IsZero() && monoNow.Before(r.validUntil) && now.Before(r.pushedAt.Add(confirmationLifetime))
+}
+
+// deadline is the wall time the record stops being timely: its earlier bound.
+func (r directPath) deadline(now time.Time, monoNow mono.Time) time.Time {
+	d := r.pushedAt.Add(confirmationLifetime)
+	if v := now.Add(r.validUntil.Sub(monoNow)); v.Before(d) {
+		return v
+	}
+	return d
+}
+
+// liveDirectLocked returns k's direct path while it is live: the lease, the
+// permit, the engine and the peer's disco key all still match what magicsock
+// published it under, and both time bounds hold. The caller holds e.mu and
+// returns what it reads inside the same critical section.
+func (e *Engine) liveDirectLocked(k key.NodePublic) (directPath, bool) {
+	r, ok := e.paths[k]
+	if !ok || !e.leasedLocked(k) {
+		return directPath{}, false
+	}
+	if n := e.peers[k]; !n.Valid() || n.DiscoKey() != r.disco {
+		return directPath{}, false
+	}
+	return r, r.timely(time.Now(), mono.Now())
+}
+
+// pruneLapsedLocked deletes every record whose time bounds have passed and wakes
+// registration if it deleted one. It is how a lapse reaches registration with no
+// reader; the expiry loop calls it at each record's deadline.
+func (e *Engine) pruneLapsedLocked() {
+	now, monoNow := time.Now(), mono.Now()
+	for k, r := range e.paths {
+		if !r.timely(now, monoNow) {
+			delete(e.paths, k)
+			e.notifyRegistration()
+		}
+	}
+}
+
+// relayedClass is PathRelayed when the status shows the peer active through a
+// relay that the caller already knows relayed data is allowed for, else PathNone.
+// It reads no address: the direct path comes only from the engine's record.
+func relayedClass(k key.NodePublic, sb *ipnstate.StatusBuilder) PathClass {
+	if p := sb.Status().Peer[k]; p != nil && p.PeerRelay == "" && p.Active && p.Relay != "" {
+		return PathRelayed
+	}
+	return PathNone
+}
+
+// Path returns the current path for a live peer, or class PathNone. PathDirect
+// comes only from the record magicsock last published for the peer. Path never
+// stamps TimeToDirect; the direct push owns that timestamp.
 func (e *Engine) Path(k protocol.NodeKey) PathStatus {
+	key := nodePublic(k)
+	e.mu.Lock()
+	s, needStatus := e.pathLocked(key, nil)
+	e.mu.Unlock()
+	if !needStatus {
+		return s
+	}
+	// The status read calls into magicsock, which may hold its locks while it
+	// calls back into the engine: e.mu is never held across it.
 	sb := &ipnstate.StatusBuilder{WantPeers: true}
 	e.disco.UpdateStatus(sb)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	key := nodePublic(k)
-	p, ok := e.peerConfig[key]
-	if !ok || e.closed || !time.Now().Before(p.Expires) {
-		return PathStatus{Class: PathNone}
+	s, _ = e.pathLocked(key, sb)
+	return s
+}
+
+// pathLocked classifies k under e.mu. A live record answers PathDirect. With no
+// live record and relayed data denied the answer is PathNone. With relayed data
+// allowed it needs a status read: called with a nil sb it reports needStatus, and
+// called with the status it rechecks everything above, so a lease, permit or
+// record that changed during the unlocked read is judged on its current state.
+func (e *Engine) pathLocked(peer key.NodePublic, sb *ipnstate.StatusBuilder) (s PathStatus, needStatus bool) {
+	if !e.leasedLocked(peer) {
+		return PathStatus{Class: PathNone}, false
 	}
-	c, confirmed := e.confirmedPongLocked(key)
-	var evidence *protocol.Confirmation
-	if confirmed {
-		evidence = &c
+	if r, ok := e.liveDirectLocked(peer); ok {
+		s = PathStatus{Class: PathDirect, Endpoint: r.addr}
+	} else if !e.relayedDataAllowed(nodeKey(peer)) {
+		s = PathStatus{Class: PathNone}
+	} else if sb == nil {
+		return PathStatus{}, true
+	} else {
+		s = PathStatus{Class: relayedClass(peer, sb)}
 	}
-	s := e.observedPath(key, evidence, sb)
-	d := e.discovery[key]
+	d := e.discovery[peer]
 	if !d.direct.IsZero() {
 		s.TimeToDirect = d.direct.Sub(d.first)
 	}
 	if s.Class == PathDirect && d.rttAt == s.Endpoint {
 		s.MinRTT = d.minRTT
 	}
-	return s
+	return s, false
 }
 
 // Ready waits for independent direct evidence in both directions. Cancellation,

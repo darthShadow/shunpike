@@ -8,11 +8,12 @@ import (
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
+	"tailscale.com/wgengine/magicsock"
 )
 
-// rttFixture is one peer on a confirmationEngine whose path follows cur: the
-// fake disco reports cur as the peer's current address, so Path says direct
-// while a direct pong from cur is confirmed.
+// rttFixture is one peer on a confirmationEngine whose path follows cur: each
+// pong first publishes its endpoint, as magicsock's pong handler does, so Path
+// says direct on the endpoint of the latest pong.
 type rttFixture struct {
 	t   *testing.T
 	e   *Engine
@@ -24,15 +25,13 @@ func newRTTFixture(t *testing.T) *rttFixture {
 	f := &rttFixture{t: t, cur: "192.0.2.1:41641"}
 	e, keys := confirmationEngine(1)
 	f.e, f.k = e, keys[0]
-	e.disco.(*confirmationDisco).status = func(sb *ipnstate.StatusBuilder) {
-		sb.AddPeer(f.k, &ipnstate.PeerStatus{CurAddr: f.cur})
-	}
 	return f
 }
 
 // pong delivers a direct pong from endpoint with round trip rtt, to a probe sent
 // at generation gen.
 func (f *rttFixture) pong(endpoint string, rtt time.Duration, gen uint64) {
+	pushDirect(f.e, f.k, endpoint)
 	f.e.recordPong(f.k, f.e.peer(f.k).DiscoKey(), &ipnstate.PingResult{Endpoint: endpoint, LatencySeconds: rtt.Seconds()}, gen)
 }
 
@@ -72,7 +71,7 @@ func TestMinRTTLifecycle(t *testing.T) {
 		// pongs; the late pong that ends the lapse must not set the minimum.
 		time.Sleep(2 * confirmationLifetime)
 		f.e.mu.Lock()
-		_, confirmed := f.e.confirmedPongLocked(f.k)
+		_, confirmed := f.e.liveDirectLocked(f.k)
 		f.e.mu.Unlock()
 		if confirmed {
 			t.Fatal("the confirmation did not lapse")
@@ -94,10 +93,11 @@ func TestMinRTTLifecycle(t *testing.T) {
 		f.pong(f.cur, 400*time.Millisecond, 1)
 		f.minRTT(400 * time.Millisecond)
 
-		// Off a direct path the status reports none, though the engine keeps it.
-		f.cur = ""
+		// Off a direct path Path reports none, though the engine keeps it: a clear
+		// ends the path and the next push on the same endpoint brings it back.
+		f.e.directPathPublished(f.k, magicsock.DirectPath{})
 		f.minRTT(0)
-		f.cur = "192.0.2.2:41641"
+		pushDirect(f.e, f.k, f.cur)
 		f.minRTT(400 * time.Millisecond)
 
 		// A peer that returns with a new disco key starts over.
@@ -122,7 +122,7 @@ func TestMinRTTIsNotReportedForAnotherEndpoint(t *testing.T) {
 	f.minRTT(350 * time.Millisecond)
 
 	f.cur = other
-	f.e.confirmValidatedPath(f.k, netip.MustParseAddrPort(other), f.e.peer(f.k).DiscoKey())
+	pushDirect(f.e, f.k, other)
 	if got := f.e.Path(nodeKey(f.k)); got.Class != PathDirect || got.Endpoint != netip.MustParseAddrPort(other) {
 		t.Fatalf("Path=%+v, want direct on %s", got, other)
 	}

@@ -20,7 +20,9 @@ import (
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/usermetric"
 	"tailscale.com/wgengine/magicsock"
@@ -91,9 +93,14 @@ type Config struct {
 	// 500 ms probe round when PacketPermitDeadline ends without moving its
 	// instant. The engine may call PacketPermitDeadline while it holds its own
 	// locks, and while magicsock holds its Conn and endpoint locks (inside the
-	// validated-path callback), so it must not call the engine or magicsock.
+	// direct-path callback), so it must not call the engine or magicsock.
 	// Nil sets no limit.
 	PacketPermitDeadline func() time.Time
+	// TestOnlyPacketListener, when set, opens the engine's UDP sockets instead of
+	// the operating system, so a test can run it on a simulated network. It also
+	// turns off the don't-fragment control, which needs a real socket. Only tests
+	// set it.
+	TestOnlyPacketListener nettype.PacketListener
 }
 
 // Validate refuses an unconfigured key, missing dialer and malformed servers or regions.
@@ -122,9 +129,22 @@ type discoConn interface {
 // is the lowest direct pong round trip from rttAt, the endpoint it was measured
 // on; zero means unset.
 type directDiscovery struct {
-	first, direct, lastPong time.Time
-	minRTT                  time.Duration
-	rttAt                   netip.AddrPort
+	first, direct time.Time
+	minRTT        time.Duration
+	rttAt         netip.AddrPort
+}
+
+// directPath is the one direct path magicsock last published for a peer and the
+// engine accepted. It is the only source of path truth: Path, Registration and
+// LiveConfirmations read it, and only while it is live (see liveDirectLocked).
+// validUntil is absolute as magicsock pushed it, and zero means none. pushedAt and
+// lastPong are the wall time of the last direct push; a hold moves neither.
+type directPath struct {
+	addr       netip.AddrPort
+	disco      key.DiscoPublic
+	validUntil mono.Time
+	pushedAt   time.Time
+	lastPong   time.Time
 }
 
 // Engine owns one magicsock bind and its shared packet adapter. Close releases both.
@@ -141,11 +161,11 @@ type Engine struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	workers         sync.WaitGroup
-	mu              sync.RWMutex // never held while calling into magicsock; see directPathValidated
+	mu              sync.RWMutex // never held while calling into magicsock; see directPathPublished
 	applyMu         sync.Mutex
 	peers           map[key.NodePublic]tailcfg.NodeView
 	peerConfig      map[key.NodePublic]Peer
-	pongs           map[key.NodePublic]protocol.Confirmation
+	paths           map[key.NodePublic]directPath
 	discovery       map[key.NodePublic]directDiscovery
 	rttGen          uint64 // advances when the socket rebinds; a probe from an older one reports no RTT
 	connections     map[*quic.Conn]key.NodePublic
@@ -203,6 +223,10 @@ func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 	}
 	opts := magicsock.Options{Metrics: metrics, DisablePortMapper: !c.PortMapping || c.StaticNetwork, EventBus: e.bus, NetMon: e.monitor, HealthTracker: e.health, Logf: logf, Port: c.Port, EndpointsFunc: e.endpointsUpdated}
 	e.configurePolicy(&opts)
+	if c.TestOnlyPacketListener != nil {
+		opts.TestOnlyPacketListener = c.TestOnlyPacketListener
+		opts.QUICDontFragment = nil
+	}
 	magic, err := magicsock.NewConn(opts)
 	if err != nil {
 		return nil, err
@@ -325,5 +349,5 @@ func discoKey(k key.DiscoPublic) protocol.DiscoKey {
 // socket startup and clock-controlled discovery tests. It opens no resources.
 func newEngineState(c Config) *Engine {
 	return &Engine{config: c, private: c.PrivateKey,
-		peers: map[key.NodePublic]tailcfg.NodeView{}, peerConfig: map[key.NodePublic]Peer{}, pongs: map[key.NodePublic]protocol.Confirmation{}, discovery: map[key.NodePublic]directDiscovery{}, connections: map[*quic.Conn]key.NodePublic{}, regionIDs: map[int]tailcfg.DERPRegionID{}, endpointChanged: make(chan struct{}, 1), probeChanged: make(chan struct{}, 1), leaseChanged: make(chan struct{}, 1)}
+		peers: map[key.NodePublic]tailcfg.NodeView{}, peerConfig: map[key.NodePublic]Peer{}, paths: map[key.NodePublic]directPath{}, discovery: map[key.NodePublic]directDiscovery{}, connections: map[*quic.Conn]key.NodePublic{}, regionIDs: map[int]tailcfg.DERPRegionID{}, endpointChanged: make(chan struct{}, 1), probeChanged: make(chan struct{}, 1), leaseChanged: make(chan struct{}, 1)}
 }

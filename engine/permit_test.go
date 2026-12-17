@@ -92,7 +92,7 @@ func TestEndedPacketPermitRefusesDiscovery(t *testing.T) {
 	var pings atomic.Int64
 	e.disco.(*confirmationDisco).ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
 		pings.Add(1)
-		cb(&ipnstate.PingResult{Endpoint: "192.0.2.1:41641"})
+		answerDirect(e, k, "192.0.2.1:41641", cb)
 	}
 	if _, err := e.ping(t.Context(), k); err != nil {
 		t.Fatalf("ping inside the permission: %v", err)
@@ -105,7 +105,7 @@ func TestEndedPacketPermitRefusesDiscovery(t *testing.T) {
 	if _, err := e.ping(t.Context(), k); err == nil || pings.Load() != 1 {
 		t.Fatalf("ping after the permission ended: err=%v pings=%d, want an error and still 1 ping", err, pings.Load())
 	}
-	e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}, 0)
+	pushDirect(e, k, "192.0.2.1:41641")
 	if r, err := e.Registration(); err != nil || len(r.Confirmations) != 0 {
 		t.Fatalf("registration after the permission ended: confirmations=%v err=%v, want none", r.Confirmations, err)
 	}

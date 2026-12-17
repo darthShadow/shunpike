@@ -52,7 +52,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 - `Options.QUICDontFragment` sets Don't Fragment on every UDP bind, including the socket that replaces one after a rebind.
 - `derphttp.Client.StreamDial` and `magicsock.Options.SignalingRegions` let the caller authenticate DERP signaling streams. A region with no nodes returns an error instead of panicking.
 - `Options.MaxCallMeMaybeEndpoints` caps the endpoints in each CallMeMaybe message, and the exported `CapEndpoints` makes the same selection.
-- `Options.DirectPathRecovery` keeps the best direct address while the endpoint revalidates it after an endpoint change, and never deletes that address. `DirectPathValidatedFunc` runs inside the pong handler when a fresh direct pong restores trust or moves the peer to another trusted direct address, and gets that address and the peer's disco key. `PeerStatus.CurAddr` shows a validated path before any send.
+- `Options.DirectPathRecovery` keeps the best direct address while the endpoint revalidates it after an endpoint change, and never deletes that address. `Options.DirectPathFunc` publishes the peer's direct path, once at the end of each change to it, with the endpoint lock held: each trusted direct pong for the best address (`Changed` is true for a first validation or a switch), each hold set for a new endpoint (`Hold`, no fresh evidence), and each clear. It gets the address, the peer's disco key and the instant the address stops counting as direct (`ValidUntil`). The engine keeps that record and classifies direct paths from it alone; it never reads `PeerStatus.CurAddr`.
 - A bind fix for every caller: a receive function from a closed `Open` never reads a replaced socket.
 
 ## Using Shunpike
@@ -62,7 +62,7 @@ A consumer module must add the same two `replace` lines to its own `go.mod`. Go 
 ```
 replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.2
 
-replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.7
+replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.9
 ```
 
 ## Versions and Tags
@@ -79,10 +79,11 @@ go build ./...
 go test -race ./...
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
 bash scripts/check-ci.sh
+bash scripts/verify-formal.sh
 go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 ```
 
-`scripts/check-ci.sh` checks the `tailscale.com` requirement and that `NOTICE` covers every Linux module license. `govulncheck` fails only when the code calls a vulnerable symbol. CI runs the full workflow on each push and pull request, and every Monday so that a new advisory shows up without a code change.
+`scripts/check-ci.sh` checks the `tailscale.com` requirement and that `NOTICE` covers every Linux module license. `scripts/verify-formal.sh` runs the TLA+ model of the direct-path publication in `formal/path_publication` and fails when the code it models has changed since the model was last checked; its README names the covered files and the resync steps. `govulncheck` fails only when the code calls a vulnerable symbol. CI runs the full workflow on each push and pull request, and every Monday so that a new advisory shows up without a code change.
 
 ## License
 

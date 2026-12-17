@@ -3,10 +3,9 @@ package engine
 import (
 	"context"
 	"net"
-	"net/netip"
+	"time"
 
 	"github.com/quic-go/quic-go"
-	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
 	"tailscale.com/wgengine/magicsock"
 
@@ -21,9 +20,11 @@ func (e *Engine) configurePolicy(o *magicsock.Options) {
 	o.RelayedDataAllowed = func(k key.NodePublic) bool { return e.relayedDataAllowed(nodeKey(k)) }
 	o.QUICDontFragment = dontFragmentControl
 	o.DirectPathRecovery = true
-	o.DirectPathValidatedFunc = func(k key.NodePublic, addr netip.AddrPort, disco key.DiscoPublic) {
-		n := e.directPathValidated(k, addr, disco)
-		o.Logf("engine: path validated peer=%s probe_now=%d", k.ShortString(), n)
+	o.DirectPathFunc = func(k key.NodePublic, p magicsock.DirectPath) {
+		n := e.directPathPublished(k, p)
+		if p.Changed {
+			o.Logf("engine: path validated peer=%s probe_now=%d", k.ShortString(), n)
+		}
 	}
 	o.MaxCallMeMaybeEndpoints = protocol.MaxEndpoints
 	if s := e.config.Signaling; s != nil {
@@ -43,20 +44,42 @@ func (e *Engine) configurePolicy(o *magicsock.Options) {
 	}
 }
 
-// directPathValidated is magicsock's DirectPathValidatedFunc. magicsock calls it
-// from inside its pong handler, after it switches a peer to a direct address and
-// before any status reader can see that address, holding its Conn and endpoint
-// locks. It confirms addr and probes the peer's connections.
+// directPathPublished is magicsock's DirectPathFunc. magicsock calls it at the end
+// of each change to a peer's direct path, holding the peer's endpoint lock and, at
+// some call sites, its Conn lock. It sorts the push into one of three kinds and
+// returns the number of connections it probed, which is non-zero only for a direct
+// push with Changed set:
 //
-// Lock order: magicsock's Conn lock, then its endpoint lock, then e.mu. So no
+//   - A clear (a zero Addr, or one that usableEndpoint refuses) deletes the peer's
+//     record.
+//   - A hold (Hold set) never creates a record and never advances pushedAt,
+//     lastPong or TimeToDirect. On a live record with the same Addr and Disco it
+//     lowers ValidUntil to the held value; otherwise it changes nothing. So a hold
+//     cannot revive a path the engine let lapse: magicsock trusts an address for
+//     6.5 s (trustUDPAddrDuration) and the engine for confirmationLifetime.
+//   - A direct push stores the record when the peer is leased under Disco, the
+//     engine is open and the packet permit is open.
+//
+// Lock order: e.applyMu, magicsock's Conn lock, its endpoint lock, then e.mu. So no
 // code may hold e.mu while it calls into magicsock (a Conn method, Ping, or a
 // callback that does), and this function takes only e.mu, never e.applyMu, and
-// calls no magicsock method. Every function here is cheap and never blocks:
-// the registration signal is a non-blocking send, and ProbeNow is one too.
-// Config.PacketPermitDeadline, which recordPong calls, is documented not to
+// calls no magicsock method. Everything here is cheap and never blocks: the
+// registration and lease signals are non-blocking sends, and ProbeNow is one too.
+// Config.PacketPermitDeadline, which the permit check calls, is documented not to
 // call the engine or magicsock.
-func (e *Engine) directPathValidated(k key.NodePublic, addr netip.AddrPort, disco key.DiscoPublic) int {
-	e.confirmValidatedPath(k, addr, disco)
+func (e *Engine) directPathPublished(k key.NodePublic, p magicsock.DirectPath) int {
+	switch {
+	case !p.Addr.IsValid() || !usableEndpoint(p.Addr):
+		e.clearDirectPath(k)
+		return 0
+	case p.Hold:
+		e.holdDirectPath(k, p)
+		return 0
+	}
+	if !e.storeDirectPath(k, p) || !p.Changed {
+		return 0
+	}
+	// A new or switched direct path: probe at once instead of at the next tick.
 	e.mu.RLock()
 	var cs []*quic.Conn
 	for c, peer := range e.connections {
@@ -71,18 +94,53 @@ func (e *Engine) directPathValidated(k key.NodePublic, addr netip.AddrPort, disc
 	return len(cs)
 }
 
-// confirmValidatedPath records a direct pong from addr, the address magicsock
-// just validated for k under disco. Path reports a direct path only while the
-// confirmation names magicsock's current address, and magicsock switches its
-// address on a fresh direct pong before the engine's next probe pong confirms
-// it; recording the confirmation before magicsock's status shows the new address
-// leaves no window where Path reports none and a media request is refused. The
-// pong goes through recordPong, so it needs the same peer, disco key, lease and
-// packet permit as any pong, and directPong rejects an unusable address. The key
-// comes from magicsock with the address, so a peer update that installs a new
-// key cannot pair a stale address with it. The pong carries no round trip, so it
-// sets no minimum (recordPong reads its generation only for a positive round
-// trip): the next probe round measures it.
-func (e *Engine) confirmValidatedPath(k key.NodePublic, addr netip.AddrPort, disco key.DiscoPublic) {
-	e.recordPong(k, disco, &ipnstate.PingResult{Endpoint: addr.String()}, 0)
+func (e *Engine) clearDirectPath(k key.NodePublic) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.paths[k]; ok {
+		delete(e.paths, k)
+		e.notifyRegistration()
+		signal(e.leaseChanged)
+	}
+}
+
+func (e *Engine) holdDirectPath(k key.NodePublic, p magicsock.DirectPath) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r, ok := e.liveDirectLocked(k)
+	if !ok || r.addr != p.Addr || r.disco != p.Disco || !p.ValidUntil.Before(r.validUntil) {
+		return
+	}
+	r.validUntil = p.ValidUntil
+	e.paths[k] = r
+	signal(e.leaseChanged)
+}
+
+// storeDirectPath records the push and reports whether it did: a push for a peer
+// that is not leased under p.Disco, or one that arrives after close or a permit
+// close, is refused.
+func (e *Engine) storeDirectPath(k key.NodePublic, p magicsock.DirectPath) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := time.Now()
+	if !e.leasedLocked(k) {
+		return false
+	}
+	if n := e.peers[k]; !n.Valid() || n.DiscoKey() != p.Disco {
+		return false
+	}
+	prev, live := e.liveDirectLocked(k)
+	e.paths[k] = directPath{addr: p.Addr, disco: p.Disco, validUntil: p.ValidUntil, pushedAt: now, lastPong: now}
+	// Stamp at the first direct push, independently of Path readers.
+	if d := e.discovery[k]; d.direct.IsZero() && !d.first.IsZero() {
+		d.direct = now
+		e.discovery[k] = d
+	}
+	// Registration changes when the record is new, differs from the live one, or
+	// revives one that lapsed: a lapse already told registration it was gone.
+	if !live || prev.addr != p.Addr || prev.disco != p.Disco {
+		e.notifyRegistration()
+	}
+	signal(e.leaseChanged) // the expiry loop's next deadline moved
+	return true
 }

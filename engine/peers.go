@@ -11,6 +11,7 @@ import (
 
 	"github.com/tailscale/wireguard-go/conn"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
@@ -100,29 +101,29 @@ func (e *Engine) applyPeersLocked(next map[key.NodePublic]Peer, now time.Time) e
 		views = append(views, v)
 		prev, ok := old[k]
 		if !ok || prev.DiscoKey() != v.DiscoKey() {
-			// A new peer or a new disco identity starts over: the old pong
-			// proves nothing about it.
+			// A new peer or a new disco identity starts over: the old path was
+			// published under the old key and proves nothing about it.
 			e.discovery[k] = directDiscovery{first: now}
-			if _, ok := e.pongs[k]; ok {
+			if _, ok := e.paths[k]; ok {
 				changed = true
 			}
-			delete(e.pongs, k)
+			delete(e.paths, k)
 			needsProbe = true
 		} else if !slices.Equal(prev.Endpoints().AsSlice(), n.Endpoints) {
-			// An endpoint-only update keeps the pong. The advertised list does not
-			// decide the path: Path still requires the pong to match magicsock's
-			// current address, and the pong expires after confirmationLifetime.
-			// Dropping it here left Path at none until the next pong, so a request
-			// arriving in that gap was refused.
+			// An endpoint-only update keeps the record. The advertised list does
+			// not decide the path: the record stays live only until its ValidUntil
+			// and confirmationLifetime, and magicsock publishes a clear if the
+			// update ends the path. Dropping it here left Path at none until the
+			// next push, so a request arriving in that gap was refused.
 			needsProbe = true
 		}
 	}
 	for k := range old {
 		if _, ok := peers[k]; !ok {
-			if _, ok := e.pongs[k]; ok {
+			if _, ok := e.paths[k]; ok {
 				changed = true
 			}
-			delete(e.pongs, k)
+			delete(e.paths, k)
 			delete(e.discovery, k)
 		}
 	}
@@ -203,20 +204,24 @@ func (e *Engine) expiryLoop() {
 			<-e.ctx.Done()
 			return
 		}
-		e.mu.RLock()
+		// Each record's effective deadline is the earlier of its ValidUntil and
+		// pushedAt + confirmationLifetime, so registration hears a lapse at the
+		// instant it happens with no reader. Records already lapsed go first.
+		e.mu.Lock()
+		e.pruneLapsedLocked()
+		at, monoNow := time.Now(), mono.Now()
 		var deadline time.Time
 		for k, p := range e.peerConfig {
 			if deadline.IsZero() || p.Expires.Before(deadline) {
 				deadline = p.Expires
 			}
-			if _, ok := e.pongs[k]; ok {
-				d := e.discovery[k].lastPong.Add(confirmationLifetime)
-				if d.Before(deadline) {
+			if r, ok := e.paths[k]; ok {
+				if d := r.deadline(at, monoNow); d.Before(deadline) {
 					deadline = d
 				}
 			}
 		}
-		e.mu.RUnlock()
+		e.mu.Unlock()
 		if !until.IsZero() && (deadline.IsZero() || until.Before(deadline)) {
 			deadline = until
 		}
@@ -247,8 +252,8 @@ func (e *Engine) expiryLoop() {
 			} else {
 				removed = true
 			}
-			e.confirmedPongLocked(k)
 		}
+		e.pruneLapsedLocked()
 		e.mu.Unlock()
 		if removed {
 			_ = e.applyPeersLocked(next, now)

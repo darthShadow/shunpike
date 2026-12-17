@@ -59,9 +59,9 @@ func (e *Engine) LiveConfirmations() []LiveConfirmation {
 		return nil
 	}
 	var live []LiveConfirmation
-	for k := range e.pongs {
-		if c, ok := e.confirmedPongLocked(k); ok {
-			live = append(live, LiveConfirmation{Peer: c.Peer, Endpoint: c.Endpoint, LastPong: e.discovery[k].lastPong})
+	for k := range e.paths {
+		if p, ok := e.liveDirectLocked(k); ok {
+			live = append(live, LiveConfirmation{Peer: nodeKey(k), Endpoint: p.addr, LastPong: p.lastPong})
 		}
 	}
 	return live

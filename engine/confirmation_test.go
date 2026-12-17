@@ -13,13 +13,15 @@ import (
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
+	"tailscale.com/wgengine/magicsock"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
-// Only the disco network boundary is replaced; Engine.Ping and confirmation
-// publication use their real implementation, with synctest's virtual clock.
+// Only the disco network boundary is replaced; Engine.Ping and the direct-path
+// record use their real implementation, with synctest's virtual clock.
 type confirmationDisco struct {
 	ping   func(tailcfg.NodeView, *ipnstate.PingResult, int, func(*ipnstate.PingResult))
 	key    key.DiscoPublic
@@ -34,6 +36,29 @@ func (d *confirmationDisco) UpdateStatus(sb *ipnstate.StatusBuilder) {
 	if d.status != nil {
 		d.status(sb)
 	}
+}
+
+// trustWindow is how long magicsock trusts a direct address after a pong
+// (trustUDPAddrDuration in the fork): the ValidUntil the helpers below push.
+const trustWindow = 6500 * time.Millisecond
+
+// pushDirect is magicsock publishing a trusted direct pong from endpoint for k,
+// under the disco key the engine holds for it. It returns the number of
+// connections the engine probed.
+func pushDirect(e *Engine, k key.NodePublic, endpoint string) int {
+	return e.directPathPublished(k, magicsock.DirectPath{
+		Addr:       netip.MustParseAddrPort(endpoint),
+		Disco:      e.peer(k).DiscoKey(),
+		ValidUntil: mono.Now().Add(trustWindow),
+		Changed:    true,
+	})
+}
+
+// answerDirect is magicsock answering a probe with a direct pong: the pong handler
+// publishes the path first, then runs the ping callback.
+func answerDirect(e *Engine, k key.NodePublic, endpoint string, cb func(*ipnstate.PingResult)) {
+	pushDirect(e, k, endpoint)
+	cb(&ipnstate.PingResult{Endpoint: endpoint})
 }
 
 func confirmationEngine(count int) (*Engine, []key.NodePublic) {
@@ -55,7 +80,7 @@ func TestSlowPeerDoesNotDelayConfirmation(t *testing.T) {
 		e, keys := confirmationEngine(2)
 		e.disco.(*confirmationDisco).ping = func(n tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
 			if n.Key() == keys[1] {
-				cb(&ipnstate.PingResult{Endpoint: "192.0.2.1:41641"})
+				answerDirect(e, keys[1], "192.0.2.1:41641", cb)
 			}
 		}
 		ctx, cancel := context.WithCancel(t.Context())
@@ -100,7 +125,7 @@ func TestLiveConfirmationsKeepEveryPeerAndItsPongTime(t *testing.T) {
 		pongAt := map[protocol.NodeKey]time.Time{}
 		var last time.Time
 		for _, k := range keys {
-			e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: endpoint.String()}, 0)
+			pushDirect(e, k, endpoint.String())
 			last = time.Now()
 			pongAt[nodeKey(k)] = last
 			time.Sleep(10 * time.Millisecond)
@@ -127,7 +152,7 @@ func TestConfirmationSurvivesSingleTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e, keys := confirmationEngine(1)
 		k := keys[0]
-		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}, 0)
+		pushDirect(e, k, "192.0.2.1:41641")
 		e.disco.(*confirmationDisco).ping = func(tailcfg.NodeView, *ipnstate.PingResult, int, func(*ipnstate.PingResult)) {}
 		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 		defer cancel()
@@ -140,19 +165,28 @@ func TestConfirmationSurvivesSingleTimeout(t *testing.T) {
 	})
 }
 
+// A confirmation lapses at the earlier of its two bounds with no reader, and the
+// expiry loop wakes registration at that instant. Here the lifetime is earlier.
 func TestConfirmationExpiresByAge(t *testing.T) {
 	for _, observer := range []string{"path", "registration"} {
 		t.Run(observer, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e, keys := confirmationEngine(1)
 				k := keys[0]
-				e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}, 0)
+				ctx, cancel := context.WithCancel(t.Context())
+				e.ctx = ctx
+				done := make(chan struct{})
+				go func() { defer close(done); e.expiryLoop() }()
+				defer func() { cancel(); <-done }()
+				pushDirect(e, k, "192.0.2.1:41641")
 				time.Sleep(confirmationLifetime - time.Millisecond)
+				synctest.Wait()
 				if confirmationStatus(e, k).Pong == nil {
 					t.Fatalf("confirmation expired before its %v lifetime", confirmationLifetime)
 				}
-				<-e.endpointChanged
+				<-e.endpointChanged // the push's own wake
 				time.Sleep(time.Millisecond)
+				synctest.Wait()
 				if observer == "path" {
 					if confirmationStatus(e, k).Pong != nil {
 						t.Fatal("aged confirmation still appears in path status")
@@ -181,11 +215,11 @@ func TestConfirmationRetriesAndKeepsLiveness(t *testing.T) {
 	calls := 0
 	e.disco.(*confirmationDisco).ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
 		calls++
-		p := &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}
 		if calls == 1 {
-			p.DERPRegionID = 1
+			cb(&ipnstate.PingResult{Endpoint: "192.0.2.1:41641", DERPRegionID: 1})
+			return
 		}
-		cb(p)
+		answerDirect(e, keys[0], "192.0.2.1:41641", cb)
 	}
 	e.probePeers(t.Context(), keys)
 	if confirmationStatus(e, keys[0]).Pong != nil {
@@ -209,11 +243,8 @@ func TestConfirmationKeepsHealthyPathDirect(t *testing.T) {
 				// The same confirmation rule applies to either role.
 				k := keys[0]
 				d := e.disco.(*confirmationDisco)
-				d.status = func(sb *ipnstate.StatusBuilder) {
-					sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: "192.0.2.20:41641"})
-				}
 				d.ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
-					cb(&ipnstate.PingResult{Endpoint: "192.0.2.20:41641"})
+					answerDirect(e, k, "192.0.2.20:41641", cb)
 				}
 				e.probePeers(t.Context(), keys)
 				for sample := 0; sample <= 120; sample++ {
@@ -238,11 +269,8 @@ func TestConfirmationRevokesLostReplies(t *testing.T) {
 				// The same confirmation rule applies to either role.
 				k := keys[0]
 				d := e.disco.(*confirmationDisco)
-				d.status = func(sb *ipnstate.StatusBuilder) {
-					sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: "192.0.2.20:41641"})
-				}
 				d.ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
-					cb(&ipnstate.PingResult{Endpoint: "192.0.2.20:41641"})
+					answerDirect(e, k, "192.0.2.20:41641", cb)
 				}
 				e.probePeers(t.Context(), keys)
 				if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
@@ -272,9 +300,6 @@ func scriptedProbes(t *testing.T, e *Engine, k key.NodePublic, rtt func(n int) t
 	var pings int
 	var last time.Time
 	d := e.disco.(*confirmationDisco)
-	d.status = func(sb *ipnstate.StatusBuilder) {
-		sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: endpoint})
-	}
 	d.ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
 		mu.Lock()
 		n := pings
@@ -288,7 +313,7 @@ func scriptedProbes(t *testing.T, e *Engine, k key.NodePublic, rtt func(n int) t
 			mu.Lock()
 			last = time.Now()
 			mu.Unlock()
-			cb(&ipnstate.PingResult{Endpoint: endpoint})
+			answerDirect(e, k, endpoint, cb)
 		})
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -375,11 +400,8 @@ func TestConfirmationSurvivesDERPReply(t *testing.T) {
 		e, keys := confirmationEngine(1)
 		k := keys[0]
 		disco := e.peer(k).DiscoKey()
-		e.disco.(*confirmationDisco).status = func(sb *ipnstate.StatusBuilder) {
-			sb.AddPeer(k, &ipnstate.PeerStatus{CurAddr: "192.0.2.20:41641"})
-		}
 		derp := &ipnstate.PingResult{DERPRegionID: 1}
-		e.recordPong(k, disco, &ipnstate.PingResult{Endpoint: "192.0.2.20:41641"}, 0)
+		pushDirect(e, k, "192.0.2.20:41641")
 		e.recordPong(k, disco, derp, 0)
 		if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
 			t.Fatalf("path after a DERP reply=%q, want direct", got)
@@ -394,6 +416,20 @@ func TestConfirmationSurvivesDERPReply(t *testing.T) {
 			t.Fatalf("path at the lifetime with only DERP replies=%q, want none", got)
 		}
 	})
+}
+
+// A direct pong answered to the ping callback is no path truth: only the push
+// is. recordPong keeps the round trip and nothing else.
+func TestRecordPongAloneConfirmsNoPath(t *testing.T) {
+	e, keys := confirmationEngine(1)
+	k := keys[0]
+	e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641", LatencySeconds: 0.01}, 0)
+	if got := confirmationStatus(e, k); got.Pong != nil || got.class != string(PathNone) {
+		t.Fatalf("after a pong with no push: pong=%v class=%q, want none", got.Pong, got.class)
+	}
+	if len(e.paths) != 0 || e.discovery[k].minRTT != 10*time.Millisecond {
+		t.Fatalf("after a pong with no push: %d records, minRTT=%s, want 0 and 10ms", len(e.paths), e.discovery[k].minRTT)
+	}
 }
 
 func TestConfirmationRejectsStaleCallbacks(t *testing.T) {
@@ -416,7 +452,7 @@ func TestConfirmationRejectsStaleCallbacks(t *testing.T) {
 			case "close":
 				e.closed = true
 			}
-			e.recordPong(k, disco, &ipnstate.PingResult{Endpoint: "192.0.2.1:41641"}, 0)
+			e.directPathPublished(k, magicsock.DirectPath{Addr: netip.MustParseAddrPort("192.0.2.1:41641"), Disco: disco, ValidUntil: mono.Now().Add(trustWindow), Changed: true})
 			if confirmationStatus(e, k).Pong != nil {
 				t.Fatal("stale callback restored direct confirmation")
 			}
@@ -425,15 +461,15 @@ func TestConfirmationRejectsStaleCallbacks(t *testing.T) {
 }
 
 // confirmationStatus retains the original confirmation assertions while using
-// the public path enum and the protocol's smaller confirmation identity.
+// the public path enum and the engine's live direct record.
 func confirmationStatus(e *Engine, k key.NodePublic) confirmationObservation {
 	s := e.Path(nodeKey(k))
 	e.mu.Lock()
-	c, ok := e.confirmedPongLocked(k)
+	p, ok := e.liveDirectLocked(k)
 	e.mu.Unlock()
 	o := confirmationObservation{class: string(s.Class)}
 	if ok {
-		o.Pong = &ipnstate.PingResult{Endpoint: c.Endpoint.String()}
+		o.Pong = &ipnstate.PingResult{Endpoint: p.addr.String()}
 	}
 	return o
 }
@@ -450,7 +486,7 @@ func TestRegistrationKeepsFirstSixtyFourConfirmations(t *testing.T) {
 		e, keys := confirmationEngine(65)
 		var want []protocol.NodeKey
 		for i, k := range keys {
-			e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: fmt.Sprintf("192.0.2.1:%d", 41641+i)}, 0)
+			pushDirect(e, k, fmt.Sprintf("192.0.2.1:%d", 41641+i))
 			want = append(want, nodeKey(k))
 		}
 		slices.SortFunc(want, func(a, b protocol.NodeKey) int { return slices.Compare(a[:], b[:]) })

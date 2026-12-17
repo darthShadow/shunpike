@@ -41,6 +41,28 @@ jobs:
       - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
       - run: bash scripts/check-ci.sh
 
+  # The direct-path publication model: TLC checks formal/path_publication, and the
+  # script first refuses a model whose covered code changed since its sync commit.
+  # ubuntu-latest ships Java, which TLC needs.
+  formal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: shunpike
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: shunpike
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: shunpike/go.mod
+          cache-dependency-path: shunpike/go.sum
+      - run: bash scripts/verify-formal.sh
+
   vulncheck:
     runs-on: ubuntu-latest
     defaults:

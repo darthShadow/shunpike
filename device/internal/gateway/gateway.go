@@ -402,11 +402,29 @@ func (g *Gateway) Discard(st *Staged) {
 	}
 }
 
+// testListener, when set, opens the listener every gateway in the process uses
+// instead of loopback TCP. Only tests set it.
+var testListener atomic.Pointer[func() (net.Listener, error)]
+
+// SetListenerForTest makes every gateway listen through open until the returned
+// function runs, so a test can serve its routes over an in-memory network. It
+// changes process-wide state: tests that use it do not run in parallel.
+func SetListenerForTest(open func() (net.Listener, error)) (restore func()) {
+	prev := testListener.Swap(&open)
+	return func() { testListener.Store(prev) }
+}
+
 func (g *Gateway) listenLocked() error {
 	if g.ln != nil {
 		return nil
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var ln net.Listener
+	var err error
+	if open := testListener.Load(); open != nil {
+		ln, err = (*open)()
+	} else {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	}
 	if err != nil {
 		return fmt.Errorf("gateway listen: %w", err)
 	}

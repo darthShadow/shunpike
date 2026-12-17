@@ -10,8 +10,6 @@ import (
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
-
-	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
 const (
@@ -81,18 +79,6 @@ feed:
 	workers.Wait()
 }
 
-func (e *Engine) confirmedPongLocked(k key.NodePublic) (protocol.Confirmation, bool) {
-	c, ok := e.pongs[k]
-	p, present := e.peerConfig[k]
-	now := time.Now()
-	if ok && (e.closed || !present || !now.Before(p.Expires) || !now.Before(e.discovery[k].lastPong.Add(confirmationLifetime)) || !e.packetPermitOpen()) {
-		delete(e.pongs, k)
-		e.notifyRegistration()
-		return protocol.Confirmation{}, false
-	}
-	return c, ok
-}
-
 func (e *Engine) ping(ctx context.Context, k key.NodePublic) (*ipnstate.PingResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -131,50 +117,34 @@ func (e *Engine) ping(ctx context.Context, k key.NodePublic) (*ipnstate.PingResu
 	}
 }
 
-// recordPong records one pong. gen is the engine's rttGen when the probe was
-// sent: a pong to a probe from before a socket rebind confirms the path but
-// reports no round trip, because it measured the old socket.
+// recordPong records the round trip of one pong. gen is the engine's rttGen when
+// the probe was sent: a pong to a probe from before a socket rebind reports no
+// round trip, because it measured the old socket. A pong is no path truth: only
+// what magicsock publishes through directPathPublished decides the path, so a
+// DERP reply, a late reply or a lost one changes nothing here.
 func (e *Engine) recordPong(k key.NodePublic, disco key.DiscoPublic, pong *ipnstate.PingResult, gen uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	n := e.peers[k]
-	now := time.Now()
-	if !n.Valid() || n.DiscoKey() != disco || e.closed || !now.Before(e.peerConfig[k].Expires) || !e.packetPermitOpen() {
+	if !n.Valid() || n.DiscoKey() != disco || e.closed || !time.Now().Before(e.peerConfig[k].Expires) || !e.packetPermitOpen() {
 		return
 	}
-	old, had := e.confirmedPongLocked(k)
-	if directPong(pong) {
-		endpoint, _ := netip.ParseAddrPort(pong.Endpoint)
-		c := protocol.Confirmation{Peer: nodeKey(k), DiscoKey: discoKey(disco), Endpoint: endpoint}
-		e.pongs[k] = c
+	if !directPong(pong) {
+		return
+	}
+	endpoint, _ := netip.ParseAddrPort(pong.Endpoint)
+	// The minimum restarts on a new endpoint and never on a confirmation lapse: on
+	// a throttled link pongs queue behind data, and one late pong after a lapse
+	// would otherwise set a long window.
+	if rtt := time.Duration(math.Round(pong.LatencySeconds * float64(time.Second))); rtt > 0 && gen == e.rttGen {
 		d := e.discovery[k]
-		d.lastPong = now
-		// Stamp at receipt of the direct pong, independently of Path readers.
-		if d.direct.IsZero() && !d.first.IsZero() {
-			d.direct = now
-		}
-		// The minimum restarts on a new endpoint and never on a confirmation
-		// lapse: on a throttled link pongs queue behind data, and one late pong
-		// after a lapse would otherwise set a long window.
-		if rtt := time.Duration(math.Round(pong.LatencySeconds * float64(time.Second))); rtt > 0 && gen == e.rttGen {
-			if d.minRTT == 0 || d.rttAt != endpoint {
-				d.minRTT, d.rttAt = rtt, endpoint
-			} else {
-				d.minRTT = min(d.minRTT, rtt)
-			}
+		if d.minRTT == 0 || d.rttAt != endpoint {
+			d.minRTT, d.rttAt = rtt, endpoint
+		} else {
+			d.minRTT = min(d.minRTT, rtt)
 		}
 		e.discovery[k] = d
-		if !had || old != c {
-			e.notifyRegistration()
-		}
 	}
-	// A reply that is not direct leaves the confirmation alone. magicsock sends
-	// one probe over DERP and UDP together and reports the first answer, so a
-	// DERP reply that beats the direct reply, as it does when a burst queues the
-	// UDP probe, says nothing against the direct path. Loss ends the
-	// confirmation through confirmationLifetime and through Path, which needs
-	// magicsock's current address to match the confirmed one.
-	signal(e.leaseChanged)
 }
 
 func (e *Engine) notifyRegistration() { signal(e.endpointChanged) }

@@ -7,8 +7,6 @@ import (
 
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
-
-	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
 // ErrPortUnavailable means the requested fixed UDP port could not be bound.
@@ -63,7 +61,7 @@ func endpointsEqual(a, b []tailcfg.Endpoint) bool {
 	return true
 }
 
-// Rebind resets mappings and confirmation evidence, then signals port drift.
+// Rebind resets mappings and the direct paths, then signals port drift.
 func (e *Engine) Rebind() {
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
@@ -78,12 +76,11 @@ func (e *Engine) Rebind() {
 	e.magic.Rebind()
 	// After the socket rebinds, so a probe sent while it rebound still carries
 	// the old generation and reports no round trip, and so a path that
-	// magicsock validated on the old socket after the first drop is dropped too:
-	// its callback runs under the Conn lock, so it ran before the rebind, and
-	// its confirmation is in e.pongs now. A path validated after the rebind is
-	// dropped as well, and the next probe confirms it again.
+	// magicsock published on the old socket after the first drop is dropped too.
+	// A path published after the rebind is dropped as well, and the next push
+	// brings it back.
 	e.mu.Lock()
-	reconfirmed := len(e.pongs) > 0
+	reconfirmed := len(e.paths) > 0
 	e.dropConfirmationsLocked()
 	e.resetRTTLocked()
 	e.mu.Unlock()
@@ -94,10 +91,10 @@ func (e *Engine) Rebind() {
 	e.magic.ReSTUN("engine-explicit-rebind")
 }
 
-// dropConfirmationsLocked forgets every confirmation, the engine's own and the
-// peers' leased ones.
+// dropConfirmationsLocked forgets every direct path the engine holds and the
+// peers' leased confirmations.
 func (e *Engine) dropConfirmationsLocked() {
-	e.pongs = map[key.NodePublic]protocol.Confirmation{}
+	e.paths = map[key.NodePublic]directPath{}
 	for k, p := range e.peerConfig {
 		p.Confirmation = nil
 		e.peerConfig[k] = p

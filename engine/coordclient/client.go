@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -56,6 +57,10 @@ const (
 // request and stays wrapped, so an ErrNoCredential result can be matched with
 // errors.Is. A nil Headers sends none.
 //
+// DialContext, when set, opens every connection to the service in place of the
+// transport's default dialer. TLS verification, the header policy and the
+// redirect refusal do not change; a nil DialContext keeps the default dialer.
+//
 // Logger receives warnings about failed requests; nil discards them.
 //
 // Status, when set, receives every answered request whose HTTP status lies
@@ -64,11 +69,12 @@ const (
 // two goroutines at once, and it must return promptly. A nil Status changes
 // nothing.
 type Options struct {
-	BaseURL   string
-	TLSConfig *tls.Config
-	Headers   func(context.Context) (http.Header, error)
-	Logger    *slog.Logger
-	Status    func(StatusEvent)
+	BaseURL     string
+	TLSConfig   *tls.Config
+	Headers     func(context.Context) (http.Header, error)
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	Logger      *slog.Logger
+	Status      func(StatusEvent)
 }
 
 // StatusEvent reports one coordination request answered with a status
@@ -192,7 +198,7 @@ func newClient(o Options, e *engine.Engine) (*client, error) {
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, errors.New("coordclient: BaseURL must be an HTTPS URL without user information, query or fragment")
 	}
-	transport := &http.Transport{DisableCompression: true}
+	transport := &http.Transport{DisableCompression: true, DialContext: o.DialContext}
 	if o.TLSConfig != nil {
 		transport.TLSClientConfig = o.TLSConfig.Clone()
 	}
