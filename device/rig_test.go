@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/device/internal/gateway"
+	"github.com/darthShadow/shunpike/device/internal/policy"
 	"github.com/darthShadow/shunpike/device/internal/warm"
 	"github.com/darthShadow/shunpike/engine"
 	"github.com/darthShadow/shunpike/engine/coordclient"
@@ -50,8 +52,16 @@ type fakeSession struct {
 	idle       int
 	rebinds    int
 	closed     bool
+	// closeCh closes with the session, for a Ready wait that ends with its engine
+	// (the rig's readyClosed).
+	closeCh   chan struct{}
+	closeOnce sync.Once
 	// localDenied is what LocalNetworkDenied answers.
 	localDenied bool
+	// coordHold, when set when the engine starts, holds every Coordinate call until
+	// answerCoordination closes it: coordination that has not answered yet.
+	coordHold chan struct{}
+	coordOnce sync.Once
 }
 
 func (s *fakeSession) CloseIdle() { s.mu.Lock(); s.idle++; s.mu.Unlock() }
@@ -61,7 +71,13 @@ func (s *fakeSession) Confirmed() bool {
 	defer s.mu.Unlock()
 	return s.class == engine.PathDirect
 }
-func (s *fakeSession) Close() error { s.mu.Lock(); s.closed = true; s.mu.Unlock(); return nil }
+func (s *fakeSession) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.closeOnce.Do(func() { close(s.closeCh) })
+	return nil
+}
 func (s *fakeSession) Path(protocol.NodeKey) engine.PathStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -72,14 +88,38 @@ func (s *fakeSession) Ready(ctx context.Context, _ protocol.NodeKey) error {
 	case s.entered <- struct{}{}:
 	default:
 	}
+	// The real engine's Ready returns net.ErrClosed when its engine closes; the rig
+	// does so only when a test asks (readyClosed), and a nil channel never fires.
+	var closed <-chan struct{}
+	if s.r.readyClosed {
+		closed = s.closeCh
+	}
 	select {
 	case <-s.readyCh:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-closed:
+		return net.ErrClosed
 	}
 }
-func (s *fakeSession) Coordinate(_ context.Context, o coordclient.Options) error {
+func (s *fakeSession) Coordinate(ctx context.Context, o coordclient.Options) error {
+	if hold := s.coordHold; hold != nil {
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if d := s.r.coordDelay; d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.coordCalls++
@@ -116,6 +156,14 @@ func (s *fakeSession) makeReady() {
 	s.readyOnce.Do(func() { close(s.readyCh) })
 }
 
+// answerCoordination lets the session's held Coordinate calls, and every later
+// one, succeed. It does nothing for a session that holds none.
+func (s *fakeSession) answerCoordination() {
+	if s.coordHold != nil {
+		s.coordOnce.Do(func() { close(s.coordHold) })
+	}
+}
+
 func (s *fakeSession) setClass(c engine.PathClass) { s.mu.Lock(); s.class = c; s.mu.Unlock() }
 func (s *fakeSession) setMinRTT(d time.Duration)   { s.mu.Lock(); s.minRTT = d; s.mu.Unlock() }
 func (s *fakeSession) isClosed() bool              { s.mu.Lock(); defer s.mu.Unlock(); return s.closed }
@@ -142,6 +190,15 @@ type rig struct {
 	launchErr error
 	// coordErr is what every new engine's Coordinate returns.
 	coordErr error
+	// coordDelay is how long every Coordinate call takes before it answers; a test
+	// that sets it runs in a synctest bubble, where the wait is virtual time.
+	coordDelay time.Duration
+	// holdCoord makes every new engine hold its Coordinate calls until the test
+	// calls answerCoordination on it.
+	holdCoord bool
+	// readyClosed makes a Ready wait return net.ErrClosed when its engine closes,
+	// as the real engine's does. A test sets it before it starts a wait.
+	readyClosed bool
 	// gate, when set, holds every engine start until it closes: a slow start.
 	gate    chan struct{}
 	budgets []context.CancelFunc
@@ -177,10 +234,13 @@ func (r *rig) launch(ctx context.Context, a launchArgs) (session, error) {
 	if r.launchErr != nil {
 		return nil, r.launchErr
 	}
-	s := &fakeSession{r: r, id: len(r.sessions) + 1, class: engine.PathNone, readyCh: make(chan struct{}), entered: make(chan struct{}, 16), coordErr: r.coordErr}
+	s := &fakeSession{r: r, id: len(r.sessions) + 1, class: engine.PathNone, readyCh: make(chan struct{}), closeCh: make(chan struct{}), entered: make(chan struct{}, 16), coordErr: r.coordErr}
 	if r.startReady {
 		s.class = engine.PathDirect
 		s.readyOnce.Do(func() { close(s.readyCh) })
+	}
+	if r.holdCoord {
+		s.coordHold = make(chan struct{})
 	}
 	r.sessions = append(r.sessions, s)
 	r.launches = append(r.launches, a)
@@ -223,7 +283,7 @@ func (r *rig) session(n int) *fakeSession {
 
 func (r *rig) sessionCount() int { r.mu.Lock(); defer r.mu.Unlock(); return len(r.sessions) }
 
-// expireBudgets ends every readiness budget now running.
+// expireBudgets ends every wait budget now running.
 func (r *rig) expireBudgets() {
 	r.mu.Lock()
 	bs := r.budgets
@@ -429,8 +489,14 @@ func (r *rig) get(target string) *httptest.ResponseRecorder {
 	return rec
 }
 
+// reading builds a one-second reading. A sample reads at least
+// policy.SampleMinBytes, as one that counts does.
 func (r *rig) reading(direct bool, kbps int64, proto, source, sample string) Reading {
-	return Reading{Direct: direct, Kbps: kbps, Bytes: kbps * 125, Ms: 1000, StartedUnixMs: r.now().UnixMilli(), Lanes: 1, Source: source, Protocol: proto, SampleID: sample}
+	bytes := kbps * 125
+	if source == "sample" {
+		bytes = max(bytes, policy.SampleMinBytes)
+	}
+	return Reading{Direct: direct, Kbps: kbps, Bytes: bytes, Ms: 1000, StartedUnixMs: r.now().UnixMilli(), Lanes: 1, Source: source, Protocol: proto, SampleID: sample}
 }
 
 func waitFor(t *testing.T, cond func() bool) {

@@ -20,7 +20,8 @@ type coordState struct {
 	running    bool
 	ok         bool // the first registration and netmap of this run succeeded
 	sess       session
-	stopped    bool // a status in Host.StopOn stopped it; the next SetHost restarts it
+	up         session // the engine whose coordination has succeeded once; its UDP watch has started
+	stopped    bool    // a status in Host.StopOn stopped it; the next SetHost or RefreshHost restarts it
 	retryAfter time.Duration
 }
 
@@ -90,6 +91,12 @@ func (c *Client) coordLoop(ctx context.Context, gen int64, sess session, opts co
 			c.mu.Lock()
 			if c.coord.gen == gen {
 				c.coord.ok = true
+				if c.coord.up != sess {
+					c.coord.up = sess
+					c.watchReadyLocked(sess)
+				}
+				// The search's evidence clock starts now, not at the next tick.
+				c.settleLocked()
 			}
 			c.mu.Unlock()
 			<-ctx.Done()
@@ -119,8 +126,8 @@ func (c *Client) coordLoop(ctx context.Context, gen int64, sess session, opts co
 // engine. It is how a new credential, or a host that a refusal had stopped,
 // resumes coordination at once.
 func (c *Client) ensureCoordination() {
-	sess, ok := c.warm.Session()
 	c.mu.Lock()
+	sess, ok := c.warm.Session()
 	if ok && (!c.coord.running || c.coord.sess != sess) {
 		c.startCoordLocked(sess)
 	}
@@ -139,18 +146,25 @@ func (c *Client) onCoordStatus(gen int64, op string, code int, retryAfter time.D
 
 // coordStatusLocked applies one status of coordination generation gen. A 401 is
 // HTTP's own meaning: the credential is no good, so coordination stops and a
-// new one is requested. A status the host listed in StopOn stops coordination
-// and raises ActionRefused. Every other status leaves coordclient's back-off to
-// run.
+// new one is requested, unless an enrollment back-off holds the request. A
+// status the host listed in StopOn stops coordination and raises ActionRefused.
+// Every other status leaves coordclient's back-off to run.
 func (c *Client) coordStatusLocked(gen int64, op string, code int, retryAfter time.Duration) {
 	if c.closed || gen != c.coord.gen {
 		return
 	}
+	// A status outside 2xx breaks the search's evidence: coord.ok stays true after
+	// the first netmap even when later requests fail, so the clock restarts at the
+	// next settle.
+	c.search.evidence = time.Time{}
 	switch {
 	case code == 401:
 		c.cred.valid, c.cred.counts = false, false
 		c.cancelCoordLocked()
-		if c.pending == nil || c.pending.reason == "renew" {
+		// The credential stops counting at once. While an enrollment back-off holds,
+		// the request waits for it: the tick raises it when the floor ends and demand
+		// lasts, as it does after any reset.
+		if (c.pending == nil || c.pending.reason == "renew") && !c.enroll.waiting(c.now()) {
 			c.requestCredentialLocked("invalid_token")
 		}
 	case slices.Contains(c.host.StopOn, code):
@@ -163,23 +177,23 @@ func (c *Client) coordStatusLocked(gen int64, op string, code int, retryAfter ti
 	}
 }
 
-// watchReady looks for a network that blocks UDP. When the engine is not ready
-// within the readiness budget while coordination works, a STUN probe that gets
-// no reply writes udp_blocked and keeps the engine off until the fact expires.
-// A probe is never run when the engine became ready.
-func (c *Client) watchReady(sess session) {
-	c.mu.Lock()
+// watchReadyLocked looks for a network that blocks UDP. It starts when the
+// engine's coordination first succeeds, and runs once per engine. When the
+// engine is not ready within UDPProbeDelay of that moment, a STUN probe that
+// gets no reply writes udp_blocked and keeps the engine off until the fact
+// expires. A probe is never run when the engine became ready.
+func (c *Client) watchReadyLocked(sess session) {
 	if c.closed {
-		c.mu.Unlock()
 		return
 	}
 	key, stun, epoch := c.host.NodeKey, slices.Clone(c.host.STUNServers), c.state.Epoch()
 	c.wg.Add(1)
-	c.mu.Unlock()
+	base, stopBase := context.WithCancel(context.Background())
+	ctx, cancel := c.budget(base, policy.UDPProbeDelay)
 	go func() {
 		defer c.wg.Done()
-		base, stopBase := context.WithCancel(context.Background())
 		defer stopBase()
+		defer cancel()
 		go func() {
 			select {
 			case <-c.stop:
@@ -187,8 +201,6 @@ func (c *Client) watchReady(sess session) {
 			case <-base.Done():
 			}
 		}()
-		ctx, cancel := c.budget(base, policy.ReadinessBudget)
-		defer cancel()
 		if err := sess.Ready(ctx, key); err == nil || len(stun) == 0 || ctx.Err() == nil {
 			return
 		}
@@ -204,7 +216,7 @@ func (c *Client) watchReady(sess session) {
 		if !live {
 			return
 		}
-		pctx, pcancel := context.WithTimeout(base, 2*policy.ReadinessBudget)
+		pctx, pcancel := context.WithTimeout(base, 2*policy.UDPProbeDelay)
 		defer pcancel()
 		if !c.probe(pctx, c.log, stun) {
 			return

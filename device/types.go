@@ -7,7 +7,7 @@ var (
 	// ErrStale answers a credential call whose request was superseded.
 	ErrStale = errors.New("stale")
 	// ErrNotReady answers a StageRoute with Wait that found no ready path: no
-	// host, a suspended app or the readiness budget ran out. It also answers an
+	// host, a suspended app or the wait budget ran out. It also answers an
 	// Activate of a stage that expired, was discarded or that the recheck at
 	// activation refuses. It raises no action.
 	ErrNotReady = errors.New("not_ready")
@@ -80,7 +80,7 @@ const (
 	ActionCredential ActionKind = iota + 1
 	// ActionRefused reports a coordination status the host listed in
 	// Host.StopOn: coordination stopped, Action.Op and Action.Status say which
-	// request and status. The next SetHost satisfies it.
+	// request and status. The next SetHost or RefreshHost satisfies it.
 	ActionRefused
 	// ActionFallback asks the app to play Action.RouteID on its own stack;
 	// Action.RequireHTTP11 says whether to pin HTTP/1.1. CloseRoute of the open
@@ -165,9 +165,22 @@ type Status struct {
 	Advice     string // direct or regular
 	// AdviceReason says why Advice is regular: local_route, no_credential,
 	// host_unavailable, a reason given to RefuseCredential, udp_blocked,
-	// udp_slow, direct_unavailable or path_unconfirmed. It is empty when Advice is
-	// direct.
+	// udp_slow, direct_unavailable, path_unconfirmed or path_not_found.
+	// path_not_found: a search on this route epoch ran policy.PathSearchBound
+	// with a counting credential and working coordination and found no path; it
+	// ends when a path appears, the epoch changes, the host's identity or
+	// availability changes, or policy.PathMissExpiry passes. It is empty when
+	// Advice is direct.
 	AdviceReason string
+	// Offered says the host is available as the Client holds it, whatever the
+	// Local route or a refusal says.
+	Offered bool
+	// Refusal is the reason given to RefuseCredential while that refusal holds;
+	// empty when none does. AdviceReason shows local_route over it.
+	Refusal string
+	// Enrolled says a credential counts for advice now: set, unexpired, and not
+	// stopped from counting by a strict-mode change or a refusal.
+	Enrolled bool
 	// Facts are the live network facts, sorted: udp_blocked, udp_slow,
 	// direct_unavailable and local_network_denied. The last one says the OS
 	// denied a send to the local network, so the engine skips local candidates

@@ -510,6 +510,36 @@ func TestLateRequestDoesNotCancelTheClaimedOne(t *testing.T) {
 	}
 }
 
+// A request that claimed its probe and is still reading when the probe's life
+// ends is cancelled by the next Sweep, not left to finish.
+func TestSweepEndsAClaimedProbeAtItsLife(t *testing.T) {
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	up := &upstream{fn: func(r *http.Request) (*http.Response, error) {
+		close(entered)
+		<-r.Context().Done()
+		close(cancelled)
+		return nil, r.Context().Err()
+	}}
+	var now atomic.Int64
+	g := newGateway(t, up, func(c *Config) { c.Now = func() time.Time { return time.Unix(0, now.Load()) } })
+	urls, err := open(g, Spec{ID: "probe", Host: "files.test", Resources: []Resource{{Path: "/probe", OneShot: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { do(g, "GET", urls[0], nil); close(done) }()
+	<-entered
+	now.Store(int64(OneShotLife))
+	g.Sweep()
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a sweep at the probe's life left its claimed request reading")
+	}
+	<-done
+}
+
 // The end of an old route does not take the route that replaced it under the
 // same ID.
 func TestReplacedRouteSurvivesTheEndOfTheOldOne(t *testing.T) {

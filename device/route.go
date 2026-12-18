@@ -35,6 +35,7 @@ type route struct {
 	pin         string
 	epoch       int64 // the route epoch it opened on
 	failed      bool  // a failure action was raised for it
+	slowFailed  bool  // the slow-UDP rule raised it: its reads are slow, not stalled
 	sampled     bool  // a sample action was raised for it
 	slowDone    bool  // the slow-UDP rule has ended for it
 	skipWindow  bool  // the next goodput window spans a network change and proves nothing
@@ -171,7 +172,10 @@ func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 	}
 	s.listed = c.reopenListedLocked(r.ID)
 	wait := r.Wait || s.listed
-	if wait {
+	held := c.readDirect                 // the Direct reading a probe that finds no path may clear
+	local0, strict0 := c.local, c.strict // the modes the wait began in
+	// A probe is never served on the Local route, so it asks for no credential.
+	if wait && (!s.oneShot || !c.local) {
 		c.demandCredentialLocked()
 	}
 	usable := h.Available && !suspended && (!s.oneShot || !c.local)
@@ -215,8 +219,22 @@ func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 	c.warm.Open(s.warmKey)
 	var sess session
 	if wait {
-		ready, ok := c.waitReady(ctx)
+		// The wait ends when the route could no longer be served over Direct: the
+		// host is lost, the Client is suspended, a probe meets the Local route, a
+		// credential is refused, a udp_blocked fact is live, the stage ended, or a
+		// listed route left the reopen request. A probe and a listed route also end
+		// when the Local route turns on or strict mode changes while they wait: a
+		// wait that began in the mode it is in runs as it always did, and the end it
+		// gets is the one its budget would have given in the new mode, only sooner.
+		ready, ok, expired := c.waitReady(ctx, func() bool {
+			return c.host.Available && !c.suspended && (!s.oneShot || !c.local) && c.refused == "" &&
+				!s.discarded && !c.state.Has(policy.UDPBlocked, c.now()) && (!s.listed || c.reopenListedLocked(r.ID)) &&
+				((!s.oneShot && !s.listed) || ((!c.local || local0) && c.strict == strict0))
+		})
 		if !ok {
+			if r.Wait && s.oneShot {
+				c.probeMissed(ctx, held, expired)
+			}
 			return nil, refuse()
 		}
 		sess = ready
@@ -255,10 +273,33 @@ func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 		return nil, refuse()
 	}
 	// The stage's life counts from here: the wait before it is bounded by the
-	// readiness budget, and a stage that is still waiting has nothing to expire.
+	// wait budget, and a stage that is still waiting has nothing to expire.
 	s.gs, s.urls, s.window, s.at = gs, gs.URLs, window, c.now()
 	c.mu.Unlock()
 	return &Staged{c: c, s: s}, nil
+}
+
+// probeMissed clears the stale Direct reading when a probe ends with no path: the
+// wait was not cancelled, the route is not Local, a credential counts, and either
+// the full wait ran out with the engine up (expired) or a udp_blocked fact holds.
+// It clears only held, the reading the probe call began with, so a reading
+// recorded during the wait survives. An epoch change has already cleared the
+// reading, so held is then no longer the stored one.
+func (c *Client) probeMissed(ctx context.Context, held *Reading, expired bool) {
+	if held == nil || ctx.Err() != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	if c.closed || c.local || !c.credOKLocked(now) || c.readDirect != held {
+		return
+	}
+	if (!expired || c.warm.State() != "active") && !c.state.Has(policy.UDPBlocked, now) {
+		return
+	}
+	c.readDirect = nil
+	c.state.DropDirect()
 }
 
 // activate makes stage s live.
@@ -363,6 +404,7 @@ func (c *Client) discardStageLocked(s *stage, fx *effects) {
 		return
 	}
 	s.discarded = true
+	c.wakeLocked() // the stage's own wait, if it has one, ends with it
 	delete(c.stages, s.ref.Serial)
 	if s.regular {
 		return
@@ -611,7 +653,9 @@ func (c *Client) failLocked(ref gateway.RouteRef, site policy.Site, reason strin
 	rt := c.routeLocked(ref)
 	if rt != nil {
 		rt.failed = true
-		if site != policy.SiteSlow {
+		if site == policy.SiteSlow {
+			rt.slowFailed = true
+		} else {
 			epoch = rt.epoch
 		}
 	}
@@ -746,20 +790,30 @@ func (c *Client) dropSamplesLocked() {
 // stage that nothing activated in its life ends the same way. The path watch
 // cancels the open requests of a direct route whose reads made no progress for
 // the progress window while the path is not direct, and raises its fallback or
-// stop action; a flowing read on a path whose pongs are late keeps playing. A
+// stop action; a flowing read on a path whose pongs are late keeps playing. The
+// retry reads of a route that already failed are cancelled the same way, with no
+// second action, unless the slow-UDP rule failed it. A
 // route whose upstream request failed outright raises the same action once the
 // path has stayed not direct for the progress window since that failure.
 func (c *Client) tick(now time.Time) {
-	c.warm.Tick(now)
+	gap := c.warm.Tick(now)
 	c.gw.Sweep()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
+	if gap {
+		// A suspend gap begins a new search: the engine looks again on a network
+		// that may have changed.
+		c.search = pathSearch{}
+	}
 	var fx effects
 	c.retryEnrollLocked(now)
 	c.renewLocked(now)
+	if c.holdAppliesLocked() {
+		c.demandCredentialLocked()
+	}
 	for _, s := range c.stages {
 		if s.gs != nil && !now.Before(s.at.Add(gateway.StageLife)) {
 			c.discardStageLocked(s, &fx)
@@ -780,6 +834,13 @@ func (c *Client) tick(now time.Time) {
 					c.gw.SetWindow(rt.ref(), window)
 				}
 			case rt.failed:
+				// The player's retry reads of a failed route stall on a lost path as its
+				// first ones did: cancel them, and raise nothing again. A route the
+				// slow-UDP rule failed keeps its slow reads.
+				if !rt.slowFailed && c.gw.Stalled(id, now, policy.ProgressWindow) {
+					ref := rt.ref()
+					fx.add(func() { c.gw.Cancel(ref) })
+				}
 			case c.gw.Stalled(id, now, policy.ProgressWindow):
 				c.failLocked(rt.ref(), policy.SiteRead, "")
 				ref := rt.ref()

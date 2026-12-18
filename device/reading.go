@@ -50,6 +50,11 @@ func (c *Client) RecordReading(r Reading) error {
 		if sampled == nil || sampled.sampleEpoch != c.state.Epoch() {
 			return ErrStale
 		}
+		if r.Bytes < policy.SampleMinBytes {
+			c.retireSampleLocked(r.SampleID)
+			c.settleLocked()
+			return nil
+		}
 	}
 	now := c.now()
 	err := c.state.Record(r.Direct, policy.Reading{Kbps: r.Kbps, Lanes: r.Lanes, Protocol: r.Protocol, Started: time.UnixMilli(r.StartedUnixMs)}, now)
@@ -90,14 +95,20 @@ func (c *Client) FailSample(sampleID string) error {
 	if !pending {
 		return ErrStale
 	}
+	c.retireSampleLocked(sampleID)
+	c.settleLocked()
+	return nil
+}
+
+// retireSampleLocked drops the ActionSample for sampleID and clears it from its
+// route. The route keeps the sample it was given and writes no reading.
+func (c *Client) retireSampleLocked(sampleID string) {
 	c.dropActionsLocked(func(a Action) bool { return a.Kind == ActionSample && a.SampleID == sampleID })
 	for _, rt := range c.routes {
 		if rt.sampleID == sampleID {
 			rt.sampleID = ""
 		}
 	}
-	c.settleLocked()
-	return nil
 }
 
 // judgeLocked applies a regular reading to the routes it can judge: the sampled

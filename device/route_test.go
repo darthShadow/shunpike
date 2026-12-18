@@ -177,6 +177,55 @@ func TestStalledReadOnALostPathFallsBackWithinTheWindowPlusOneTick(t *testing.T)
 	}
 }
 
+// The player retries a failed route's URL while the path is still lost: the retry
+// read stalls and is cancelled like the first, and the route's action is not
+// raised a second time.
+func TestAFailedRouteRetryStillStalls(t *testing.T) {
+	r := newRig(t, nil)
+	r.ready()
+	u := r.open("a", 0)
+	entered, _ := blockedUpstream(r)
+	first := startGet(r, u)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request never reached upstream")
+	}
+	r.session(1).setClass(engine.PathNone)
+	r.advance(policy.ProgressWindow + tickEvery)
+	if rec := <-first; rec.Code != http.StatusBadGateway {
+		t.Fatalf("the first read answered %d, want it canceled", rec.Code)
+	}
+	if acts := r.find(ActionFallback); len(acts) != 1 {
+		t.Fatalf("actions = %+v, want one fallback", r.c.Status().Actions)
+	}
+
+	retry := startGet(r, u)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retry never reached upstream")
+	}
+	r.advance(policy.ProgressWindow - time.Millisecond)
+	select {
+	case <-retry:
+		t.Fatal("the retry was canceled before the progress window ended")
+	default:
+	}
+	r.advance(tickEvery)
+	select {
+	case rec := <-retry:
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("the retry answered %d, want it canceled", rec.Code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the failed route's retry read was never canceled")
+	}
+	if acts := r.find(ActionFallback); len(acts) != 1 {
+		t.Fatalf("actions = %+v, want the one fallback", r.c.Status().Actions)
+	}
+}
+
 func TestStalledReadOnADirectPathKeepsPlaying(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
@@ -409,7 +458,7 @@ func TestWaitRouteHoldsDemandFromTheWaitToTheOpenRoute(t *testing.T) {
 		urls, err := r.c.openRoute(Route{ID: "a", Wait: true, Resources: []Resource{{Path: "/media/a.bin"}}})
 		done <- result{urls, err}
 	}()
-	awaitReadyCalls(t, r, 2) // the readiness watch and the route's wait
+	awaitReadyCalls(t, r, 1) // the route's wait; no credential, so no UDP watch
 	r.advance(warm.CommittedTTL + warm.LikelyTTL + warm.Grace)
 	if r.session(1).isClosed() || r.sessionCount() != 1 {
 		t.Fatal("the engine was released while a route waited for it")
@@ -439,7 +488,7 @@ func TestTimedOutWaitRouteReturnsNotReadyWithNoActionAndDropsItsDemand(t *testin
 		_, err := r.c.openRoute(Route{ID: "a", Wait: true, Resources: []Resource{{Path: "/media/a.bin"}}})
 		done <- err
 	}()
-	awaitReadyCalls(t, r, 2)
+	awaitReadyCalls(t, r, 1)
 	r.expireBudgets()
 	if err := <-done; !errors.Is(err, ErrNotReady) {
 		t.Fatalf("err = %v, want ErrNotReady", err)
@@ -830,7 +879,7 @@ func TestProbeIsNeverServedWhileTheLocalRouteIsActive(t *testing.T) {
 			_, err := r.c.openRoute(rt)
 			done <- err
 		}()
-		awaitReadyCalls(t, r, 2)
+		awaitReadyCalls(t, r, 1)
 		r.c.SetLocalRoute(true)
 		r.session(1).makeReady()
 		if err := <-done; !errors.Is(err, ErrNotReady) {
@@ -856,6 +905,24 @@ func TestProbeIsNeverServedWhileTheLocalRouteIsActive(t *testing.T) {
 			t.Fatalf("a plan route answered %d, want it untouched", rec.Code)
 		}
 	})
+}
+
+// A probe on the Local route is refused before it asks for a credential: it
+// would never be served, so no enrollment is worth a round trip.
+func TestProbeOnLocalAsksNoCredential(t *testing.T) {
+	r := newRig(t, nil)
+	if err := r.c.SetHost(testHost()); err != nil {
+		t.Fatal(err)
+	}
+	r.c.SetLocalRoute(true)
+	rt := probeRoute("p")
+	rt.Wait = true
+	if _, err := r.c.openRoute(rt); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("err = %v, want ErrNotReady", err)
+	}
+	if acts := r.find(ActionCredential); len(acts) != 0 {
+		t.Fatalf("a probe on the Local route asked for a credential: %+v", acts)
+	}
 }
 
 // A close names one open. After the app opens a plan again under the same ID, a

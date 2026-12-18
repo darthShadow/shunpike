@@ -7,7 +7,12 @@
 // limit), a route (from before its readiness wait until it closes), a likely
 // intent (one capped warm) and a grace period after the last route closes. A
 // regular route ends a committed intent's demand. A client that is not in the
-// foreground and plays no background media has no engine.
+// foreground and plays no background media has no engine. A committed intent
+// counts only while the client is eligible, and a likely intent only while it is
+// passive: the caller marks both with MarkEligible and MarkPassive. A committed
+// intent that arrived while its gate was false starts the engine when the gate
+// turns true, within its time limit; a likely intent made under a false gate is
+// dropped.
 package warm
 
 import (
@@ -70,6 +75,9 @@ type Controller[S Session] struct {
 	closed         bool
 	hidden         bool
 	disabled       bool
+	eligible       bool
+	passive        bool
+	held           bool
 	blockedUntil   time.Time
 	retryAt        time.Time
 	committedUntil time.Time
@@ -89,7 +97,7 @@ func New[S Session](c Config[S]) *Controller[S] {
 	if c.Column == 0 {
 		c.Column = Cold
 	}
-	k := &Controller[S]{cfg: c, now: c.Now, routes: map[string]struct{}{}}
+	k := &Controller[S]{cfg: c, now: c.Now, routes: map[string]struct{}{}, eligible: true, passive: true}
 	k.idle = sync.NewCond(&k.mu)
 	if k.now == nil {
 		k.now = time.Now
@@ -173,6 +181,35 @@ func (c *Controller[S]) MarkVisible(visible bool) {
 	c.mu.Unlock()
 }
 
+// MarkEligible records whether the client can use a direct path now, and starts
+// or stops nothing: a caller that changes it while it holds its own lock marks
+// it there, and the next Tick or Reconcile acts on it. A controller starts
+// eligible.
+func (c *Controller[S]) MarkEligible(eligible bool) {
+	c.mu.Lock()
+	c.eligible = eligible
+	c.mu.Unlock()
+}
+
+// MarkPassive records whether demand that is only likely may run the engine: the
+// client is eligible, low power is off and no network that blocks UDP is known.
+// Like MarkEligible it starts or stops nothing. A controller starts passive.
+func (c *Controller[S]) MarkPassive(passive bool) {
+	c.mu.Lock()
+	c.passive = passive
+	c.mu.Unlock()
+}
+
+// MarkHeld records whether the app wants the engine kept running while the
+// client is passive. Like MarkEligible it starts or stops nothing: the caller
+// reconciles after it unlocks. Regular and Open leave it alone. A controller
+// starts with no hold.
+func (c *Controller[S]) MarkHeld(held bool) {
+	c.mu.Lock()
+	c.held = held
+	c.mu.Unlock()
+}
+
 // Reconcile starts or stops the engine to match the demand and flags now.
 func (c *Controller[S]) Reconcile() { c.reconcile() }
 
@@ -201,8 +238,9 @@ func (c *Controller[S]) Block(until time.Time) {
 // Unblock lifts a Block, as a new route epoch does.
 func (c *Controller[S]) Unblock() { c.Block(time.Time{}) }
 
-// Wants reports whether demand now asks for the engine to run: an intent, a
-// route or the grace period, on a client that is visible, enabled and not blocked.
+// Wants reports whether demand now asks for the engine to run: an intent, the
+// hold, a route or the grace period, on a client that is visible, enabled and
+// not blocked.
 func (c *Controller[S]) Wants() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -258,14 +296,22 @@ func (c *Controller[S]) Close() {
 	c.mu.Unlock()
 }
 
+// Generation returns the engine generation. It changes whenever an engine
+// starts, is released or is discarded, and stays while one engine runs.
+func (c *Controller[S]) Generation() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
+}
+
 // Tick ends expired demand and detects a suspend: a wall-clock gap longer than
 // SuspendGap since the last tick makes the engine rebind its sockets, and if
 // the path is not confirmed again within RebindBound the engine restarts in a
-// new generation.
-func (c *Controller[S]) Tick(now time.Time) {
+// new generation. It reports whether this tick found such a gap, engine or not.
+func (c *Controller[S]) Tick(now time.Time) (gap bool) {
 	c.mu.Lock()
 	wall := now.Round(0)
-	gap := !c.lastTick.IsZero() && wall.Sub(c.lastTick) > SuspendGap
+	gap = !c.lastTick.IsZero() && wall.Sub(c.lastTick) > SuspendGap
 	c.lastTick = wall
 	var rebind S
 	doRebind := false
@@ -289,16 +335,17 @@ func (c *Controller[S]) Tick(now time.Time) {
 	}
 	if restart {
 		c.Restart()
-		return
+		return gap
 	}
 	c.reconcile()
+	return gap
 }
 
 func (c *Controller[S]) wantLocked(now time.Time) bool {
 	if c.closed || c.hidden || c.disabled || now.Before(c.blockedUntil) {
 		return false
 	}
-	return now.Before(c.committedUntil) || len(c.routes) > 0 || now.Before(c.likelyUntil) || now.Before(c.graceUntil)
+	return (c.eligible && now.Before(c.committedUntil)) || len(c.routes) > 0 || (c.passive && (c.held || now.Before(c.likelyUntil))) || now.Before(c.graceUntil)
 }
 
 // detachLocked takes the running session out of the controller.

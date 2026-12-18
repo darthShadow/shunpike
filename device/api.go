@@ -25,7 +25,7 @@ type Host struct {
 	ACKDecimation    *bool // nil keeps the default
 	ReceiveWindowMiB int   // 0 keeps the default
 	Quiet            bool  // the host follows quiet devices
-	StopOn           []int // coordination statuses that stop coordination until the next SetHost and raise ActionRefused
+	StopOn           []int // coordination statuses that stop coordination until the next SetHost or RefreshHost and raise ActionRefused
 }
 
 // Advice is the answer to Advise.
@@ -51,7 +51,7 @@ type Route struct {
 	// commits" row applies.
 	Regular bool
 	// Wait: StageRoute registers the stage's demand first, then waits up to the
-	// readiness budget for a ready path and stages on it. When none comes, because
+	// wait budget for a ready path and stages on it. When none comes, because
 	// the host is gone, the app is suspended or the budget ran out, it returns
 	// ErrNotReady, drops the demand and raises no action.
 	Wait      bool

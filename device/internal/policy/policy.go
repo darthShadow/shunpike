@@ -28,6 +28,7 @@ const (
 	ReasonNoCredential    = "no_credential"
 	ReasonHostUnavailable = "host_unavailable"
 	ReasonPathUnconfirmed = "path_unconfirmed"
+	ReasonPathNotFound    = "path_not_found"
 )
 
 // ErrEpoch means a reading started before the current route epoch began.
@@ -70,6 +71,8 @@ type State struct {
 	facts      map[Fact]time.Time // fact to expiry
 	regular    *Reading
 	direct     *Reading
+	// missUntil is when the path_not_found memo ends; zero when none holds.
+	missUntil time.Time
 }
 
 // New returns a State whose epoch is zero and began at now.
@@ -80,8 +83,8 @@ func New(now time.Time) *State {
 // Epoch returns the current route epoch.
 func (s *State) Epoch() int64 { return s.epoch }
 
-// SetEpoch makes e the current route epoch. A change drops every fact and
-// reading of the old epoch and reports true.
+// SetEpoch makes e the current route epoch. A change drops every fact, reading
+// and path_not_found memo of the old epoch and reports true.
 func (s *State) SetEpoch(e int64, now time.Time) bool {
 	if e == s.epoch {
 		return false
@@ -89,8 +92,21 @@ func (s *State) SetEpoch(e int64, now time.Time) bool {
 	s.epoch, s.epochSince = e, now
 	s.facts = map[Fact]time.Time{}
 	s.regular, s.direct = nil, nil
+	s.missUntil = time.Time{}
 	return true
 }
+
+// NoteMiss writes the path_not_found memo for the current epoch: a search found
+// no direct path. It is not a network fact: Decide answers it only after
+// PathDirect, so a path that shows up later wins at once, and it ends at
+// PathMissExpiry, at ClearMiss or with the epoch.
+func (s *State) NoteMiss(now time.Time) { s.missUntil = now.Add(PathMissExpiry) }
+
+// ClearMiss ends the path_not_found memo.
+func (s *State) ClearMiss() { s.missUntil = time.Time{} }
+
+// Missed reports whether the path_not_found memo holds at now.
+func (s *State) Missed(now time.Time) bool { return now.Before(s.missUntil) }
 
 // Note records f for epoch, which is the epoch the evidence was observed on.
 // Evidence of another epoch writes nothing and Note reports false.
@@ -149,6 +165,9 @@ func (s *State) Record(direct bool, r Reading, now time.Time) error {
 func fresh(r *Reading, now time.Time) bool {
 	return r != nil && now.Sub(r.Taken) < ReadingTTL
 }
+
+// DropDirect forgets the stored direct reading of this epoch.
+func (s *State) DropDirect() { s.direct = nil }
 
 // Regular returns the latest regular reading of this epoch while it is fresh.
 func (s *State) Regular(now time.Time) *Reading {
@@ -209,7 +228,8 @@ func SlowWindowFor(rtt time.Duration) time.Duration {
 
 // Decide applies the advice rules in order. The first three rules end the
 // answer; strict mode ends it next, ahead of the credential rule because a
-// strict start waits for enrollment; then the credential, the facts and the path.
+// strict start waits for enrollment; then the credential, the facts and the path,
+// and after a path that is not direct, the path_not_found memo.
 func (s *State) Decide(in Inputs, now time.Time) Decision {
 	switch {
 	case in.Local:
@@ -233,6 +253,9 @@ func (s *State) Decide(in Inputs, now time.Time) Decision {
 	}
 	if in.PathDirect {
 		return Decision{Direct: true}
+	}
+	if s.Missed(now) {
+		return Decision{Reason: ReasonPathNotFound}
 	}
 	return Decision{Reason: ReasonPathUnconfirmed}
 }
