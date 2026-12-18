@@ -143,7 +143,7 @@ The fingerprint is the sha256 of a manifest with one line per covered file, `<sh
 
 The sync commit is the commit the model was last reconciled with, so `git diff <sync commit> HEAD -- engine` shows what changed since. A commit cannot name itself: the commit that makes a resync keeps the earlier value, and the next commit changes only the sync commit line to name it. This README is not a covered file, so that edit leaves the fingerprint valid.
 
-Sync commit: fa924cae216b0f1d1f356d00c81e28708c009ec5
+Sync commit: 8fcaf6062d6e04b7e8b6dbf3b1ee91c129b297af
 Fork pin: v0.0.0-20261218153935-59b164f9186a (fork commit 59b164f91)
 Fingerprint: eddbf9875e2362863c3a7e3bcf8218021511375aecb21e9b82725905e06fc2d9
 
