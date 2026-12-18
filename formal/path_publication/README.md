@@ -38,7 +38,7 @@ Run it from any directory. TLC needs Java 11 or newer. Before it downloads anyth
 | 2 | A FAULT of the script: no Java, a missing covered file, a jar that fails its pin. |
 | 3 | The fingerprint differs from the recorded one. The message is `formal staleness: covered files changed since sync commit <sha> (expected <hash>, got <hash>); review diff, update model, run red-check, and update README.md`. TLC does not run. |
 
-`bash scripts/verify-formal.sh --fingerprint` prints each covered file's sha256 and the `Fingerprint:` line to paste below. `bash scripts/verify-formal.sh --print-jar` downloads the jar and prints its size, sha256 and manifest, to re-pin it. A CI run takes about 2 minutes (the repository's CI runs it as its own job, `formal`; the fork's CI runs it as its own job, `shunpike-model`).
+`bash scripts/verify-formal.sh --fingerprint` prints each covered file's sha256 and the `Fingerprint:` line to paste below. `bash scripts/verify-formal.sh --print-jar` downloads the jar and prints its size, sha256 and manifest, to re-pin it. A CI run takes about 2 minutes (the repository's CI runs it as its own job, `formal`).
 
 ## Bounds
 
@@ -51,9 +51,9 @@ Run it from any directory. TLC needs Java 11 or newer. Before it downloads anyth
 
 Modeled as the code does it:
 
-- **Lock lifetimes.** A mutator that holds the Conn lock keeps it until its publication reaches the engine. While it waits, no second Conn-locked mutator starts and `ReSTUN` waits (`tailscale.com/wgengine/magicsock/magicsock.go:4008`). Endpoint-lock-only mutators block only their own endpoint. A queued publication can still reach the engine after any engine step that takes only `e.mu`, including `Engine.Rebind`'s second drop and `SetPeers`' first half.
-- **A failed bind.** With `DirectPathRecovery` on, the fork's `Conn.Rebind` resets the endpoint states under the Conn lock whether or not the IPv4 bind succeeded (`ResetsOnRebind`; `magicsock.go:4230-4242`). Every earlier publication is delivered first, each endpoint publishes its clear, and each endpoint's freshness boundary moves to the new rebind count.
-- **Ping epoch and freshness.** A pong carries the rebind count when its ping was sent (`sent`), and a publication carries it as its epoch. The endpoint keeps the rebind count at its last reset (`fe`, `freshAfter`), and the code drops a pong whose `sent` is below it (`endpoint.go:2262-2264`). A pong to a ping from before the reset therefore never reaches the engine, however late the old socket's reader delivers it.
+- **Lock lifetimes.** A mutator that holds the Conn lock keeps it until its publication reaches the engine. While it waits, no second Conn-locked mutator starts and `ReSTUN` waits (`tailscale.com/wgengine/magicsock/magicsock.go:3994`). Endpoint-lock-only mutators block only their own endpoint. A queued publication can still reach the engine after any engine step that takes only `e.mu`, including `Engine.Rebind`'s second drop and `SetPeers`' first half.
+- **A failed bind.** With `DirectPathRecovery` on, the fork's `Conn.Rebind` resets the endpoint states under the Conn lock whether or not the IPv4 bind succeeded (`ResetsOnRebind`; `magicsock.go:4216-4228`). Every earlier publication is delivered first, each endpoint publishes its clear, and each endpoint's freshness boundary moves to the new rebind count.
+- **Ping epoch and freshness.** A pong carries the rebind count when its ping was sent (`sent`), and a publication carries it as its epoch. The endpoint keeps the rebind count at its last reset (`fe`, `freshAfter`), and the code drops a pong whose `sent` is below it (`endpoint.go:2282-2284`). A pong to a ping from before the reset therefore never reaches the engine, however late the old socket's reader delivers it.
 - **Publication epoch.** A queued publication keeps the rebind count and the lease generation it began in, and the engine's record keeps them too.
 - **Endpoint lifecycle.** An instance is unborn, alive or removed. A send error or CallMeMaybe reaches a removed instance (a caller kept its pointer) and never an unborn one.
 - **Close.** `Engine.Close` takes `applyMu` (`engine/engine.go:311`), so it cannot run inside `SetPeers` or `Rebind`.
@@ -71,25 +71,25 @@ State that no property reads is not kept: the last publication step (properties 
 
 ## Covered Code
 
-Each action cites the code it stands for. `scripts/verify-formal.sh` reads this section: every backticked `engine/<file>.go` and `tailscale.com/wgengine/magicsock/<file>.go` below is a covered file. The fork files come from the module that `go list -m -f '{{.Dir}}' tailscale.com` names, so the check follows this repository's pin of the fork (or a replace in `go.mod`, as the fork's CI sets).
+Each action cites the code it stands for. `scripts/verify-formal.sh` reads this section: every backticked `engine/<file>.go` and `tailscale.com/wgengine/magicsock/<file>.go` below is a covered file. The fork files come from the module that `go list -m -f '{{.Dir}}' tailscale.com` names, so the check follows this repository's pin of the fork (or a replace in `go.mod`, as a check of a fork candidate sets).
 
 | Model step | Code | Locks |
 |---|---|---|
-| `MsPong` | `tailscale.com/wgengine/magicsock/endpoint.go:2201-2319` (`handlePongConnLocked`: best address and trust `:2280-2299`, publication `:2307-2315`) | Conn and endpoint |
-| `MsPong` freshness guard (`sent >= fe`) | `tailscale.com/wgengine/magicsock/endpoint.go:2262-2264` (`sp.at.Before(de.freshAfter)`), `:96,189-190` (`freshAfter`, set once per recovery episode), `:2152` (a rebind sets it again) | endpoint |
-| `MsLiveness` | `tailscale.com/wgengine/magicsock/endpoint.go:238-249` (timer body, publication `:247`), `revalidateLocked :186-201` | endpoint |
-| `MsPingTimeout` | `tailscale.com/wgengine/magicsock/endpoint.go:1461-1472` (clear `:1469-1471`) | endpoint |
-| `MsSendError` | `tailscale.com/wgengine/magicsock/endpoint.go:2118-2130` (`noteBadEndpoint`), `clearBestAddrLocked :2108-2113` | endpoint |
-| `MsNewEndpoint` (netmap) | `tailscale.com/wgengine/magicsock/endpoint.go:1947-2054` (`updateFromNode`, call `:2043`, deferred publication `:1953`), `revalidateNewEndpointLocked :212-222` | Conn and endpoint |
-| `MsNewEndpoint` (ping from a new address) | `tailscale.com/wgengine/magicsock/endpoint.go:2063-2102` (`addCandidateEndpoint`, call `:2087`, publication `:2100`), `tailscale.com/wgengine/magicsock/magicsock.go:2860` | Conn and endpoint |
-| `MsNewEndpoint` (CallMeMaybe) | `tailscale.com/wgengine/magicsock/endpoint.go:2447-2534` (`handleCallMeMaybe`, call `:2478`, deferred publication `:2454`), `tailscale.com/wgengine/magicsock/magicsock.go:2658` | endpoint |
-| `MsSwapDisco` | `tailscale.com/wgengine/magicsock/endpoint.go:1938-1942` (`changedActiveDiscoLocked`), caller `:1972` in `updateFromNode`. The other callers (`endpoint.go:1922`, `magicsock.go:3554`, `:4985`) are a TSMP key change and a new endpoint, neither a swap that `SetPeers` makes on a live endpoint | Conn and endpoint |
-| `MsRemovePeer` | `tailscale.com/wgengine/magicsock/magicsock.go:3622-3638` (`RemovePeer` deletes the endpoint, which calls `stopAndReset`), `tailscale.com/wgengine/magicsock/endpoint.go:2565-2588` (`stopAndReset`, its clear `:2583`) | Conn and endpoint |
-| `MsAddPeer` | `engine/peers.go:144` (`SetNetworkMap` creates the endpoint), `tailscale.com/wgengine/magicsock/magicsock.go:3282-3294,3552-3563`; no publication | Conn |
+| `MsPong` | `tailscale.com/wgengine/magicsock/endpoint.go:2221-2340` (`handlePongConnLocked`: best address and trust `:2300-2319`, publication `:2327-2336`) | Conn and endpoint |
+| `MsPong` freshness guard (`sent >= fe`) | `tailscale.com/wgengine/magicsock/endpoint.go:2282-2284` (`sp.at.Before(de.freshAfter)`), `:96,207-208` (`freshAfter`, set once per recovery episode), `:2172` (a rebind sets it again) | endpoint |
+| `MsLiveness` | `tailscale.com/wgengine/magicsock/endpoint.go:256-267` (timer body, publication `:265`), `revalidateLocked :204-219` | endpoint |
+| `MsPingTimeout` | `tailscale.com/wgengine/magicsock/endpoint.go:1481-1492` (clear `:1489-1491`) | endpoint |
+| `MsSendError` | `tailscale.com/wgengine/magicsock/endpoint.go:2138-2150` (`noteBadEndpoint`), `clearBestAddrLocked :2128-2133` | endpoint |
+| `MsNewEndpoint` (netmap) | `tailscale.com/wgengine/magicsock/endpoint.go:1967-2074` (`updateFromNode`, call `:2063`, deferred publication `:1973`), `revalidateNewEndpointLocked :230-240` | Conn and endpoint |
+| `MsNewEndpoint` (ping from a new address) | `tailscale.com/wgengine/magicsock/endpoint.go:2083-2122` (`addCandidateEndpoint`, call `:2107`, publication `:2120`), `tailscale.com/wgengine/magicsock/magicsock.go:2846` | Conn and endpoint |
+| `MsNewEndpoint` (CallMeMaybe) | `tailscale.com/wgengine/magicsock/endpoint.go:2468-2555` (`handleCallMeMaybe`, call `:2499`, deferred publication `:2475`), `tailscale.com/wgengine/magicsock/magicsock.go:2644` | endpoint |
+| `MsSwapDisco` | `tailscale.com/wgengine/magicsock/endpoint.go:1958-1962` (`changedActiveDiscoLocked`), caller `:1992` in `updateFromNode`. The other callers (`endpoint.go:1942`, `magicsock.go:3540`, `:4971`) are a TSMP key change and a new endpoint, neither a swap that `SetPeers` makes on a live endpoint | Conn and endpoint |
+| `MsRemovePeer` | `tailscale.com/wgengine/magicsock/magicsock.go:3608-3624` (`RemovePeer` deletes the endpoint, which calls `stopAndReset`), `tailscale.com/wgengine/magicsock/endpoint.go:2586-2609` (`stopAndReset`, its clear `:2604`) | Conn and endpoint |
+| `MsAddPeer` | `engine/peers.go:144` (`SetNetworkMap` creates the endpoint), `tailscale.com/wgengine/magicsock/magicsock.go:3268-3280,3538-3549`; no publication | Conn |
 | `RebindDrop1` | `engine/port.go:65-75` (`applyMu :66`, drop `:73`, unlock `:74`) | engine `e.mu` |
-| `RebindMagic(ok)` | `engine/port.go:76` (`e.magic.Rebind()`), `tailscale.com/wgengine/magicsock/magicsock.go:4227-4256` (`Conn.Rebind`; a failed bind resets too, `:4230-4242`), `:4261-4267` (`resetEndpointStates`), `tailscale.com/wgengine/magicsock/endpoint.go:2135-2157` (`noteConnectivityChange`) | Conn and endpoint (reset) |
+| `RebindMagic(ok)` | `engine/port.go:76` (`e.magic.Rebind()`), `tailscale.com/wgengine/magicsock/magicsock.go:4213-4242` (`Conn.Rebind`; a failed bind resets too, `:4216-4228`), `:4247-4253` (`resetEndpointStates`), `tailscale.com/wgengine/magicsock/endpoint.go:2155-2177` (`noteConnectivityChange`) | Conn and endpoint (reset) |
 | `RebindDrop2` | `engine/port.go:82-89` (second drop `:84`, `resetRTTLocked :85`) | engine `e.mu` |
-| `RebindEnd` | `engine/port.go:90-91` (`checkPort`, `ReSTUN`), `tailscale.com/wgengine/magicsock/magicsock.go:4007-4009` (`ReSTUN` takes the Conn lock) | Conn |
+| `RebindEnd` | `engine/port.go:90-91` (`checkPort`, `ReSTUN`), `tailscale.com/wgengine/magicsock/magicsock.go:3993-3995` (`ReSTUN` takes the Conn lock) | Conn |
 | `SetPeersStart`, `SetPeersEnd` | `engine/peers.go:47-76` (`SetPeers`, `applyMu :73`), `:78-132` (`applyPeersLocked`: permit `:79-82`, key-change drop `:103-111`, removal drop `:121-129`, unlock `:132`), `:133-155` (the magicsock calls), `:179-184` (`Expire`), `:194-206` (`expiryLoop`) | engine (`applyMu`, `e.mu`) |
 | `PermitClose` | `engine/permit.go:18-33` | none |
 | `EngClose` | `engine/engine.go:304-335` (`applyMu :311`, `closed = true :313`) | engine (`applyMu`, `e.mu`) |
@@ -112,7 +112,7 @@ Each red run breaks one step of a scratch copy and runs the property it names th
 
 The model also fails on the code. Work on a scratch copy of this repository and a scratch copy of the fork:
 
-1. In the fork copy, restore the early return: change the guard `if c.directPathRecovery {` before `c.resetEndpointStates()` in `Conn.Rebind` (`tailscale.com/wgengine/magicsock/magicsock.go:4232`) to `if false {`.
+1. In the fork copy, restore the early return: change the guard `if c.directPathRecovery {` before `c.resetEndpointStates()` in `Conn.Rebind` (`tailscale.com/wgengine/magicsock/magicsock.go:4218`) to `if false {`.
 2. In the repository copy, point the module at the fork copy: `go mod edit -replace tailscale.com=<fork copy>`. Without it the script hashes the pinned module and never sees the change, so the check passes on the unchanged code.
 3. In the model copy, set `ResetsOnRebind(ok) == ok`.
 4. Run `bash scripts/verify-formal.sh --fingerprint` and paste its `Fingerprint:` line into the README copy.
@@ -133,7 +133,7 @@ Without the fork's reset after a failed bind, the model stops on `NoStaleRepubli
 
 The pong may run just as well before the failed bind or between the drops; the trace is one legal order. A `ReSTUN` before the second drop does not close it: it takes the Conn lock and returns at once when no pong handler holds it. A barrier after the second drop only narrows the window, since a pong one step later still stores a path the old socket carried, with up to 6.5 s of trust.
 
-The fix is in the fork, at the layer that holds the cause: with `DirectPathRecovery` on, `Conn.Rebind` resets the endpoint states when its bind fails too (`magicsock.go:4230-4242`). The reset starts each endpoint's freshness boundary (`endpoint.go:2152`; `:2262-2264` drops a pong to an earlier ping) and publishes each endpoint's clear before `Rebind` returns. The model checks it as `ResetsOnRebind(ok) == TRUE` and the `sent >= fe` guard on `MsPong`. `Engine.Rebind` adds no call for it.
+The fix is in the fork, at the layer that holds the cause: with `DirectPathRecovery` on, `Conn.Rebind` resets the endpoint states when its bind fails too (`magicsock.go:4216-4228`). The reset starts each endpoint's freshness boundary (`endpoint.go:2172`; `:2282-2284` drops a pong to an earlier ping) and publishes each endpoint's clear before `Rebind` returns. The model checks it as `ResetsOnRebind(ok) == TRUE` and the `sent >= fe` guard on `MsPong`. `Engine.Rebind` adds no call for it.
 
 A pong whose ping was sent after the reset arrives on the new socket and is fresh, as it should be. After a failed IPv4 bind that can only be an IPv6 reply or a reply on a later bind.
 
@@ -144,8 +144,8 @@ The fingerprint is the sha256 of a manifest with one line per covered file, `<sh
 The sync commit is the commit the model was last reconciled with, so `git diff <sync commit> HEAD -- engine` shows what changed since. A commit cannot name itself: the commit that makes a resync keeps the earlier value, and the next commit changes only the sync commit line to name it. This README is not a covered file, so that edit leaves the fingerprint valid.
 
 Sync commit: fa924cae216b0f1d1f356d00c81e28708c009ec5
-Fork tag: v1.106.1-shunpike.9 (fork commit 4d2f19685)
-Fingerprint: c07feb6088c3d22c34a0c1542b9a19f53044cda78a98628fa6fdc174c4e34cd0
+Fork pin: v0.0.0-20261218153935-59b164f9186a (fork commit 59b164f91)
+Fingerprint: eddbf9875e2362863c3a7e3bcf8218021511375aecb21e9b82725905e06fc2d9
 
 ## Resync
 

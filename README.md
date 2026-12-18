@@ -46,7 +46,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 
 ### Tailscale
 
-[github.com/darthShadow/tailscale](https://github.com/darthShadow/tailscale) patches `v1.106.1`.
+[github.com/darthShadow/tailscale](https://github.com/darthShadow/tailscale) patches `v1.106.7`.
 
 - `Options.RelayedDataAllowed` decides for each peer whether non-disco data may go over DERP, and `Conn.DERPDataSuppressed` counts refused copies.
 - `Options.QUICDontFragment` sets Don't Fragment on every UDP bind, including the socket that replaces one after a rebind.
@@ -62,12 +62,12 @@ A consumer module must add the same two `replace` lines to its own `go.mod`. Go 
 ```
 replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.2
 
-replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.9
+replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261218153935-59b164f9186a
 ```
 
 ## Versions and Tags
 
-Shunpike releases use `vX.Y.Z` tags. A fork tag is `<upstream version>-shunpike.<N>`: `v0.64.1-shunpike.1` is the first release over quic-go `v0.64.1`. `N` numbers the fork's releases over that upstream version. The `replace` lines name the fork tags that this release builds against.
+Shunpike releases use `vX.Y.Z` tags. A fork tag is `<upstream version>-shunpike.<N>`: `v0.64.1-shunpike.1` is the first release over quic-go `v0.64.1`. `N` numbers the fork's releases over that upstream version. Between releases, Shunpike's `main` may pin a commit of a fork's `main` by pseudo-version. At a release, the `replace` lines name the fork tags that the release builds against, except for a fork under its fallback: its `main` sits on an upstream head commit that no upstream release carries yet, its `PATCHES.md` names that commit in its `Base:` line, and the release pins it by pseudo-version with no fork tag. Each fork's `PATCHES.md` says when its `main` may do that. Before tagging a release, run `bash scripts/check-ci.sh --release`; CI runs the same rule when it builds a tag.
 
 ## Checks
 
@@ -83,7 +83,7 @@ bash scripts/verify-formal.sh
 go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 ```
 
-`scripts/check-ci.sh` checks the `tailscale.com` requirement and that `NOTICE` covers every Linux module license. `scripts/verify-formal.sh` runs the TLA+ model of the direct-path publication in `formal/path_publication` and fails when the code it models has changed since the model was last checked; its README names the covered files and the resync steps. `govulncheck` fails only when the code calls a vulnerable symbol. CI runs the full workflow on each push and pull request, and every Monday so that a new advisory shows up without a code change.
+`scripts/check-ci.sh` checks both fork pins: `go.mod` requires quic-go and Tailscale and replaces each with its fork, at a fork tag built on the required version or at a pseudo-version, and the `replace` lines in [Using Shunpike](#using-shunpike) match `go.mod`. It also checks that `NOTICE` covers every Linux module license. With `--release`, it applies the release rule in [Versions and Tags](#versions-and-tags). `scripts/verify-formal.sh` runs the TLA+ model of the direct-path publication in `formal/path_publication` and fails when the code it models has changed since the model was last checked; its README names the covered files and the resync steps. `govulncheck` fails only when the code calls a vulnerable symbol. CI runs the full workflow on each push and pull request, and every Monday so that a new advisory shows up without a code change.
 
 ## License
 

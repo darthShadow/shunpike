@@ -5,11 +5,11 @@ go 1.27.5
 require (
 	github.com/coder/websocket v1.8.15
 	github.com/quic-go/quic-go v0.66.0
-	github.com/tailscale/wireguard-go v0.0.0-20261121000637-a8c4fbf26d6c
+	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sys v0.50.0
-	tailscale.com v1.106.1
+	tailscale.com v1.106.7
 )
 
 require (
@@ -61,6 +61,6 @@ require (
 
 replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.2
 
-replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.9
+replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261218153935-59b164f9186a
 
 tool github.com/google/go-licenses/v2
