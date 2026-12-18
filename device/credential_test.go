@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/darthShadow/shunpike/device/internal/policy"
 	"github.com/darthShadow/shunpike/engine"
 	"github.com/darthShadow/shunpike/engine/coordclient"
 	"github.com/darthShadow/shunpike/engine/peerhttp3"
@@ -120,6 +121,238 @@ func TestRefusedRenewalIsNotAskedAgain(t *testing.T) {
 	r.advance(5 * time.Second)
 	if acts := r.find(ActionCredential); len(acts) != 0 {
 		t.Fatalf("the refused renewal was asked again: %+v", acts)
+	}
+}
+
+// A refused renewal stops the held ticket counting for advice: when the refusal
+// ends, advice is regular until a new credential answers, and the next demand
+// asks for the renewal at once.
+func TestARefusedRenewalStopsCounting(t *testing.T) {
+	rows := []struct {
+		name string
+		end  func(r *rig) // ends the refusal and leaves the held ticket alone
+	}{
+		{"SetHost", func(r *rig) { _ = r.c.SetHost(testHost()) }},
+		{"RetryEnrollment", func(r *rig) { r.c.RetryEnrollment() }},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.ready()
+			r.open("a", 0)
+			r.advance(31 * time.Minute)
+			acts := r.find(ActionCredential)
+			if len(acts) != 1 || acts[0].Reason != "renew" {
+				t.Fatalf("actions = %+v", r.c.Status().Actions)
+			}
+			if err := r.c.RefuseCredential(acts[0].RequestID, "signed_out"); err != nil {
+				t.Fatal(err)
+			}
+			row.end(r)
+			if a := r.c.Advise(context.Background()); a.Direct || a.Reason != "no_credential" {
+				t.Fatalf("the refused ticket still counts: %+v", a)
+			}
+			r.c.NoteIntent(IntentCommitted)
+			again := r.find(ActionCredential)
+			if len(again) != 1 || again[0].Reason != "renew" || again[0].RequestID == acts[0].RequestID {
+				t.Fatalf("the renewal was not asked again at once: %+v", r.c.Status().Actions)
+			}
+			r.credential()
+			if a := r.c.Advise(context.Background()); !a.Direct {
+				t.Fatalf("advice after the new credential = %+v", a)
+			}
+		})
+	}
+}
+
+// RetryEnrollment is the user's act: it ends a refusal and the doubling, the
+// next demand asks once, and it does nothing after Close.
+func TestRetryEnrollment(t *testing.T) {
+	refuse := func(t *testing.T) *rig {
+		r := newRig(t, nil)
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentCommitted)
+		acts := r.find(ActionCredential)
+		if len(acts) != 1 {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+		if err := r.c.RefuseCredential(acts[0].RequestID, "device_limit"); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentCommitted)
+		if got := r.find(ActionCredential); len(got) != 0 {
+			t.Fatalf("a refusal was asked again: %+v", got)
+		}
+		return r
+	}
+	t.Run("ends a refusal", func(t *testing.T) {
+		r := refuse(t)
+		r.c.RetryEnrollment()
+		r.c.NoteIntent(IntentCommitted)
+		if got := r.find(ActionCredential); len(got) != 1 || got[0].Reason != "missing" {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+	})
+	t.Run("ends the doubling", func(t *testing.T) {
+		r := newRig(t, nil)
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		deferOnce := func() {
+			t.Helper()
+			r.c.NoteIntent(IntentCommitted)
+			acts := r.find(ActionCredential)
+			if len(acts) != 1 {
+				t.Fatalf("actions = %+v", r.c.Status().Actions)
+			}
+			if err := r.c.DeferCredential(acts[0].RequestID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 4 { // waits of 5, 10, 20 and 40 s, each ended by the minute
+			deferOnce()
+			r.advance(policy.EnrollRetryMax)
+		}
+		deferOnce() // the fifth wait is the cap, a minute
+		r.c.NoteIntent(IntentCommitted)
+		r.c.RetryEnrollment()
+		r.advance(policy.EnrollRetryMin)
+		if got := r.find(ActionCredential); len(got) != 1 {
+			t.Fatalf("the wait after RetryEnrollment is not the floor: %+v", r.c.Status().Actions)
+		}
+	})
+	t.Run("does nothing after Close", func(t *testing.T) {
+		r := refuse(t)
+		_ = r.c.Close()
+		r.c.RetryEnrollment() // must not panic or settle a closed Client
+	})
+}
+
+// A credential the app answers ends a refusal: the 401 that follows a refusal
+// raises a request, and the answer to it must not leave the refusal's reason.
+func TestASuccessfulCredentialEndsARefusal(t *testing.T) {
+	r := newRig(t, nil)
+	r.ready()
+	r.open("a", 0)
+	r.advance(31 * time.Minute)
+	acts := r.find(ActionCredential)
+	if len(acts) != 1 {
+		t.Fatalf("actions = %+v", r.c.Status().Actions)
+	}
+	if err := r.c.RefuseCredential(acts[0].RequestID, "device_limit"); err != nil {
+		t.Fatal(err)
+	}
+	r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 401})
+	if acts := r.find(ActionCredential); len(acts) != 1 || acts[0].Reason != "invalid_token" {
+		t.Fatalf("actions = %+v", r.c.Status().Actions)
+	}
+	if a := r.c.Advise(context.Background()); a.Reason != "device_limit" {
+		t.Fatalf("advice during the refusal = %+v", a)
+	}
+	r.credential()
+	if a := r.c.Advise(context.Background()); a.Reason == "device_limit" {
+		t.Fatalf("the refusal outlived the credential: %+v", a)
+	}
+}
+
+// RefreshHost is SetHost for a refetch: while the host's identity and
+// availability hold, a refusal and the enrollment back-off hold; a changed
+// identity ends both.
+func TestRefreshHost(t *testing.T) {
+	setup := func(t *testing.T) *rig {
+		r := newRig(t, nil)
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentCommitted)
+		acts := r.find(ActionCredential)
+		if len(acts) != 1 {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+		if err := r.c.RefuseCredential(acts[0].RequestID, "device_limit"); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	t.Run("the same identity keeps the refusal", func(t *testing.T) {
+		r := setup(t)
+		h := testHost()
+		h.Quiet = true // a refetch that changes only what the identity leaves out
+		if err := r.c.RefreshHost(h); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentCommitted)
+		r.advance(5 * time.Second)
+		if got := r.find(ActionCredential); len(got) != 0 {
+			t.Fatalf("a refreshed host asked again: %+v", got)
+		}
+		if a := r.c.Advise(context.Background()); a.Reason != "device_limit" {
+			t.Fatalf("advice = %+v, want the refusal to hold", a)
+		}
+	})
+	t.Run("a changed identity ends the refusal", func(t *testing.T) {
+		r := setup(t)
+		h := testHost()
+		h.Origin = "https://other.test"
+		if err := r.c.RefreshHost(h); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentCommitted)
+		if got := r.find(ActionCredential); len(got) != 1 || got[0].Reason != "missing" {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+	})
+	t.Run("an invalid host is refused whole", func(t *testing.T) {
+		r := setup(t)
+		h := testHost()
+		h.Origin = "http://insecure.test"
+		if err := r.c.RefreshHost(h); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("err = %v, want ErrInvalid", err)
+		}
+	})
+}
+
+// Status says what the advice cannot: the host is offered, a refusal holds and
+// a credential counts, each apart from a Local route that wins the reason.
+func TestStatusCarriesOfferedRefusalEnrolled(t *testing.T) {
+	r := newRig(t, nil)
+	if st := r.c.Status(); st.Offered || st.Refusal != "" || st.Enrolled {
+		t.Fatalf("before a host: %+v", st)
+	}
+	if err := r.c.SetHost(testHost()); err != nil {
+		t.Fatal(err)
+	}
+	r.c.NoteIntent(IntentCommitted)
+	acts := r.find(ActionCredential)
+	if len(acts) != 1 {
+		t.Fatalf("actions = %+v", r.c.Status().Actions)
+	}
+	if err := r.c.RefuseCredential(acts[0].RequestID, "device_limit"); err != nil {
+		t.Fatal(err)
+	}
+	r.c.SetLocalRoute(true)
+	st := r.c.Status()
+	if st.AdviceReason != "local_route" || !st.Offered || st.Refusal != "device_limit" || st.Enrolled {
+		t.Fatalf("refused on a Local route: %+v", st)
+	}
+	r.c.SetLocalRoute(false)
+	r.c.RetryEnrollment()
+	r.c.NoteIntent(IntentCommitted)
+	r.credential()
+	if st := r.c.Status(); !st.Offered || st.Refusal != "" || !st.Enrolled {
+		t.Fatalf("enrolled: %+v", st)
+	}
+	r.c.SetStrict(true)
+	if st := r.c.Status(); st.Enrolled {
+		t.Fatalf("a strict change leaves the credential counting: %+v", st)
+	}
+	if err := r.c.SetHost(Host{}); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.c.Status(); st.Offered {
+		t.Fatalf("a lost host is still offered: %+v", st)
 	}
 }
 
@@ -409,7 +642,8 @@ func TestEnrollBackoffKeepsAValidTicketOnADeferredRenewal(t *testing.T) {
 }
 
 // A deferral waits for its new request. A host or epoch change that ends the wait
-// does not forget the request: the next tick raises it, with no new demand.
+// does not forget the request: the first tick after the floor raises it, with no
+// new demand.
 func TestEnrollBackoffKeepsTheScheduledRetryAcrossAReset(t *testing.T) {
 	resets := map[string]func(r *rig){
 		"host":  func(r *rig) { _ = r.c.SetHost(testHost()) },
@@ -430,6 +664,10 @@ func TestEnrollBackoffKeepsTheScheduledRetryAcrossAReset(t *testing.T) {
 				t.Fatal(err)
 			}
 			reset(r)
+			r.advance(4 * time.Second)
+			if got := r.find(ActionCredential); len(got) != 0 {
+				t.Fatalf("a request was raised inside the floor after the %s change: %+v", name, got)
+			}
 			r.advance(time.Second)
 			if again := r.find(ActionCredential); len(again) != 1 || again[0].RequestID == first[0].RequestID {
 				t.Fatalf("the scheduled request was forgotten after the %s change: %+v", name, r.c.Status().Actions)
@@ -472,8 +710,9 @@ func TestEnrollBackoffRunEndsWhenACredentialIsSet(t *testing.T) {
 	}
 }
 
-// SetHost, SetStrict and a new route epoch each end the back-off and its
-// doubling: demand asks again at once, and the next deferral waits the first wait.
+// SetHost, SetStrict and a new route epoch each end the back-off's doubling and
+// any wait beyond the floor: demand asks again at the floor, 5 s after the last
+// deferral, and the next deferral waits the first wait.
 func TestEnrollBackoffEndsOnHostStrictAndEpochChange(t *testing.T) {
 	resets := map[string]func(r *rig){
 		"host":   func(r *rig) { _ = r.c.SetHost(testHost()) },
@@ -503,9 +742,17 @@ func TestEnrollBackoffEndsOnHostStrictAndEpochChange(t *testing.T) {
 			}
 			reset(r)
 			r.c.NoteIntent(IntentCommitted)
+			if got := r.find(ActionCredential); len(got) != 0 {
+				t.Fatalf("the %s change raised %+v inside the floor", name, got)
+			}
+			r.advance(4 * time.Second)
+			if got := r.find(ActionCredential); len(got) != 0 {
+				t.Fatalf("a request was raised inside the floor after the %s change: %+v", name, got)
+			}
+			r.advance(time.Second)
 			acts := r.find(ActionCredential)
 			if len(acts) != 1 {
-				t.Fatalf("after the %s change: %+v", name, r.c.Status().Actions)
+				t.Fatalf("at the floor after the %s change: %+v", name, r.c.Status().Actions)
 			}
 			if err := r.c.DeferCredential(acts[0].RequestID); err != nil {
 				t.Fatal(err)
@@ -515,5 +762,94 @@ func TestEnrollBackoffEndsOnHostStrictAndEpochChange(t *testing.T) {
 				t.Fatalf("the first wait after the %s change was not 5 s: %+v", name, r.c.Status().Actions)
 			}
 		})
+	}
+}
+
+// No reset makes the next credential request earlier than policy.EnrollRetryMin
+// after the last deferral, and the request that follows is the tick's own, not a
+// policy change's.
+func TestEveryResetKeepsTheEnrollFloor(t *testing.T) {
+	rows := []struct {
+		name  string
+		setup func(r *rig) // runs before the first request
+		reset func(r *rig)
+	}{
+		{"SetHost", nil, func(r *rig) { _ = r.c.SetHost(testHost()) }},
+		{"SetStrict on", nil, func(r *rig) { r.c.SetStrict(true) }},
+		{"SetStrict off", func(r *rig) { r.c.SetStrict(true) }, func(r *rig) { r.c.SetStrict(false) }},
+		{"epoch change", nil, func(*rig) { SetPlatform(Platform{Foreground: true, RouteEpoch: 1}) }},
+		{"RetryEnrollment", nil, func(r *rig) { r.c.RetryEnrollment() }},
+		{"RefreshHost on a changed host", nil, func(r *rig) {
+			h := testHost()
+			h.Origin = "https://other.test"
+			_ = r.c.RefreshHost(h)
+		}},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			r := newRig(t, nil)
+			if row.setup != nil {
+				row.setup(r)
+			}
+			if err := r.c.SetHost(testHost()); err != nil {
+				t.Fatal(err)
+			}
+			r.c.NoteIntent(IntentCommitted)
+			first := r.find(ActionCredential)
+			if len(first) != 1 {
+				t.Fatalf("actions = %+v", r.c.Status().Actions)
+			}
+			if err := r.c.DeferCredential(first[0].RequestID); err != nil {
+				t.Fatal(err)
+			}
+			r.advance(time.Second)
+			row.reset(r)
+			r.c.NoteIntent(IntentCommitted)
+			if got := r.find(ActionCredential); len(got) != 0 {
+				t.Fatalf("1 s after the deferral, %s raised %+v", row.name, got)
+			}
+			r.advance(3 * time.Second)
+			if got := r.find(ActionCredential); len(got) != 0 {
+				t.Fatalf("4 s after the deferral, a request was raised: %+v", got)
+			}
+			r.advance(time.Second)
+			got := r.find(ActionCredential)
+			if len(got) != 1 || got[0].RequestID == first[0].RequestID || got[0].Reason == "policy_changed" {
+				t.Fatalf("5 s after the deferral, want one request of the tick's own: %+v", r.c.Status().Actions)
+			}
+		})
+	}
+}
+
+// A 401 inside the enrollment back-off stops the credential counting at once and
+// raises nothing before the floor: the tick asks when it ends, while demand lasts.
+func TestA401InsideTheBackoffWaitsForTheFloor(t *testing.T) {
+	r := newRig(t, nil)
+	r.ready()
+	r.open("a", 0) // the open route keeps coordination alive and demand going
+	r.advance(31 * time.Minute)
+	first := r.find(ActionCredential)
+	if len(first) != 1 || first[0].Reason != "renew" {
+		t.Fatalf("actions = %+v", r.c.Status().Actions)
+	}
+	if err := r.c.DeferCredential(first[0].RequestID); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(time.Second)
+	r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 401})
+	if a := r.c.Advise(context.Background()); a.Direct || a.Reason != "no_credential" {
+		t.Fatalf("the invalid credential still counts: %+v", a)
+	}
+	if got := r.find(ActionCredential); len(got) != 0 {
+		t.Fatalf("1 s after the deferral, a 401 raised %+v", got)
+	}
+	r.advance(3 * time.Second)
+	if got := r.find(ActionCredential); len(got) != 0 {
+		t.Fatalf("4 s after the deferral, a request was raised: %+v", got)
+	}
+	r.advance(time.Second)
+	got := r.find(ActionCredential)
+	if len(got) != 1 || got[0].RequestID == first[0].RequestID {
+		t.Fatalf("5 s after the deferral, want one new request: %+v", r.c.Status().Actions)
 	}
 }

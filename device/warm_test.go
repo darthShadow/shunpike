@@ -8,6 +8,7 @@ import (
 
 	"github.com/darthShadow/shunpike/device/internal/warm"
 	"github.com/darthShadow/shunpike/engine"
+	"github.com/darthShadow/shunpike/engine/coordclient"
 )
 
 func TestRegularRouteReleasesAColdCommittedEngine(t *testing.T) {
@@ -155,4 +156,246 @@ func TestProbeAnswerAfterTheDirectPathIsConfirmedWritesNoBlock(t *testing.T) {
 	if r.session(1).isClosed() {
 		t.Fatal("the engine was closed on a confirmed direct path")
 	}
+}
+
+// A committed intent starts no engine and asks for no credential while the Client
+// cannot use the direct path: on the Local route, under a refusal, or after a
+// status the host lists in StopOn stopped coordination. The engine starts when
+// the Client can use it again inside the intent's time limit.
+func TestCommittedIntentObeysTheGate(t *testing.T) {
+	t.Run("local route", func(t *testing.T) {
+		r := newRig(t, nil)
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		r.c.SetLocalRoute(true)
+		r.c.NoteIntent(IntentCommitted)
+		if n := r.sessionCount(); n != 0 || len(r.find(ActionCredential)) != 0 {
+			t.Fatalf("on the Local route: engines = %d, actions = %+v", n, r.c.Status().Actions)
+		}
+		r.c.SetLocalRoute(false)
+		r.advance(time.Second)
+		if n := r.sessionCount(); n != 1 {
+			t.Fatalf("engines = %d after the Local route ended, want 1", n)
+		}
+	})
+	t.Run("refusal", func(t *testing.T) {
+		r := newRig(t, nil)
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentCommitted)
+		acts := r.find(ActionCredential)
+		if len(acts) != 1 {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+		if err := r.c.RefuseCredential(acts[0].RequestID, "device_limit"); err != nil {
+			t.Fatal(err)
+		}
+		r.advance(time.Second)
+		if !r.session(1).isClosed() {
+			t.Fatal("a refusal left the committed engine running")
+		}
+		r.c.NoteIntent(IntentCommitted)
+		if n := r.sessionCount(); n != 1 || len(r.find(ActionCredential)) != 0 {
+			t.Fatalf("under a refusal: engines = %d, actions = %+v", n, r.c.Status().Actions)
+		}
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		if n := r.sessionCount(); n != 2 {
+			t.Fatalf("engines = %d after the refusal ended, want 2", n)
+		}
+	})
+	t.Run("coordination stopped", func(t *testing.T) {
+		r := newRig(t, nil)
+		h := testHost()
+		h.StopOn = []int{403}
+		if err := r.c.SetHost(h); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentCommitted)
+		r.credential()
+		waitFor(t, func() bool { return r.session(1).coordinated() == 1 })
+		r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 403})
+		r.advance(time.Second)
+		if !r.session(1).isClosed() {
+			t.Fatal("a stopped coordination left the committed engine running")
+		}
+		r.c.NoteIntent(IntentCommitted)
+		if n := r.sessionCount(); n != 1 {
+			t.Fatalf("under a stopped coordination: engines = %d, want 1", n)
+		}
+		if err := r.c.SetHost(h); err != nil {
+			t.Fatal(err)
+		}
+		if n := r.sessionCount(); n != 2 {
+			t.Fatalf("engines = %d after SetHost, want 2", n)
+		}
+	})
+}
+
+// A likely warm parks within a tick when the Local route begins or a refusal
+// holds, and a likely intent under either starts nothing and asks for nothing.
+func TestLikelyIntentObeysTheGate(t *testing.T) {
+	t.Run("local route begins", func(t *testing.T) {
+		r := newRig(t, nil)
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentLikely)
+		if r.sessionCount() != 1 {
+			t.Fatalf("engines = %d, want 1", r.sessionCount())
+		}
+		r.c.SetLocalRoute(true)
+		r.advance(time.Second)
+		if !r.session(1).isClosed() {
+			t.Fatal("the Local route left a likely warm running")
+		}
+	})
+	t.Run("refusal", func(t *testing.T) {
+		r := newRig(t, nil)
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		r.c.NoteIntent(IntentCommitted)
+		acts := r.find(ActionCredential)
+		if len(acts) != 1 {
+			t.Fatalf("actions = %+v", r.c.Status().Actions)
+		}
+		if err := r.c.RefuseCredential(acts[0].RequestID, "device_limit"); err != nil {
+			t.Fatal(err)
+		}
+		r.advance(time.Second)
+		r.c.NoteIntent(IntentLikely)
+		if n := r.sessionCount(); n != 1 || len(r.find(ActionCredential)) != 0 {
+			t.Fatalf("a likely intent under a refusal: engines = %d, actions = %+v", n, r.c.Status().Actions)
+		}
+	})
+}
+
+// The hold keeps the engine while the Client can use it: each gate that stops it
+// applying parks the engine within one tick, and lifting the gate brings the
+// engine back with no app call, after the intents' own lives are over.
+func TestKeepWarm(t *testing.T) {
+	host := testHost()
+	host.StopOn = []int{403}
+	rows := []struct {
+		name string
+		on   func(r *rig)
+		off  func(r *rig)
+	}{
+		{"Local route", func(r *rig) { r.c.SetLocalRoute(true) }, func(r *rig) { r.c.SetLocalRoute(false) }},
+		{"low power",
+			func(*rig) { SetPlatform(Platform{Foreground: true, LowPower: true}) },
+			func(*rig) { SetPlatform(Platform{Foreground: true}) }},
+		{"refusal",
+			func(r *rig) {
+				r.c.SetStrict(true) // raises a request to refuse, whatever the credential in hand
+				acts := r.find(ActionCredential)
+				if len(acts) != 1 {
+					r.t.Fatalf("actions = %+v", r.c.Status().Actions)
+				}
+				if err := r.c.RefuseCredential(acts[0].RequestID, "device_limit"); err != nil {
+					r.t.Fatal(err)
+				}
+			},
+			func(r *rig) { r.c.RetryEnrollment() }},
+		{"StopOn",
+			func(r *rig) { r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 403}) },
+			func(r *rig) { _ = r.c.SetHost(host) }},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			r := newRig(t, nil)
+			if err := r.c.SetHost(host); err != nil {
+				t.Fatal(err)
+			}
+			r.c.NoteIntent(IntentCommitted)
+			r.credential()
+			waitFor(t, func() bool { return r.sessionCount() > 0 && r.session(1).coordinated() > 0 })
+			r.c.SetKeepWarm(true)
+			r.advance(warm.CommittedTTL + time.Second)
+			if r.session(1).isClosed() {
+				t.Fatal("the hold let the engine go with the committed intent")
+			}
+			row.on(r)
+			r.advance(time.Second)
+			if !r.session(1).isClosed() {
+				t.Fatalf("the hold kept the engine under %s", row.name)
+			}
+			row.off(r)
+			r.advance(time.Second)
+			waitFor(t, func() bool { return r.sessionCount() == 2 })
+		})
+	}
+	t.Run("udp_blocked", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.startReady = false
+		r.blocked = true
+		h := testHost()
+		h.STUNServers = []string{"stun.test:3478"}
+		if err := r.c.SetHost(h); err != nil {
+			t.Fatal(err)
+		}
+		r.c.SetKeepWarm(true)
+		r.c.NoteIntent(IntentCommitted)
+		r.credential()
+		waitFor(t, func() bool {
+			r.c.mu.Lock()
+			defer r.c.mu.Unlock()
+			return r.c.coord.ok
+		})
+		r.expireBudgets()
+		waitFor(t, func() bool { return hasFact(r.c.Status(), "udp_blocked") })
+		r.advance(warm.CommittedTTL + time.Second)
+		if !r.session(1).isClosed() {
+			t.Fatal("the hold kept the engine on a network that blocks UDP")
+		}
+		SetPlatform(Platform{Foreground: true, RouteEpoch: 1})
+		r.advance(time.Second)
+		waitFor(t, func() bool { return r.sessionCount() == 2 })
+	})
+}
+
+// The hold asks for a credential only while it applies: a hidden Client asks
+// for none, and the same Client asks once it is visible.
+func TestKeepWarmAsksForACredentialOnlyWhileItApplies(t *testing.T) {
+	r := newRig(t, nil)
+	SetPlatform(Platform{Foreground: false})
+	if err := r.c.SetHost(testHost()); err != nil {
+		t.Fatal(err)
+	}
+	r.c.SetKeepWarm(true)
+	r.advance(time.Second)
+	if got := r.find(ActionCredential); len(got) != 0 {
+		t.Fatalf("a hidden Client asked: %+v", got)
+	}
+	SetPlatform(Platform{Foreground: true})
+	r.advance(time.Second)
+	if got := r.find(ActionCredential); len(got) != 1 || got[0].Reason != "missing" {
+		t.Fatalf("a visible Client did not ask once: %+v", r.c.Status().Actions)
+	}
+}
+
+// A Client created while the app is in the background is hidden from the start:
+// with keep-warm on it asks for no credential and starts no engine until the app
+// is visible.
+func TestAClientCreatedHiddenHoldsNothing(t *testing.T) {
+	SetPlatform(Platform{Foreground: false})
+	r := newRig(t, nil)
+	if err := r.c.SetHost(testHost()); err != nil {
+		t.Fatal(err)
+	}
+	r.c.SetKeepWarm(true)
+	r.advance(time.Second)
+	if got := r.find(ActionCredential); len(got) != 0 || r.sessionCount() != 0 {
+		t.Fatalf("a hidden Client: engines = %d, actions = %+v", r.sessionCount(), r.c.Status().Actions)
+	}
+	SetPlatform(Platform{Foreground: true})
+	r.advance(time.Second)
+	if got := r.find(ActionCredential); len(got) != 1 || got[0].Reason != "missing" {
+		t.Fatalf("a visible Client did not ask once: %+v", r.c.Status().Actions)
+	}
+	waitFor(t, func() bool { return r.sessionCount() == 1 })
 }

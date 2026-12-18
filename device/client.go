@@ -35,7 +35,7 @@ type Client struct {
 	tlsBase *tls.Config
 	// sleep waits d or until ctx ends, and reports whether the full wait passed.
 	sleep func(ctx context.Context, d time.Duration) bool
-	// budget returns a context that ends after the readiness budget d.
+	// budget returns a context that ends after the wait budget d.
 	budget func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc)
 	// probe reports whether a STUN probe of the servers got no reply.
 	probe func(ctx context.Context, log *slog.Logger, servers []string) bool
@@ -87,7 +87,33 @@ type Client struct {
 	// backgroundMedia is this Client's claim that the app plays its media in the
 	// background; it keeps the Client visible while the app is away.
 	backgroundMedia bool
+	keepWarm        bool // the app asked for the engine to be kept running; see SetKeepWarm
 	coord           coordState
+	// search is the Client's record of its search for a direct path; see
+	// observeSearchLocked.
+	search pathSearch
+	// wake is closed and replaced by wakeLocked, to wake a wait on a change that
+	// leaves Status as it was: searchableLocked changing (a Client that plays
+	// background media while the app leaves the foreground), a suspension and the
+	// end of a stage. canSearch is the last searchableLocked value seen.
+	wake      chan struct{}
+	canSearch bool
+}
+
+// pathSearch is the record of one search for a direct path: the engine looks,
+// and an Automatic start waits for it. The Client's lock guards it.
+type pathSearch struct {
+	// since is when the engine began to look; zero when no search runs.
+	since time.Time
+	// evidence is since when the search has had a counting credential and working
+	// coordination; zero when it has not.
+	evidence time.Time
+	// gen and epoch are the engine generation and route epoch the search began
+	// on; a new one of either begins a new search.
+	gen, epoch int64
+	// seen is the wall time of the last observation. Ticks end every observation
+	// by 250 ms, so a longer gap is a suspend, whoever settles first.
+	seen time.Time
 }
 
 // clientOptions replace the Client's clocks, launcher and loops in tests.
@@ -122,7 +148,7 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 	}
 	c := &Client{
 		log: cfg.Logger, now: o.now, launch: o.launch, sleep: o.sleep, budget: o.budget, probe: o.probe, tlsBase: o.tlsBase, openHook: o.openHook,
-		stop: make(chan struct{}), changed: make(chan struct{}), routes: map[string]*route{},
+		stop: make(chan struct{}), changed: make(chan struct{}), wake: make(chan struct{}), routes: map[string]*route{},
 		stages: map[uint64]*stage{}, regular: map[string]uint64{},
 		priv: priv, key: engine.NodePrivateFromBytes(priv),
 	}
@@ -146,9 +172,7 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 	if c.probe == nil {
 		c.probe = probeBlocked
 	}
-	p := currentPlatform()
 	c.state = policy.New(c.now())
-	c.state.SetEpoch(p.RouteEpoch, c.now())
 	c.gw = gateway.New(gateway.Config{
 		Transport: c.upstream, Logger: c.log, Now: c.now, Window: policy.SlowWindow,
 		Hooks: gateway.Hooks{Misdirected: c.onMisdirected, Window: c.onWindow, Failed: c.onFailed},
@@ -162,9 +186,18 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 		Inline:  o.inline,
 	})
 	c.warm.Enable(false)
-	c.warm.SetVisible(p.Foreground)
-	c.settleNow()
+	// The Client registers and reads the platform state under its own lock, the one
+	// platformChanged takes: a SetPlatform that lands meanwhile applies its newer
+	// state after this, so neither visibility nor the route epoch can go back.
+	c.mu.Lock()
 	registerClient(c)
+	p := currentPlatform()
+	c.state.SetEpoch(p.RouteEpoch, c.now())
+	var fx effects
+	c.visibilityLocked(p.Foreground, &fx)
+	c.settleLocked()
+	c.mu.Unlock()
+	fx.run()
 	if !o.noTick {
 		c.wg.Go(c.tickLoop)
 	}
@@ -219,20 +252,17 @@ func (c *Client) startSession(ctx context.Context) (session, error) {
 // onEngineChanged follows the engine's start and stop: coordination runs with
 // the engine and ends with it.
 func (c *Client) onEngineChanged() {
-	sess, ok := c.warm.Session()
 	c.mu.Lock()
-	var fx effects
+	sess, ok := c.warm.Session()
 	switch {
 	case !ok:
 		c.cancelCoordLocked()
-		c.coord.sess = nil
+		c.coord.sess, c.coord.up = nil, nil
 	case !c.coord.running || c.coord.sess != sess:
 		c.startCoordLocked(sess)
-		fx.add(func() { c.watchReady(sess) })
 	}
 	c.settleLocked()
 	c.mu.Unlock()
-	fx.run()
 }
 
 // NodeKey returns the node private key, for the app's secure store only. It
@@ -261,7 +291,8 @@ func (c *Client) statusLocked() Status {
 	now := c.now()
 	p := currentPlatform()
 	d := c.decideLocked()
-	st := Status{Engine: c.warm.State(), LowPower: p.LowPower, Path: "regular", Advice: "regular", AdviceReason: d.Reason}
+	st := Status{Engine: c.warm.State(), LowPower: p.LowPower, Path: "regular", Advice: "regular", AdviceReason: d.Reason,
+		Offered: c.host.Available, Refusal: c.refused, Enrolled: c.credOKLocked(now)}
 	if d.Direct {
 		st.Advice, st.AdviceReason = "direct", ""
 	}
@@ -292,10 +323,93 @@ func (c *Client) settleNow() {
 	c.mu.Unlock()
 }
 
+// eligibleLocked reports whether the Client can use a direct path: the host is
+// available, no Local route is active, no credential refusal holds, and
+// coordination was not stopped by a status the host lists in StopOn. Committed
+// demand and credential requests that intents make read it.
+func (c *Client) eligibleLocked() bool {
+	return c.host.Available && !c.local && c.refused == "" && !c.coord.stopped
+}
+
+// passiveLocked reports whether demand that is only likely may run the engine:
+// the Client is eligible, low power is off and no udp_blocked fact is live.
+func (c *Client) passiveLocked() bool {
+	return c.eligibleLocked() && !currentPlatform().LowPower && !c.state.Has(policy.UDPBlocked, c.now())
+}
+
+// searchableLocked reports whether a start can still find a direct path: the
+// Client is eligible and not strict, the app is in the foreground, no network
+// fact that rules Direct out and no path_not_found memo holds, the advice is not
+// Direct yet, and a credential counts or a request for one is out. "Not Direct
+// yet" rather than "no path" keeps the search going while a warm path waits for
+// a new credential, as after a switch from Direct only or a 401. A Client in an
+// enrollment back-off with no request out is not searchable: no path can come
+// before the back-off ends.
+func (c *Client) searchableLocked(now time.Time) bool {
+	if !c.eligibleLocked() || c.strict || !currentPlatform().Foreground {
+		return false
+	}
+	for _, f := range []policy.Fact{policy.UDPBlocked, policy.UDPSlow, policy.DirectUnavailable} {
+		if c.state.Has(f, now) {
+			return false
+		}
+	}
+	return !c.state.Missed(now) && !c.decideLocked().Direct && (c.credOKLocked(now) || c.pending != nil)
+}
+
+// observeSearchLocked keeps the search record and the path_not_found memo in step
+// with the Client's state. settleLocked runs it first, on every state change and
+// at the end of every tick.
+//
+// A search runs while the Client is searchable and the engine starts or runs. A
+// new engine generation or route epoch begins a new one, and so does a host
+// identity change (setHost clears the record) and a suspend gap: more than
+// warm.SuspendGap since the last observation, whoever made it. Its evidence runs
+// while a credential counts and coordination works; a ticket that lapsed ends
+// it, though no settle saw it lapse (SetCredential). A search that has had
+// PathSearchBound of evidence writes the memo for the route epoch. A confirmed
+// direct path ends the memo.
+func (c *Client) observeSearchLocked(now time.Time) {
+	if c.pathDirectLocked() {
+		c.state.ClearMiss()
+	}
+	s := &c.search
+	if !c.searchableLocked(now) || c.warm.State() == "off" {
+		*s = pathSearch{}
+		return
+	}
+	wall := now.Round(0) // the wall clock counts the time the device slept
+	if !s.since.IsZero() && wall.Sub(s.seen) > warm.SuspendGap {
+		*s = pathSearch{}
+	}
+	if gen, epoch := c.warm.Generation(), c.state.Epoch(); s.since.IsZero() || s.gen != gen || s.epoch != epoch {
+		*s = pathSearch{since: now, gen: gen, epoch: epoch}
+	}
+	s.seen = wall
+	switch {
+	case !c.credOKLocked(now) || !c.coord.ok:
+		s.evidence = time.Time{}
+	case s.evidence.IsZero():
+		s.evidence = now
+	}
+	if !s.evidence.IsZero() && !now.Before(s.evidence.Add(policy.PathSearchBound)) {
+		c.state.NoteMiss(now)
+		*s = pathSearch{}
+	}
+}
+
 // settleLocked raises the generation and wakes waiters when anything in Status
 // changed since the last call. Every method that changes state calls it before
 // it unlocks.
 func (c *Client) settleLocked() {
+	now := c.now()
+	c.observeSearchLocked(now)
+	if can := c.searchableLocked(now); can != c.canSearch {
+		c.canSearch = can
+		c.wakeLocked()
+	}
+	c.warm.MarkEligible(c.eligibleLocked())
+	c.warm.MarkPassive(c.passiveLocked())
 	st := c.statusLocked()
 	if reflect.DeepEqual(st, c.last) {
 		return
@@ -304,6 +418,14 @@ func (c *Client) settleLocked() {
 	c.gen++
 	close(c.changed)
 	c.changed = make(chan struct{})
+}
+
+// wakeLocked wakes every wait that selects on c.wake. A wait reads c.wake in the
+// same critical section as the state it waits on, so a change after that read
+// closes the channel the wait holds.
+func (c *Client) wakeLocked() {
+	close(c.wake)
+	c.wake = make(chan struct{})
 }
 
 // WaitChange returns once Status.Generation is greater than after. It returns

@@ -188,6 +188,57 @@ func TestFailSampleRetiresTheSampleAndTheRouteNeverAsksAgain(t *testing.T) {
 	}
 }
 
+// A regular sample under policy.SampleMinBytes is retired as a failed one: it
+// writes no reading, judges nothing, and the route never asks again. The same
+// sample at the floor counts and demotes the slow route. The route's low window
+// reads 1500 kbps; 240 KiB in a second is 1966 kbps, past the 125 percent margin.
+func TestASmallRegularSampleDoesNotCount(t *testing.T) {
+	sampledAt1500 := func() (*rig, Action) {
+		r := newRig(t, nil)
+		r.ready()
+		r.open("a", 8000)
+		r.window("a", 1500)
+		acts := r.find(ActionSample)
+		if len(acts) != 1 {
+			t.Fatalf("sample actions = %+v", r.c.Status().Actions)
+		}
+		return r, acts[0]
+	}
+
+	r, s := sampledAt1500()
+	cmp, advice := r.c.Comparison(), r.c.Advise(context.Background())
+	small := r.reading(false, 1966, "h2", "sample", s.SampleID)
+	small.Bytes = 240 << 10
+	if err := r.c.RecordReading(small); err != nil {
+		t.Fatal(err)
+	}
+	if left := r.find(ActionSample); len(left) != 0 {
+		t.Fatalf("the small sample stayed: %+v", left)
+	}
+	if fb := r.find(ActionFallback); len(fb) != 0 {
+		t.Fatalf("a small sample demoted the route: %+v", fb)
+	}
+	if got := r.c.Comparison(); !reflect.DeepEqual(got, cmp) {
+		t.Fatalf("comparison = %+v, want %+v", got, cmp)
+	}
+	if got := r.c.Advise(context.Background()); got != advice {
+		t.Fatalf("advice = %+v, want %+v", got, advice)
+	}
+	if err := r.c.RecordReading(small); !errors.Is(err, ErrStale) {
+		t.Fatalf("a second reading for the retired sample gave %v, want ErrStale", err)
+	}
+
+	r, s = sampledAt1500()
+	whole := r.reading(false, 1966, "h2", "sample", s.SampleID)
+	whole.Bytes = 256 << 10
+	if err := r.c.RecordReading(whole); err != nil {
+		t.Fatal(err)
+	}
+	if fb := r.find(ActionFallback); len(fb) != 1 || fb[0].Reason != "udp_slow" || fb[0].RouteID != "a" {
+		t.Fatalf("actions = %+v, want the slow route demoted by a sample at the floor", r.c.Status().Actions)
+	}
+}
+
 // A failed sample leaves the rule open to a later one-lane regular reading.
 func TestFailSampleLeavesTheRuleOpenToALaterReading(t *testing.T) {
 	r, s := sampled(t)

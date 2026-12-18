@@ -82,6 +82,7 @@ func (c *Client) visibilityLocked(foreground bool, fx *effects) {
 	switch {
 	case !visible && !c.suspended:
 		c.suspended = true
+		c.wakeLocked()
 		for id, rt := range c.routes {
 			if !rt.oneShot {
 				c.reopen = append(c.reopen, id)
@@ -98,6 +99,7 @@ func (c *Client) visibilityLocked(foreground bool, fx *effects) {
 		c.gw.Shutdown()
 	case visible && c.suspended:
 		c.suspended = false
+		c.wakeLocked()
 		c.gw.Resume()
 		ids := c.reopen
 		c.reopen = nil

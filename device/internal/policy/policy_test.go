@@ -140,6 +140,70 @@ func TestAdviceOrder(t *testing.T) {
 	}
 }
 
+// path_not_found is the last advice rule: for every input and fact set it
+// replaces path_unconfirmed and nothing else, so a confirmed path, a Local route,
+// a missing credential, a refusal, strict mode and every fact answer as they do
+// without the memo.
+func TestPathNotFoundReplacesOnlyPathUnconfirmed(t *testing.T) {
+	allInputs(func(in Inputs) {
+		states(func(name string, plain *State) {
+			memo := New(t0)
+			for _, f := range []Fact{UDPBlocked, UDPSlow, DirectUnavailable} {
+				if plain.Has(f, t0) {
+					memo.Note(0, f, t0)
+				}
+			}
+			memo.NoteMiss(t0)
+			want := plain.Decide(in, t0)
+			if want.Reason == ReasonPathUnconfirmed {
+				want.Reason = ReasonPathNotFound
+			}
+			if got := memo.Decide(in, t0); got != want {
+				t.Fatalf("%s %+v: with the memo %+v, want %+v", name, in, got, want)
+			}
+		})
+	})
+}
+
+// The memo ends at PathMissExpiry, at ClearMiss and with the route epoch; the
+// same epoch set again keeps it.
+func TestPathNotFoundEnds(t *testing.T) {
+	in := Inputs{HostAvailable: true, Credential: true}
+	cases := []struct {
+		name string
+		end  func(*State) time.Time // returns the instant to ask at
+	}{
+		{"one tick before the expiry", func(*State) time.Time { return t0.Add(PathMissExpiry - time.Nanosecond) }},
+		{"the same epoch again", func(s *State) time.Time { s.SetEpoch(0, t0); return t0 }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := New(t0)
+			s.NoteMiss(t0)
+			if got := s.Decide(in, c.end(s)).Reason; got != ReasonPathNotFound {
+				t.Fatalf("reason = %q, want %q", got, ReasonPathNotFound)
+			}
+		})
+	}
+	ends := []struct {
+		name string
+		end  func(*State) time.Time
+	}{
+		{"expiry", func(*State) time.Time { return t0.Add(PathMissExpiry) }},
+		{"ClearMiss", func(s *State) time.Time { s.ClearMiss(); return t0 }},
+		{"a new epoch", func(s *State) time.Time { s.SetEpoch(1, t0); return t0 }},
+	}
+	for _, c := range ends {
+		t.Run(c.name, func(t *testing.T) {
+			s := New(t0)
+			s.NoteMiss(t0)
+			if got := s.Decide(in, c.end(s)).Reason; got != ReasonPathUnconfirmed {
+				t.Fatalf("reason = %q, want %q", got, ReasonPathUnconfirmed)
+			}
+		})
+	}
+}
+
 // After its start wait a strict client is Direct only on a credential and a
 // confirmed path; otherwise the reason names what is still missing.
 func TestStrictStartNamesWhatIsMissing(t *testing.T) {

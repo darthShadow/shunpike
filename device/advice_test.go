@@ -84,6 +84,13 @@ func TestNonStrictAdviseNeverWaits(t *testing.T) {
 	r := newRig(t, nil)
 	r.startReady = false
 	r.ready()
+	// The UDP watch takes its budget when coordination succeeds, so wait for that
+	// before counting.
+	waitFor(t, func() bool {
+		r.c.mu.Lock()
+		defer r.c.mu.Unlock()
+		return r.c.coord.ok
+	})
 	r.mu.Lock()
 	before := len(r.budgets)
 	r.mu.Unlock()
@@ -167,8 +174,8 @@ func TestStrictAdviseWaitsForReadyOrTheBudget(t *testing.T) {
 	})
 }
 
-// awaitBudgets waits until n readiness budgets exist: the engine's readiness
-// watch and a strict Advise each take one.
+// awaitBudgets waits until n wait budgets exist: the engine's UDP watch, once
+// coordination has succeeded, and a strict Advise each take one.
 func awaitBudgets(t *testing.T, r *rig, n int) {
 	t.Helper()
 	waitFor(t, func() bool {
@@ -191,7 +198,7 @@ func TestStrictAdviceStop(t *testing.T) {
 		done := make(chan Advice, 1)
 		go func() { done <- r.c.Advise(context.Background()) }()
 		waitFor(t, func() bool { return len(r.find(ActionCredential)) == 1 })
-		awaitBudgets(t, r, 2)
+		awaitBudgets(t, r, 1)
 		r.expireBudgets()
 		select {
 		case a := <-done:

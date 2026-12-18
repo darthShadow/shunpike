@@ -74,10 +74,21 @@ func sameKnobs(a, b Host) bool {
 // node key or pin, since the route's requests would reach the new peer, and
 // raises each revoked plan route's fallback or stop action (nothing for a
 // one-shot probe); it also ends every stage made for another identity, so that
-// stage's Activate returns ErrNotReady. A changed knob applies to connections
-// dialed from then on; every call clears a credential refusal and an
-// ActionRefused, and restarts coordination that a refusal stopped.
-func (c *Client) SetHost(h Host) error {
+// stage's Activate returns ErrNotReady.
+// A changed knob applies to connections dialed from then on. Every call
+// clears a credential refusal and an ActionRefused, ends the enrollment
+// back-off's doubling (the next request waits at least policy.EnrollRetryMin
+// after the last deferral) and restarts coordination that a refusal stopped. A
+// changed identity or availability also ends path_not_found.
+func (c *Client) SetHost(h Host) error { return c.setHost(h, false) }
+
+// RefreshHost takes the host description again, as a refetch finds it. It does
+// what SetHost does, except that while the host's identity and availability are
+// unchanged a credential refusal and the enrollment back-off hold.
+func (c *Client) RefreshHost(h Host) error { return c.setHost(h, true) }
+
+// setHost is SetHost, and RefreshHost when refresh is set.
+func (c *Client) setHost(h Host, refresh bool) error {
 	if err := validateHost(h); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
@@ -94,8 +105,16 @@ func (c *Client) SetHost(h Host) error {
 	}
 	old := c.host
 	c.host = h
-	c.refused = ""
-	c.enroll.reset()
+	if !sameIdentity(old, h) {
+		// The evidence and the memo belong to the old host. The engine restarts after
+		// the settle below, so the search must not carry the old host's evidence.
+		c.state.ClearMiss()
+		c.search = pathSearch{}
+	}
+	if !refresh || !sameIdentity(old, h) {
+		c.refused = ""
+		c.enroll.reset()
+	}
 	c.coord.stopped = false
 	c.dropActionsLocked(func(a Action) bool { return a.Kind == ActionRefused })
 	var fx effects
@@ -157,6 +176,9 @@ func (c *Client) applyKnobs(h Host) {
 // advice, and ActionCredential ("policy_changed") is raised with a new request
 // ID. Advice stays regular ("no_credential") until SetCredential answers that
 // request; coordination keeps the old credential meanwhile, so the path stays warm.
+// Within policy.EnrollRetryMin after a deferral the change supersedes the old
+// request and raises none; the next tick raises one when the floor ends and
+// demand still needs a credential.
 func (c *Client) SetStrict(strict bool) {
 	c.mu.Lock()
 	if c.closed || c.strict == strict {
@@ -164,10 +186,11 @@ func (c *Client) SetStrict(strict bool) {
 		return
 	}
 	c.strict = strict
+	c.wakeLocked() // a probe's or reopen's wait ends on this even when Status stays as it was
 	c.cred.counts = false
 	c.refused = ""
 	c.enroll.reset()
-	if c.host.Available {
+	if c.host.Available && !c.enroll.waiting(c.now()) {
 		c.requestCredentialLocked("policy_changed")
 	} else {
 		c.clearRequestLocked()
@@ -186,6 +209,7 @@ func (c *Client) SetLocalRoute(active bool) {
 		return
 	}
 	c.local = active
+	c.wakeLocked() // a probe's or reopen's wait ends on this even when Status stays as it was
 	var fx effects
 	if active {
 		for id, rt := range c.routes {
@@ -205,7 +229,10 @@ func (c *Client) SetLocalRoute(active bool) {
 
 // NoteIntent tells the warm controller how soon the direct path is needed. A
 // committed intent, and a likely one that warms the engine, ask for a
-// credential when the Client holds none.
+// credential when the Client holds none and could use one: the host is
+// available, no Local route is active, no credential refusal holds and
+// coordination was not stopped. A committed intent starts the engine under the
+// same conditions, and when they begin to hold within its time limit.
 func (c *Client) NoteIntent(i Intent) {
 	c.mu.Lock()
 	if c.closed {
@@ -215,10 +242,12 @@ func (c *Client) NoteIntent(i Intent) {
 	var fx effects
 	switch i {
 	case IntentCommitted:
-		c.demandCredentialLocked()
+		if c.eligibleLocked() {
+			c.demandCredentialLocked()
+		}
 		fx.add(c.warm.Committed)
 	case IntentLikely:
-		allow := c.host.Available && !currentPlatform().LowPower && !c.local && !c.state.Has(policy.UDPBlocked, c.now())
+		allow := c.passiveLocked()
 		if allow && c.warm.Column() == warm.ColdMisses {
 			c.demandCredentialLocked()
 		}

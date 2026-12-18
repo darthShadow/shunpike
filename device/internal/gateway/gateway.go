@@ -31,7 +31,9 @@ import (
 )
 
 // OneShotLife is how long after Activate a route with a one-shot resource stays
-// valid when its request never arrives.
+// valid, whether or not its request has started. A request that begins after it
+// is refused. The next Sweep revokes the route and cancels a request still
+// reading.
 const OneShotLife = 10 * time.Second
 
 // StageLife is how long a staged route stays valid when nothing activates it.

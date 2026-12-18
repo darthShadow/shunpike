@@ -6,12 +6,25 @@ import "time"
 // that a conformance cell replaces; a comment that names a cell and run date
 // marks a value that cell set, and the others were not measured.
 const (
-	// ReadinessBudget is how long a strict Advise and a waiting route wait for
-	// a ready path.
-	ReadinessBudget = 3 * time.Second
+	// UDPProbeDelay is how long after coordination first succeeds on an engine
+	// the watch waits for a ready path before it probes STUN for a network that
+	// blocks UDP; the probe gets twice as long.
+	UDPProbeDelay = 3 * time.Second
+	// PathSearchBound is how long an Automatic start waits, counted from when
+	// the engine began to look for a direct path: it started, lost its path,
+	// or met a new route epoch or a suspend. A search that has had a counting
+	// credential and working coordination this long without a direct path writes
+	// path_not_found. A starting value for the lab to set.
+	PathSearchBound = 8 * time.Second
+	// PathMissExpiry is how long path_not_found keeps Automatic starts from
+	// waiting on its route epoch. A starting value for the lab to set.
+	PathMissExpiry = 10 * time.Minute
+	// PathWaitBudget is how long a probe and a route a reopen lists wait for a
+	// ready path, counted from the call. A starting value for the lab to set.
+	PathWaitBudget = 8 * time.Second
 	// StrictStartBudget is how long a strict Advise waits for a credential and a
-	// ready path: enrollment takes a server round trip, so it is longer than
-	// ReadinessBudget. A starting value for the lab to set.
+	// ready path: enrollment takes a server round trip. A starting value for the
+	// lab to set.
 	StrictStartBudget = 10 * time.Second
 	// ProgressWindow is how long a direct route's reads can make no progress on
 	// a path that is not direct before the watch cancels them.
@@ -68,4 +81,8 @@ const (
 	// start buffer there; a shorter cap does not remove that stall.
 	SampleMaxBytes = 4 << 20
 	SampleMaxMs    = 8_000
+	// SampleMinBytes is the least body a regular sample must read to count. A
+	// smaller sample is retired as a failed one. A starting value for the lab to
+	// set.
+	SampleMinBytes = 256 << 10
 )

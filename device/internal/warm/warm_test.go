@@ -99,6 +99,60 @@ func TestCommittedEndsAtItsLimit(t *testing.T) {
 	h.want(t, "start1", "idle1", "close1")
 }
 
+// A committed intent counts only while the client is eligible: it starts nothing
+// while the mark is false, starts the engine when the mark turns true inside the
+// intent's time limit, and parks it when the mark turns false again.
+func TestCommittedIntentObeysTheGate(t *testing.T) {
+	h := newHarness(ColdMisses)
+	h.c.MarkEligible(false)
+	h.c.Committed()
+	h.want(t)
+	h.advance(time.Second)
+	h.want(t)
+	h.c.MarkEligible(true)
+	h.advance(time.Second)
+	h.want(t, "start1")
+	h.c.MarkEligible(false)
+	h.advance(time.Second)
+	h.want(t, "start1", "idle1", "close1")
+	h.c.MarkEligible(true)
+	h.advance(CommittedTTL)
+	h.want(t, "start1", "idle1", "close1", "start2", "idle2", "close2")
+}
+
+// A likely intent counts only while the client is passive: the engine parks on the
+// tick after the mark turns false, and a likely intent made under a false mark
+// starts nothing.
+func TestLikelyIntentObeysTheGate(t *testing.T) {
+	h := newHarness(ColdMisses)
+	h.c.Likely(true)
+	h.want(t, "start1")
+	h.c.MarkPassive(false)
+	h.advance(time.Second)
+	h.want(t, "start1", "idle1", "close1")
+	h.c.Likely(true)
+	h.advance(time.Second)
+	h.want(t, "start1", "idle1", "close1")
+}
+
+// The hold keeps the engine through a regular plan and past both intents' lives,
+// parks when the passive gate turns false and returns with it.
+func TestKeepWarm(t *testing.T) {
+	h := newHarness(ColdMisses)
+	h.c.Committed()
+	h.c.Likely(true)
+	h.c.MarkHeld(true)
+	h.c.Regular()
+	h.advance(CommittedTTL + LikelyTTL + time.Second)
+	h.want(t, "start1")
+	h.c.MarkPassive(false)
+	h.advance(time.Second)
+	h.want(t, "start1", "idle1", "close1")
+	h.c.MarkPassive(true)
+	h.advance(time.Second)
+	h.want(t, "start1", "idle1", "close1", "start2")
+}
+
 // A route's demand takes over from the committed intent with no release between
 // them, and ends a grace period after the last route closes.
 func TestRouteDemandIsContinuousAndEndsWithGrace(t *testing.T) {
@@ -199,6 +253,31 @@ func TestSuspendRebindsAndRestartsOnlyWithoutConfirmation(t *testing.T) {
 				return
 			}
 			h.want(t, "start1", "rebind1", "idle1", "close1", "start2")
+		})
+	}
+}
+
+// Tick reports a wall-clock gap longer than SuspendGap, with an engine running
+// or not, and nothing for a gap of exactly SuspendGap: the Client begins a new
+// path search on it.
+func TestPathSearchTickReportsASuspendGap(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		t.Run(fmt.Sprintf("running=%v", running), func(t *testing.T) {
+			h := newHarness(ColdMisses)
+			if running {
+				h.c.Open("a")
+			}
+			if h.c.Tick(h.now) {
+				t.Fatal("the first tick reported a gap")
+			}
+			h.now = h.now.Add(SuspendGap)
+			if h.c.Tick(h.now) {
+				t.Fatalf("a gap of exactly %v reported a suspend", SuspendGap)
+			}
+			h.now = h.now.Add(SuspendGap + time.Millisecond)
+			if !h.c.Tick(h.now) {
+				t.Fatalf("a gap of %v reported no suspend", SuspendGap+time.Millisecond)
+			}
 		})
 	}
 }
