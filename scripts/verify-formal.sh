@@ -8,7 +8,7 @@
 #
 # The covered files are the backticked engine/<file>.go and tailscale.com/wgengine/magicsock/<file>.go names in the
 # "Covered Code" section of formal/path_publication/README.md. The fork files come from the module that
-# `go list -m tailscale.com` names, so a replace in go.mod (as the fork's CI sets) is followed. The fingerprint is the
+# `go list -m tailscale.com` names, so a replace in go.mod (as a check of a fork candidate sets) is followed. The fingerprint is the
 # sha256 of the manifest of "<sha256>  <name>" lines, sorted by name with LC_ALL=C.
 #
 # The script downloads one pinned TLC release, refuses a jar whose sha256 is not the pinned one, and runs TLC with one

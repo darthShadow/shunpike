@@ -87,7 +87,7 @@ NoRec == [on |-> FALSE, addr |-> NoAddr, disco |-> NoDisco, until |-> 0, pushedA
 \* and whether its last publication was non-zero. An instance is unborn (no Go pointer
 \* exists yet), alive, or removed (stopAndReset ran; a late caller can still hold the pointer).
 \* fe is the rebind count at the endpoint's last reset: the earliest "sent" epoch of a ping
-\* whose pong may still count (freshAfter, endpoint.go:96,189-190,2152,2262).
+\* whose pong may still count (freshAfter, endpoint.go:96,207-208,2172,2282).
 UnbornEp == [born |-> FALSE, alive |-> FALSE, best |-> NoAddr, trust |-> 0, hold |-> NoAddr, holdUntil |-> 0,
              disco |-> NoDisco, pubNZ |-> FALSE, fe |-> 0]
 RemovedEp == [UnbornEp EXCEPT !.born = TRUE]
@@ -102,7 +102,7 @@ Locks == [pong |-> "conn+endpoint", liveness |-> "endpoint", pingTimeout |-> "en
           remove |-> "conn+endpoint"]
 
 \* The value a mutator ending in state s publishes (publishDirectPathLocked,
-\* endpoint.go:147-174): a trusted direct best address, else a live hold, else zero.
+\* endpoint.go:161-192): a trusted direct best address, else a live hold, else zero.
 Value(s) ==
     IF s.best # NoAddr /\ now < s.trust
     THEN [addr |-> s.best, disco |-> s.disco, until |-> s.trust, hold |-> FALSE]
@@ -191,14 +191,14 @@ StampSeq(p, e, pubs) ==
     ELSE <<Stamped(p, e, pubs[1]), Stamped(p, e, pubs[2])>>
 
 \* A clear is published only when the last published value is non-zero (publishDirectPathLocked,
-\* endpoint.go:165-171), so a removed endpoint stays quiet.
+\* endpoint.go:183-189), so a removed endpoint stays quiet.
 Guard(s) == s.pubNZ
 PubsOf(kind, s, ns) ==
     LET v == Value(ns) IN
     IF v.addr = NoAddr /\ ~Guard(s) THEN <<>>
     ELSE <<Entry(kind, v, s.alive)>>
 \* A new endpoint publishes once, from its final state: revalidateNewEndpointLocked never publishes
-\* itself (endpoint.go:132-136).
+\* itself (endpoint.go:146-150).
 PubsNewEndpoint(kind, s, ns) == PubsOf(kind, s, ns)
 
 \* Mutate stamps its publications with the rebind count e: the current count, or for a pong
@@ -217,20 +217,20 @@ Mutate(p, i, ns, pubs) == MutateAt(p, i, ns, pubs, epoch)
 
 MutFrame == UNCHANGED <<now, E, G, cur, falseNone, vb, due>>
 
-ClearBest(s) ==     \* clearBestAddrLocked (endpoint.go:2108-2113): it also zeroes the hold
+ClearBest(s) ==     \* clearBestAddrLocked (endpoint.go:2128-2133): it also zeroes the hold
     [s EXCEPT !.best = NoAddr, !.trust = 0, !.hold = NoAddr, !.holdUntil = 0]
 
-RevalNew(s) ==      \* revalidateNewEndpointLocked (endpoint.go:212-222)
+RevalNew(s) ==      \* revalidateNewEndpointLocked (endpoint.go:230-240)
     IF ~s.alive THEN s
     ELSE LET keep == IF s.best # NoAddr /\ now < s.trust
                      THEN [a |-> s.best, u |-> s.trust]
                      ELSE [a |-> s.hold, u |-> s.holdUntil]
          IN [s EXCEPT !.hold = keep.a, !.holdUntil = keep.u, !.trust = now]
 
-\* A trusted direct pong for address a (handlePongConnLocked, endpoint.go:2201-2319; Conn and endpoint locks).
+\* A trusted direct pong for address a (handlePongConnLocked, endpoint.go:2221-2340; Conn and endpoint locks).
 \* Every pong publishes, a refresh included.
 \* sent is the rebind count when the answered ping was sent. The code drops a pong to a ping sent before
-\* the endpoint's last reset (endpoint.go:2262-2264).
+\* the endpoint's last reset (endpoint.go:2282-2284).
 MsPong(p, i, a, sent) ==
     LET s == inst[p][i]
         ns == [s EXCEPT !.best = a, !.trust = now + TrustTicks]
@@ -243,7 +243,7 @@ MsPong(p, i, a, sent) ==
        /\ due' = IF ~qual THEN due ELSE [due EXCEPT ![p] = TRUE]
        /\ UNCHANGED <<now, E, G, cur, falseNone>>
 
-\* The liveness timer fires (endpoint.go:238-249, then revalidateLocked, :186-201; endpoint lock only).
+\* The liveness timer fires (endpoint.go:256-267, then revalidateLocked, :204-219; endpoint lock only).
 MsLiveness(p, i) ==
     LET s == inst[p][i]
         ns == [s EXCEPT !.hold = NoAddr, !.holdUntil = 0, !.trust = now]
@@ -251,7 +251,7 @@ MsLiveness(p, i) ==
        /\ Mutate(p, i, ns, PubsOf("liveness", s, ns))
        /\ MutFrame
 
-\* A ping to the best address times out untrusted (discoPingTimeout, endpoint.go:1461-1472; endpoint lock only).
+\* A ping to the best address times out untrusted (discoPingTimeout, endpoint.go:1481-1492; endpoint lock only).
 MsPingTimeout(p, i) ==
     LET s == inst[p][i]
         ns == ClearBest(s)
@@ -259,7 +259,7 @@ MsPingTimeout(p, i) ==
        /\ Mutate(p, i, ns, PubsOf("pingTimeout", s, ns))
        /\ MutFrame
 
-\* A send error (noteBadEndpoint, endpoint.go:2118-2130; endpoint lock only). It reaches a
+\* A send error (noteBadEndpoint, endpoint.go:2138-2150; endpoint lock only). It reaches a
 \* removed endpoint too, through a pointer a caller kept, but never an unborn one.
 MsSendError(p, i) ==
     LET s == inst[p][i]
@@ -268,9 +268,9 @@ MsSendError(p, i) ==
        /\ Mutate(p, i, ns, PubsOf("sendError", s, ns))
        /\ MutFrame
 
-\* A new peer endpoint: a netmap update (updateFromNode, endpoint.go:2043), a ping from a new address
-\* (addCandidateEndpoint, :2087), both under the Conn and endpoint locks, or CallMeMaybe
-\* (handleCallMeMaybe, :2478; endpoint lock only, and it also reaches a removed endpoint).
+\* A new peer endpoint: a netmap update (updateFromNode, endpoint.go:2063), a ping from a new address
+\* (addCandidateEndpoint, :2107), both under the Conn and endpoint locks, or CallMeMaybe
+\* (handleCallMeMaybe, :2499; endpoint lock only, and it also reaches a removed endpoint).
 MsNewEndpoint(p, i, kind) ==
     LET s == inst[p][i]
         ns == RevalNew(s)
@@ -280,7 +280,7 @@ MsNewEndpoint(p, i, kind) ==
        /\ MutFrame
 
 \* SetPeers' calls into magicsock (peers.go:133-155), each under the Conn lock.
-MsRemovePeer(p) ==    \* RemovePeer -> stopAndReset (magicsock.go:3622-3638, peermap.go:233-237, endpoint.go:2565-2588)
+MsRemovePeer(p) ==    \* RemovePeer -> stopAndReset (magicsock.go:3608-3624, peermap.go:233-237, endpoint.go:2586-2609)
     LET i == cur[p]
         s == inst[p][i]
     IN /\ "remove" \in todo[p] /\ s.alive
@@ -288,7 +288,7 @@ MsRemovePeer(p) ==    \* RemovePeer -> stopAndReset (magicsock.go:3622-3638, pee
        /\ todo' = [todo EXCEPT ![p] = @ \ {"remove"}]
        /\ UNCHANGED <<now, E, setp, reb, epoch, lg, ev, cur, falseNone, vb, due>>
 
-MsSwapDisco(p) ==     \* SetNetworkMap -> updateFromNode -> changedActiveDiscoLocked (endpoint.go:1938-1942, :1972; magicsock.go:3552-3556)
+MsSwapDisco(p) ==     \* SetNetworkMap -> updateFromNode -> changedActiveDiscoLocked (endpoint.go:1958-1962, :1992; magicsock.go:3538-3542)
     LET i == cur[p]
         s == inst[p][i]
         ns == [s EXCEPT !.trust = 0, !.hold = NoAddr, !.holdUntil = 0, !.disco = eDisco[p]]
@@ -371,10 +371,10 @@ RebindDrop1 ==
     /\ win' = Invalidate
     /\ UNCHANGED <<now, closed, permit, eDisco, ttd, setp, todo, epoch, lg, M, falseNone, vb, due>>
 
-RebindReset(s) ==    \* noteConnectivityChange -> revalidateLocked (endpoint.go:2135-2157, :186-201)
+RebindReset(s) ==    \* noteConnectivityChange -> revalidateLocked (endpoint.go:2155-2177, :204-219)
     IF s.alive THEN [s EXCEPT !.hold = NoAddr, !.holdUntil = 0, !.trust = now, !.fe = epoch + 1] ELSE s
 
-\* resetEndpointStates walks the peer map (magicsock.go:4261-4267): an unborn or removed instance is not in it.
+\* resetEndpointStates walks the peer map (magicsock.go:4247-4253): an unborn or removed instance is not in it.
 RbPubs(p, i) ==
     IF inst[p][i].alive
     THEN PubsOf("rebindReset", inst[p][i], RebindReset(inst[p][i]))
@@ -383,10 +383,10 @@ RbInst(p, i) ==
     LET s == RebindReset(inst[p][i]) IN
     [s EXCEPT !.pubNZ = IF RbPubs(p, i) = <<>> THEN s.pubNZ ELSE RbPubs(p, i)[Len(RbPubs(p, i))].v.addr # NoAddr]
 
-\* Conn.Rebind resets every endpoint under the Conn lock (resetEndpointStates, magicsock.go:4227-4256).
+\* Conn.Rebind resets every endpoint under the Conn lock (resetEndpointStates, magicsock.go:4213-4242).
 \* Upstream's Conn.Rebind skips the reset when the IPv4 bind fails (it returns first, takes no Conn or
 \* endpoint lock and publishes nothing). With DirectPathRecovery it resets after a failed bind too
-\* (magicsock.go:4230-4242). ok is whether the bind succeeded; the red run for that early return sets
+\* (magicsock.go:4216-4228). ok is whether the bind succeeded; the red run for that early return sets
 \* this to ok.
 ResetsOnRebind(ok) == TRUE
 
@@ -413,7 +413,7 @@ RebindDrop2 ==
     /\ UNCHANGED <<now, closed, permit, eDisco, ttd, setp, todo, epoch, lg, ev, M, falseNone, vb, due>>
 
 \* Engine.Rebind's last step is ReSTUN (port.go:91, after checkPort :90). It takes
-\* the Conn lock (magicsock.go:4007-4009), so it waits for a Conn-locked mutator that has not
+\* the Conn lock (magicsock.go:3993-3995), so it waits for a Conn-locked mutator that has not
 \* published yet; Engine.Rebind returns after it. Nothing orders it before the second drop.
 RebindEnd ==
     /\ reb = "second" /\ ConnFree
