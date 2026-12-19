@@ -60,7 +60,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 A consumer module must add the same two `replace` lines to its own `go.mod`. Go ignores `replace` directives in a dependency's `go.mod`, so the lines in this repository do not reach the consumer.
 
 ```
-replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.2
+replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.3
 
 replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261218153935-59b164f9186a
 ```

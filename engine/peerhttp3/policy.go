@@ -29,17 +29,24 @@ const (
 // MaxStreamReceiveWindow retains default credit; otherwise
 // InitialStreamReceiveWindow is positive and no greater than
 // MaxStreamReceiveWindow. Connection credit is 1.5 times stream credit.
+// BlockReceiveQueue makes the Transport's receive loop wait while a
+// connection's queue of unprocessed packets is full, so the kernel socket
+// buffer holds the packets instead of the queue dropping them. A client sets
+// it; a server must not, because one stalled connection would pause every
+// connection on its Transport.
 type Policy struct {
 	Loss                                               LossProfile
 	InitialStreamReceiveWindow, MaxStreamReceiveWindow uint64
 	ACKDecimation                                      bool
 	ScaledStreamGapLimit                               bool
+	BlockReceiveQueue                                  bool
 }
 
 // DefaultClientPolicy returns BBRv3 with both loss switches, ACK decimation,
-// scaled gaps and stream credit growing from 4 MiB to 128 MiB.
+// scaled gaps, a receive queue that waits when full and stream credit growing
+// from 4 MiB to 128 MiB.
 func DefaultClientPolicy() Policy {
-	return Policy{Loss: LossBoth, InitialStreamReceiveWindow: 4 << 20, MaxStreamReceiveWindow: 128 << 20, ACKDecimation: true, ScaledStreamGapLimit: true}
+	return Policy{Loss: LossBoth, InitialStreamReceiveWindow: 4 << 20, MaxStreamReceiveWindow: 128 << 20, ACKDecimation: true, ScaledStreamGapLimit: true, BlockReceiveQueue: true}
 }
 
 // DefaultServerPolicy returns both loss switches and scaled gaps, default
@@ -69,7 +76,7 @@ func (p Policy) Validate() error {
 // QUICConfig returns a fresh BBRv3 configuration. Call Validate before using
 // caller-supplied policies; zero credit fields retain quic-go's defaults.
 func (p Policy) QUICConfig() *quic.Config {
-	c := &quic.Config{InitialPacketSize: 1200, HandshakeIdleTimeout: 20 * time.Second, MaxIdleTimeout: 10 * time.Second, KeepAlivePeriod: 3 * time.Second, CongestionControl: quic.CongestionControlBBRv3, PMTUBlackHoleDetection: true, ACKDecimation: p.ACKDecimation, ScaledStreamGapLimit: p.ScaledStreamGapLimit}
+	c := &quic.Config{InitialPacketSize: 1200, HandshakeIdleTimeout: 20 * time.Second, MaxIdleTimeout: 10 * time.Second, KeepAlivePeriod: 3 * time.Second, CongestionControl: quic.CongestionControlBBRv3, PMTUBlackHoleDetection: true, ACKDecimation: p.ACKDecimation, ScaledStreamGapLimit: p.ScaledStreamGapLimit, BlockReceiveQueue: p.BlockReceiveQueue}
 	c.BBRNoLowerBounds = p.Loss == LossBoth || p.Loss == LossNoLowerBounds
 	if p.Loss == LossBoth || p.Loss == LossThreshold {
 		c.BBRLossThresholdPercent = 5
