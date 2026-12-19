@@ -147,7 +147,7 @@ func (t *Transport) roundTrip(r *http.Request, host string, k protocol.NodeKey, 
 		return nil, errors.New("engine required")
 	}
 	if t.udp == nil {
-		t.udp = &quic.Transport{Conn: t.Engine.PacketConn()}
+		t.udp = &quic.Transport{Conn: t.Engine.ClientPacketConn()}
 		t.hosts = make(map[string]*hostTransport)
 	}
 	entry := t.hosts[host]

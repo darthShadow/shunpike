@@ -56,7 +56,7 @@ Modeled as the code does it:
 - **Ping epoch and freshness.** A pong carries the rebind count when its ping was sent (`sent`), and a publication carries it as its epoch. The endpoint keeps the rebind count at its last reset (`fe`, `freshAfter`), and the code drops a pong whose `sent` is below it (`endpoint.go:2282-2284`). A pong to a ping from before the reset therefore never reaches the engine, however late the old socket's reader delivers it.
 - **Publication epoch.** A queued publication keeps the rebind count and the lease generation it began in, and the engine's record keeps them too.
 - **Endpoint lifecycle.** An instance is unborn, alive or removed. A send error or CallMeMaybe reaches a removed instance (a caller kept its pointer) and never an unborn one.
-- **Close.** `Engine.Close` takes `applyMu` (`engine/engine.go:311`), so it cannot run inside `SetPeers` or `Rebind`.
+- **Close.** `Engine.Close` takes `applyMu` (`engine/engine.go:316`), so it cannot run inside `SetPeers` or `Rebind`.
 
 Out of scope, and why:
 
@@ -92,7 +92,7 @@ Each action cites the code it stands for. `scripts/verify-formal.sh` reads this 
 | `RebindEnd` | `engine/port.go:90-91` (`checkPort`, `ReSTUN`), `tailscale.com/wgengine/magicsock/magicsock.go:3993-3995` (`ReSTUN` takes the Conn lock) | Conn |
 | `SetPeersStart`, `SetPeersEnd` | `engine/peers.go:47-76` (`SetPeers`, `applyMu :73`), `:78-132` (`applyPeersLocked`: permit `:79-82`, key-change drop `:103-111`, removal drop `:121-129`, unlock `:132`), `:133-155` (the magicsock calls), `:179-184` (`Expire`), `:194-206` (`expiryLoop`) | engine (`applyMu`, `e.mu`) |
 | `PermitClose` | `engine/permit.go:18-33` | none |
-| `EngClose` | `engine/engine.go:304-335` (`applyMu :311`, `closed = true :313`) | engine (`applyMu`, `e.mu`) |
+| `EngClose` | `engine/engine.go:309-340` (`applyMu :316`, `closed = true :318`) | engine (`applyMu`, `e.mu`) |
 | `OnPublish` | `engine/magicsock_options.go:19-28` (`DirectPathFunc`), `:70-95` (`directPathPublished`; `ProbeNow` runs only after a store, `:79-82`), `:97-105` (clear), `:107-117` (hold), `:119-146` (store); the record `engine/engine.go:142-148` | engine `e.mu` |
 | `EngReadAtomic` | `engine/path.go:79-81,96-105` (`timely`, `liveDirectLocked`), `:133-177` (`Path`, `pathLocked`), `engine/registration.go:73-92`, `engine/observed.go:55-68`; the bound `LifeTicks` stands for `engine/confirm.go:17-30` (`confirmationLifetime`, which `timely` and `deadline` read at `engine/path.go:80,85`) | engine `e.mu` |
 
@@ -145,7 +145,7 @@ The sync commit is the commit the model was last reconciled with, so `git diff <
 
 Sync commit: fa924cae216b0f1d1f356d00c81e28708c009ec5
 Fork pin: v0.0.0-20261218153935-59b164f9186a (fork commit 59b164f91)
-Fingerprint: eddbf9875e2362863c3a7e3bcf8218021511375aecb21e9b82725905e06fc2d9
+Fingerprint: f2da731bacb4557bbd8d4b14deeb36cd198cc306825200037ba89fddb7461181
 
 ## Resync
 
