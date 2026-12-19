@@ -293,6 +293,11 @@ func (e *Engine) RegistrationChanged() <-chan struct{} { return e.endpointChange
 // PacketConn returns the shared packet adapter. Its lifetime ends with Close.
 func (e *Engine) PacketConn() net.PacketConn { return e.packets }
 
+// ClientPacketConn returns the engine's packet conn for a QUIC client transport.
+// quic-go delivers packets to it on the receive workers instead of reading them
+// through ReadFrom. Servers use PacketConn.
+func (e *Engine) ClientPacketConn() net.PacketConn { return subscribingConn{e.packets} }
+
 // Counters returns cumulative adapter statistics without resetting them.
 func (e *Engine) Counters() Counters { return e.packets.Counters() }
 

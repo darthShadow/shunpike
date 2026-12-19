@@ -426,7 +426,7 @@ PermitClose ==
     /\ win' = Invalidate
     /\ UNCHANGED <<now, closed, eDisco, rec, ttd, setp, todo, reb, epoch, lg, M, falseNone, vb, due>>
 
-\* Close takes applyMu (engine.go:311), so it cannot run inside SetPeers or Rebind.
+\* Close takes applyMu (engine.go:316), so it cannot run inside SetPeers or Rebind.
 EngClose ==
     /\ ~closed /\ ev < MaxEvents /\ setp = "idle" /\ reb = "idle"
     /\ closed' = TRUE /\ ev' = ev + 1

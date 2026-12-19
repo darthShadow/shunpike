@@ -49,7 +49,8 @@ type Counters struct {
 	BindSends            uint64  `json:"bind_sends"`
 	SendDatagrams        uint64  `json:"send_datagrams"`
 	MeanDatagramsPerSend float64 `json:"mean_datagrams_per_bind_send"`
-	// Receive batches and their mean include only datagrams admitted to ReadFrom.
+	// Receive batches and their mean include only datagrams admitted to ReadFrom
+	// or to a subscriber.
 	ReceiveBatches               uint64  `json:"receive_batches"`
 	MeanDatagramsPerReceiveBatch float64 `json:"mean_datagrams_per_receive_batch"`
 }
@@ -85,6 +86,23 @@ type packetConn struct {
 	writeDeadline time.Time
 	wake          chan struct{}
 	pool          sync.Pool
+
+	// subscriber, when set, takes each admitted datagram on the receive worker
+	// that read it, and ReadFrom gets none. Only a client transport sets it,
+	// through ClientPacketConn. subscribing holds the read side while a worker
+	// delivers, and a detach takes the write side to wait for those workers.
+	// subChange is closed and replaced, under mu, when the subscriber changes, so
+	// a worker parked on queue looks again.
+	subscriber  atomic.Pointer[packetSubscription]
+	subscribing sync.RWMutex
+	subChange   chan struct{}
+}
+
+// packetSubscription is the pair of callbacks a QUIC transport gives the receive
+// workers.
+type packetSubscription struct {
+	deliver func(data []byte, addr net.Addr)
+	onErr   func(error)
 }
 
 // receiveKind says which transport a bind receive function reads.
@@ -146,7 +164,7 @@ func newNamedPacketConn(b conn.Bind, fns []conn.ReceiveFunc, names []string, all
 // startPacketConn starts one receive worker per function, reading the kind
 // from kinds at the same index.
 func startPacketConn(b conn.Bind, fns []conn.ReceiveFunc, kinds []receiveKind, allow func(protocol.NodeKey) bool) *packetConn {
-	p := &packetConn{bind: b, relayedDataAllowed: allow, peers: map[key.NodePublic]conn.Endpoint{}, reverse: map[conn.Endpoint]net.Addr{}, queue: make(chan *incomingBatch), readErrors: make(chan error, 1), closed: make(chan struct{}), wake: make(chan struct{})}
+	p := &packetConn{bind: b, relayedDataAllowed: allow, peers: map[key.NodePublic]conn.Endpoint{}, reverse: map[conn.Endpoint]net.Addr{}, queue: make(chan *incomingBatch), readErrors: make(chan error, 1), closed: make(chan struct{}), wake: make(chan struct{}), subChange: make(chan struct{})}
 	p.pool.New = func() any { b := make([]byte, maxDatagram+sendHeadroom); return &b }
 	for i, fn := range fns {
 		p.workers.Add(1)
@@ -178,6 +196,7 @@ func (p *packetConn) receive(kind receiveKind, fn conn.ReceiveFunc) {
 			case p.readErrors <- err:
 			default:
 			}
+			p.forwardReadError()
 			return
 		}
 		batch.count = 0
@@ -220,15 +239,132 @@ func (p *packetConn) receive(kind receiveKind, fn conn.ReceiveFunc) {
 		if batch.count == 0 {
 			continue
 		}
+		if p.handOff(batch) {
+			next ^= 1
+		}
+	}
+}
+
+// handOff gives a filtered batch to the subscriber, or else to ReadFrom through
+// the queue. It reports whether the batch went through the queue: only then is
+// the slab held by a reader, so only then the worker moves to its other slab.
+func (p *packetConn) handOff(batch *incomingBatch) (queued bool) {
+	for {
+		if sub := p.subscriber.Load(); sub != nil {
+			if p.deliverTo(sub, batch) {
+				return false
+			}
+			continue
+		}
+		// Take the change channel, then look at the subscriber again: a subscriber
+		// that attaches after this look closes the channel taken here.
+		p.mu.Lock()
+		changed := p.subChange
+		p.mu.Unlock()
+		if p.subscriber.Load() != nil {
+			continue
+		}
 		select {
 		case p.queue <- batch:
-			next ^= 1
+			return true
+		case <-changed:
 		case <-p.closed:
 			// Drop the batch and keep receiving until the bind reports closure.
 			// magicsock's Bind.Close sends a sentinel into a one-slot DERP
 			// channel while holding its mutex, so it still needs a consumer.
+			return false
 		}
 	}
+}
+
+// deliverTo hands every datagram of the batch to sub, outside p.mu, and reports
+// false when sub was detached or replaced before it could. Each deliver call
+// copies the datagram, so the slab is free as soon as this returns.
+func (p *packetConn) deliverTo(sub *packetSubscription, batch *incomingBatch) bool {
+	p.subscribing.RLock()
+	defer p.subscribing.RUnlock()
+	if p.subscriber.Load() != sub {
+		return false
+	}
+	for i := range batch.count {
+		sub.deliver(batch.packets[i].Bytes(batch.slab), batch.addresses[i])
+	}
+	return true
+}
+
+// forwardReadError moves a stored read error to the subscriber, if there is one.
+// The worker that stores an error and the attach that stores a subscriber each
+// call it after their store, so the error reaches onErr whichever came first,
+// and the channel receive makes it reach onErr once. It runs inside the
+// subscription, like a deliver call: a detach waits for it, and an error is
+// taken from the channel only while a subscriber is attached to receive it.
+func (p *packetConn) forwardReadError() {
+	p.subscribing.RLock()
+	defer p.subscribing.RUnlock()
+	sub := p.subscriber.Load()
+	if sub == nil {
+		return
+	}
+	select {
+	case err := <-p.readErrors:
+		sub.onErr(err)
+	default:
+	}
+}
+
+// notifySubscriber gives err to the attached subscriber, if there is one, inside
+// the subscription as forwardReadError does.
+func (p *packetConn) notifySubscriber(err error) {
+	p.subscribing.RLock()
+	defer p.subscribing.RUnlock()
+	if sub := p.subscriber.Load(); sub != nil {
+		sub.onErr(err)
+	}
+}
+
+// subscribingConn is the packet conn of a QUIC client transport. Its type is the
+// opt-in: the plain packetConn has no SubscribePackets, so a server transport on
+// Engine.PacketConn keeps reading through ReadFrom.
+type subscribingConn struct{ *packetConn }
+
+// SubscribePackets attaches deliver and onErr to the receive workers. It reports
+// false when another subscriber is attached or the conn is closed. It does not
+// wait for running workers, because the caller may hold locks that a delivering
+// worker waits for. A read error stored before the attach reaches onErr from this
+// call, which is safe because onErr only queues; the hand-off takes only the read
+// side of the subscription, so it waits only behind another subscriber's detach
+// that is already running. Close also gives onErr
+// net.ErrClosed. unsubscribe detaches, then returns after every running deliver
+// and onErr call has returned; none starts after it.
+func (c subscribingConn) SubscribePackets(deliver func(data []byte, addr net.Addr), onErr func(error)) (unsubscribe func(), ok bool) {
+	p := c.packetConn
+	sub := &packetSubscription{deliver: deliver, onErr: onErr}
+	p.mu.Lock()
+	if p.isClosed.Load() || p.subscriber.Load() != nil {
+		p.mu.Unlock()
+		return nil, false
+	}
+	p.subscriber.Store(sub)
+	p.signalSubscriptionChange()
+	p.mu.Unlock()
+	p.forwardReadError()
+	return func() {
+		p.mu.Lock()
+		if p.subscriber.Load() == sub {
+			p.subscriber.Store(nil)
+			p.signalSubscriptionChange()
+		}
+		p.mu.Unlock()
+		p.subscribing.Lock() // returns once the deliver calls that began before the detach end
+		p.subscribing.Unlock()
+	}, true
+}
+
+// signalSubscriptionChange wakes the workers parked on queue so that each looks
+// at the subscriber again. The caller holds p.mu.
+func (p *packetConn) signalSubscriptionChange() {
+	close(p.subChange)
+	p.subChange = make(chan struct{})
 }
 
 // setPeers replaces both pointer-to-address attribution and outbound handles.
@@ -470,7 +606,17 @@ func (p *packetConn) sendSplit(b []byte, size int, ep conn.Endpoint) error {
 }
 func (p *packetConn) Close() error {
 	var err error
-	p.once.Do(func() { p.isClosed.Store(true); close(p.closed); err = p.bind.Close(); p.workers.Wait() })
+	p.once.Do(func() {
+		// SubscribePackets checks isClosed under mu, so a subscriber either attached
+		// before this and hears the close below, or is refused.
+		p.mu.Lock()
+		p.isClosed.Store(true)
+		close(p.closed)
+		p.mu.Unlock()
+		p.notifySubscriber(net.ErrClosed)
+		err = p.bind.Close()
+		p.workers.Wait()
+	})
 	return err
 }
 func (p *packetConn) LocalAddr() net.Addr { return Addr{} }
