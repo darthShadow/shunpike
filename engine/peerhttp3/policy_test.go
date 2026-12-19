@@ -17,7 +17,7 @@ func checkCommonPolicy(t *testing.T, c *quic.Config) {
 func TestClientPolicyMatchesMeasuredArm(t *testing.T) {
 	c := DefaultClientPolicy().QUICConfig()
 	checkCommonPolicy(t, c)
-	if !c.ACKDecimation || c.InitialStreamReceiveWindow != 4194304 || c.MaxStreamReceiveWindow != 134217728 || c.InitialConnectionReceiveWindow != 6291456 || c.MaxConnectionReceiveWindow != 201326592 {
+	if !c.ACKDecimation || !c.BlockReceiveQueue || c.InitialStreamReceiveWindow != 4194304 || c.MaxStreamReceiveWindow != 134217728 || c.InitialConnectionReceiveWindow != 6291456 || c.MaxConnectionReceiveWindow != 201326592 {
 		t.Fatalf("client ACK/windows: %+v", c)
 	}
 }
@@ -25,7 +25,7 @@ func TestClientPolicyMatchesMeasuredArm(t *testing.T) {
 func TestServerPolicy(t *testing.T) {
 	c := DefaultServerPolicy().QUICConfig()
 	checkCommonPolicy(t, c)
-	if c.ACKDecimation || c.InitialStreamReceiveWindow != 0 || c.MaxStreamReceiveWindow != 0 || c.InitialConnectionReceiveWindow != 0 || c.MaxConnectionReceiveWindow != 0 {
+	if c.ACKDecimation || c.BlockReceiveQueue || c.InitialStreamReceiveWindow != 0 || c.MaxStreamReceiveWindow != 0 || c.InitialConnectionReceiveWindow != 0 || c.MaxConnectionReceiveWindow != 0 {
 		t.Fatalf("server ACK/windows: %+v", c)
 	}
 }
