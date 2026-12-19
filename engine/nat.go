@@ -53,12 +53,7 @@ func ProbeNAT(ctx context.Context, log *slog.Logger, stunServers []string) (NATR
 		HasIPv4Address: state.HaveV4,
 		HasIPv6Address: state.HaveV6,
 	}
-	if varies, ok := result.MappingVariesByDestIP.Get(); ok {
-		report.MappingVariesByDest = TriNo
-		if varies {
-			report.MappingVariesByDest = TriYes
-		}
-	}
+	report.MappingVariesByDest = tri(result.MappingVariesByDestIP)
 	return report, ctx.Err()
 }
 
