@@ -113,7 +113,10 @@ func (t *Transport) draining() bool {
 // this transport.
 //
 // Every error it returns, and every error from the response body, is an engine
-// error: none unwraps to a quic-go or Tailscale type.
+// error: none unwraps to a quic-go or Tailscale type. A RoundTrip, body read or
+// body close that fails because the request's own context ended returns that
+// context's cause, as net/http does, so errors.Is matches
+// context.DeadlineExceeded, context.Canceled or the cause the caller set.
 //
 // Like every http.RoundTripper, it closes the request body on every path,
 // including the errors that return before a connection is tried.
@@ -166,6 +169,9 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		select {
 		case <-wait.Done():
+			if r.Context().Err() != nil {
+				return nil, context.Cause(r.Context())
+			}
 			return nil, err
 		case <-draining:
 			return nil, engine.ErrShutdown
@@ -254,7 +260,11 @@ func (t *Transport) roundTrip(r *http.Request, host string, k protocol.NodeKey, 
 	if err != nil {
 		_, dialFailed := errors.AsType[*dialError](err)
 		err = quicconn.TranslateError(err)
-		if _, marked := errors.AsType[*dialError](err); dialFailed && !marked {
+		if ctxErr := r.Context().Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			// The HTTP/3 client reports a context that ended as its Err(). The
+			// caller's cause is what net/http returns, and no retry follows.
+			err = context.Cause(r.Context())
+		} else if _, marked := errors.AsType[*dialError](err); dialFailed && !marked {
 			err = &dialError{err}
 		}
 		t.requestDone()
@@ -264,7 +274,7 @@ func (t *Transport) roundTrip(r *http.Request, host string, k protocol.NodeKey, 
 		t.requestDone()
 		return res, nil
 	}
-	res.Body = &responseBody{ReadCloser: res.Body, t: t}
+	res.Body = &responseBody{ReadCloser: res.Body, t: t, ctx: r.Context()}
 	return res, nil
 }
 
@@ -335,18 +345,32 @@ func (t *Transport) closeDrainedLocked() {
 type responseBody struct {
 	io.ReadCloser
 	t    *Transport
+	ctx  context.Context // the request's context
 	done sync.Once
 }
 
 func (b *responseBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	return n, bodyError(err)
+	return n, b.bodyError(err)
 }
 
 func (b *responseBody) Close() error {
 	err := b.ReadCloser.Close()
 	b.done.Do(b.t.requestDone)
-	return bodyError(err)
+	return b.bodyError(err)
+}
+
+// bodyError translates err as bodyError does, except that a stream this engine
+// canceled once the request's context ended is that context's cause: the HTTP/3
+// client cancels the stream when the context ends, and the caller asked for
+// that end. A reset by the peer, or a local cancel while the context is live,
+// stays a stream error.
+func (b *responseBody) bodyError(err error) error {
+	err = bodyError(err)
+	if se, ok := errors.AsType[*engine.StreamError](err); ok && !se.Remote && b.ctx.Err() != nil {
+		return context.Cause(b.ctx)
+	}
+	return err
 }
 
 // bodyError translates a body error to an engine error, leaving io.EOF as it is.

@@ -1042,3 +1042,149 @@ func TestErrorsCarryNoForkTypes(t *testing.T) {
 		})
 	}
 }
+
+// A response body whose request context ends mid-body fails with that context's
+// cause, so a caller matches its own deadline, cancel or cause with errors.Is.
+// The keep-case is TestErrorsCarryNoForkTypes: a peer's reset with the context
+// live is still an *engine.StreamError.
+func TestResponseBodyReturnsContextCause(t *testing.T) {
+	errStop := errors.New("the caller stopped the request")
+	for _, row := range []struct {
+		name string
+		// ctx returns the request's context and the act that ends it. A nil act
+		// leaves the end to the context's own deadline.
+		ctx  func(parent context.Context) (context.Context, func())
+		want error
+	}{
+		{"canceled", func(p context.Context) (context.Context, func()) {
+			ctx, cancel := context.WithCancel(p)
+			return ctx, cancel
+		}, context.Canceled},
+		{"custom cause", func(p context.Context) (context.Context, func()) {
+			ctx, cancel := context.WithCancelCause(p)
+			return ctx, func() { cancel(errStop) }
+		}, errStop},
+		{"deadline", func(p context.Context) (context.Context, func()) {
+			ctx, cancel := context.WithTimeout(p, 2*time.Second)
+			t.Cleanup(cancel)
+			return ctx, nil
+		}, context.DeadlineExceeded},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			tc, pin := testTLS(t)
+			a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+			pair(t, a, b)
+			held := newHeld()
+			startServer(t, a, held)
+			tr := transportFor(t, b, a.PublicKey(), pin)
+			ctx, end := row.ctx(t.Context())
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/held", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := tr.RoundTrip(r)
+			if err != nil {
+				t.Fatalf("RoundTrip = %v, want the response headers", err)
+			}
+			waitFor(t, held.started, "the handler sending its headers")
+			read := make(chan error, 1)
+			go func() {
+				_, err := io.ReadAll(res.Body)
+				read <- err
+			}()
+			if end != nil {
+				end()
+			}
+			var got error
+			select {
+			case got = <-read:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the body read did not end within 10s of its request context ending")
+			}
+			if !errors.Is(got, row.want) {
+				t.Errorf("body read error = %v (%T), want one matching %v", got, got, row.want)
+			}
+			if _, ok := errors.AsType[*engine.StreamError](got); ok {
+				t.Errorf("body read error = %v, want the context's cause, not a stream error", got)
+			}
+			if cerr := res.Body.Close(); cerr != nil && !errors.Is(cerr, row.want) {
+				t.Errorf("body close error = %v (%T), want nil or one matching %v", cerr, cerr, row.want)
+			}
+		})
+	}
+}
+
+// A request whose context ends before the response headers arrive fails
+// RoundTrip with that context's cause, not only its Err().
+func TestRoundTripReturnsContextCause(t *testing.T) {
+	errStop := errors.New("the caller stopped the request")
+	for _, row := range []struct {
+		name string
+		// ctx returns the request's context and the act that ends it. A nil act
+		// leaves the end to the context's own deadline.
+		ctx  func(parent context.Context) (context.Context, func())
+		want error
+	}{
+		{"canceled", func(p context.Context) (context.Context, func()) {
+			ctx, cancel := context.WithCancel(p)
+			return ctx, cancel
+		}, context.Canceled},
+		{"custom cause", func(p context.Context) (context.Context, func()) {
+			ctx, cancel := context.WithCancelCause(p)
+			return ctx, func() { cancel(errStop) }
+		}, errStop},
+		{"deadline", func(p context.Context) (context.Context, func()) {
+			ctx, cancel := context.WithTimeout(p, 2*time.Second)
+			t.Cleanup(cancel)
+			return ctx, nil
+		}, context.DeadlineExceeded},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			tc, pin := testTLS(t)
+			a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+			pair(t, a, b)
+			started := make(chan struct{})
+			var once sync.Once
+			// The handler reads the request and holds its headers back.
+			startServer(t, a, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				once.Do(func() { close(started) })
+				<-r.Context().Done()
+			}))
+			tr := transportFor(t, b, a.PublicKey(), pin)
+			ctx, end := row.ctx(t.Context())
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/held", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				res *http.Response
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				res, err := tr.RoundTrip(r)
+				done <- result{res, err}
+			}()
+			waitFor(t, started, "the handler receiving the request")
+			if end != nil {
+				end()
+			}
+			var got result
+			select {
+			case got = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("RoundTrip did not return within 10s of its request context ending")
+			}
+			if got.res != nil {
+				_ = got.res.Body.Close()
+				t.Fatalf("RoundTrip = status %d, want an error", got.res.StatusCode)
+			}
+			if !errors.Is(got.err, row.want) {
+				t.Errorf("RoundTrip error = %v (%T), want one matching %v", got.err, got.err, row.want)
+			}
+			if bad := forkTypesIn(got.err); len(bad) > 0 {
+				t.Errorf("RoundTrip error %v holds fork types %v", got.err, bad)
+			}
+		})
+	}
+}

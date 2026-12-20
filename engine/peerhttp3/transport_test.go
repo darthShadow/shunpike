@@ -99,6 +99,37 @@ func TestTransportSamePinKeepsPool(t *testing.T) {
 	}
 }
 
+// A caller that ends while the retry waits for a new identity gets its own
+// cause, as the doc of RoundTrip says, not the dial error of the first attempt.
+func TestTransportRetryWaitReturnsContextCause(t *testing.T) {
+	k := protocol.NodeKey{1}
+	pin := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
+	var dials atomic.Int32
+	tr := cachedFailure(t, k, pin, &dials)
+	errStop := errors.New("test: the caller is done")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	resolves := 0
+	tr.Resolve = func(string) (protocol.NodeKey, string, bool) {
+		resolves++
+		if resolves == 3 {
+			cancel(errStop)
+		}
+		return k, strings.Clone(pin), true
+	}
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := tr.RoundTrip(r)
+	if res != nil || !errors.Is(err, errStop) {
+		t.Fatalf("RoundTrip returned %v/%v, want the caller's cause %v", res, err, errStop)
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("dials=%d, want 1", dials.Load())
+	}
+}
+
 func TestTransportRetriesOnlyChangedIdentity(t *testing.T) {
 	for _, row := range []struct {
 		name, method, change string
