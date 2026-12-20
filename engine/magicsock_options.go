@@ -5,7 +5,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"tailscale.com/types/key"
 	"tailscale.com/wgengine/magicsock"
 
@@ -17,7 +16,23 @@ func (e *Engine) relayedDataAllowed(k protocol.NodeKey) bool {
 }
 
 func (e *Engine) configurePolicy(o *magicsock.Options) {
-	o.RelayedDataAllowed = func(k key.NodePublic) bool { return e.relayedDataAllowed(nodeKey(k)) }
+	o.RelayedDataAllowed = func(k key.NodePublic) bool {
+		if e.relayedDataAllowed(nodeKey(k)) {
+			return true
+		}
+		// A refused send is a relay refusal for the peer's link. noteRelayRefusal
+		// takes only e.mu, after magicsock's locks, and never calls magicsock.
+		e.noteRelayRefusal(k)
+		return false
+	}
+	// magicsock calls this once for each data packet it queues to a relay,
+	// possibly under its own locks. packetsPtr is set before the network comes
+	// up; the check covers an engine that has no adapter.
+	o.RelayedDataSent = func(k key.NodePublic) {
+		if p := e.packetsPtr.Load(); p != nil {
+			p.recordRelayedSent(k)
+		}
+	}
 	o.QUICDontFragment = dontFragmentControl
 	o.DirectPathRecovery = true
 	o.DirectPathFunc = func(k key.NodePublic, p magicsock.DirectPath) {
@@ -81,15 +96,10 @@ func (e *Engine) directPathPublished(k key.NodePublic, p magicsock.DirectPath) i
 	}
 	// A new or switched direct path: probe at once instead of at the next tick.
 	e.mu.RLock()
-	var cs []*quic.Conn
-	for c, peer := range e.connections {
-		if peer == k {
-			cs = append(cs, c)
-		}
-	}
+	cs := e.peerConnsLocked(k)
 	e.mu.RUnlock()
 	for _, c := range cs {
-		c.ProbeNow()
+		c.probeNow()
 	}
 	return len(cs)
 }
@@ -97,9 +107,7 @@ func (e *Engine) directPathPublished(k key.NodePublic, p magicsock.DirectPath) i
 func (e *Engine) clearDirectPath(k key.NodePublic) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, ok := e.paths[k]; ok {
-		delete(e.paths, k)
-		e.notifyRegistration()
+	if e.writePathLocked(k, pathRemove, directPath{}, causeClear) {
 		signal(e.leaseChanged)
 	}
 }
@@ -112,7 +120,7 @@ func (e *Engine) holdDirectPath(k key.NodePublic, p magicsock.DirectPath) {
 		return
 	}
 	r.validUntil = p.ValidUntil
-	e.paths[k] = r
+	e.writePathLocked(k, pathHold, r, causeNone)
 	signal(e.leaseChanged)
 }
 
@@ -129,17 +137,14 @@ func (e *Engine) storeDirectPath(k key.NodePublic, p magicsock.DirectPath) bool 
 	if n := e.peers[k]; !n.Valid() || n.DiscoKey() != p.Disco {
 		return false
 	}
-	prev, live := e.liveDirectLocked(k)
-	e.paths[k] = directPath{addr: p.Addr, disco: p.Disco, validUntil: p.ValidUntil, pushedAt: now, lastPong: now}
+	// The write advances the epoch, and wakes registration, when the record is
+	// new, differs from the live one, or revives one that lapsed: a lapse already
+	// told registration it was gone.
+	e.writePathLocked(k, pathStore, directPath{addr: p.Addr, disco: p.Disco, validUntil: p.ValidUntil, pushedAt: now, lastPong: now}, causeNone)
 	// Stamp at the first direct push, independently of Path readers.
 	if d := e.discovery[k]; d.direct.IsZero() && !d.first.IsZero() {
 		d.direct = now
 		e.discovery[k] = d
-	}
-	// Registration changes when the record is new, differs from the live one, or
-	// revives one that lapsed: a lapse already told registration it was gone.
-	if !live || prev.addr != p.Addr || prev.disco != p.Disco {
-		e.notifyRegistration()
 	}
 	signal(e.leaseChanged) // the expiry loop's next deadline moved
 	return true

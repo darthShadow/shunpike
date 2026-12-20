@@ -457,7 +457,7 @@ func TestRecoveryProbesTrackedConnections(t *testing.T) {
 	}
 	peer := keys[0]
 	disco := e.peers[peer].DiscoKey()
-	e.connections = map[*quic.Conn]key.NodePublic{new(quic.Conn): peer, new(quic.Conn): peer, new(quic.Conn): key.NewNode().Public()}
+	e.peerConns = map[key.NodePublic]map[ConnID]*Conn{peer: {1: {raw: new(quic.Conn)}, 2: {raw: new(quic.Conn)}}, key.NewNode().Public(): {3: {raw: new(quic.Conn)}}}
 	var lines []string
 	opts.Logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
 	addr := netip.MustParseAddrPort("192.0.2.1:41641")

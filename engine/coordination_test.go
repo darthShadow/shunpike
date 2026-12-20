@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"net/netip"
@@ -93,41 +94,74 @@ func sameEndpoints(a, b []netip.AddrPort) bool {
 // callMeMaybeBound is the time from a call-me-maybe send to its handling.
 const callMeMaybeBound = 400 * time.Millisecond
 
-// flowBetween sends a small packet each way every 20 ms until ctx ends and
-// reads what arrives, so both engines count their peer's path as in use. It
-// returns how many packets a and b have received; a caller that needs the path
-// in use waits for both to be above zero.
-func flowBetween(ctx context.Context, a, b *engine.Engine) (receivedByA, receivedByB *atomic.Int64) {
-	receivedByA, receivedByB = new(atomic.Int64), new(atomic.Int64)
-	for _, p := range []struct {
-		self, peer *engine.Engine
-		received   *atomic.Int64
-	}{{a, b, receivedByA}, {b, a, receivedByB}} {
-		self, peer, received := p.self, p.peer, p.received
-		go func() {
-			tick := time.NewTicker(20 * time.Millisecond)
-			defer tick.Stop()
-			payload := make([]byte, 200)
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-tick.C:
-					_, _ = self.PacketConn().WriteTo(payload, engine.Addr{Key: peer.PublicKey()})
-				}
+// flowProto is the protocol flowBetween registers on the serving engine.
+var flowProto = engine.Protocol{Name: "test-flow/1", CloseCode: 0x1}
+
+// datagramPolicy turns datagrams on in p and lets a connection sit through a
+// path outage: the lab's longest wait for a path to recover is 15 s, past the
+// default idle timeout.
+func datagramPolicy(p engine.Policy) engine.Policy {
+	p.Datagrams = true
+	p.IdleTimeout = time.Minute
+	return p
+}
+
+// hostServing makes a host accept connections, with tc as its certificate and
+// p as the policy of every connection it accepts.
+func hostServing(tc *tls.Config, p engine.Policy) func(*engine.Config) {
+	return func(c *engine.Config) { c.Serve = &engine.ServeConfig{TLS: tc, Policy: p} }
+}
+
+// exchangeDatagrams sends a small datagram on c every 20 ms and counts each one
+// that arrives, until c ends. It closes c when ctx ends.
+func exchangeDatagrams(ctx context.Context, c *engine.Conn, received *atomic.Int64) {
+	go func() {
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		payload := make([]byte, 200)
+		for {
+			select {
+			case <-c.Context().Done():
+				return
+			case <-ctx.Done():
+				_ = c.Close(flowProto.CloseCode, "flow ended")
+				return
+			case <-tick.C:
+				_ = c.SendDatagram(payload)
 			}
-		}()
-		go func() {
-			buf := make([]byte, 1500)
-			for ctx.Err() == nil {
-				_ = self.PacketConn().SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-				if n, _, err := self.PacketConn().ReadFrom(buf); err == nil && n > 0 {
-					received.Add(1)
-				}
-			}
-		}()
+		}
+	}()
+	for {
+		if _, err := c.ReceiveDatagram(c.Context()); err != nil {
+			return
+		}
+		received.Add(1)
 	}
-	return receivedByA, receivedByB
+}
+
+// flowBetween opens a connection from dialer to server, which must serve
+// datagramPolicy connections and whose certificate has the base64 SHA-256
+// digest pin, and sends a small datagram each way every 20 ms until ctx ends,
+// reading what arrives, so both engines count their peer's path as in use. It
+// returns how many datagrams dialer and server have received; a caller that
+// needs the path in use waits for both to be above zero.
+func flowBetween(t *testing.T, ctx context.Context, dialer, server *engine.Engine, pin string) (receivedByDialer, receivedByServer *atomic.Int64) {
+	t.Helper()
+	receivedByDialer, receivedByServer = new(atomic.Int64), new(atomic.Int64)
+	unregister, err := server.Handle(flowProto, func(c *engine.Conn) { exchangeDatagrams(ctx, c, receivedByServer) })
+	if err != nil {
+		t.Fatal("registering the flow protocol:", err)
+	}
+	context.AfterFunc(ctx, unregister)
+	c, err := dialer.Dial(ctx, server.PublicKey(), engine.DialConfig{Protocol: flowProto, Pin: pin, Policy: datagramPolicy(engine.DefaultDialPolicy())})
+	if err != nil {
+		t.Fatal("dialing the flow protocol:", err)
+	}
+	if !c.Stats().Datagrams {
+		t.Fatal("the flow connection did not negotiate datagrams")
+	}
+	go exchangeDatagrams(ctx, c, receivedByDialer)
+	return receivedByDialer, receivedByServer
 }
 
 // callMeMaybeLag moves mover to a new UDP port and returns the time from the
@@ -174,9 +208,13 @@ func TestEndToEndSequence(t *testing.T) {
 	defer cancel()
 	l := newLab(t, ctx, false)
 	hostKey := engine.NodePrivateFromBytes(key.NewNode().Raw32())
+	// The host serves the flow protocol of step 7 under one certificate across its
+	// restarts.
+	serverTLS, serverPin := servingTLS(t)
+	serve := hostServing(serverTLS, datagramPolicy(engine.DefaultAcceptPolicy()))
 
 	// Step 1: enroll, register, netmap, signal connect, direct discovery.
-	h := l.startHost(t, hostKey)
+	h := l.startHost(t, hostKey, serve)
 	priv, cred := l.newCredential(t, "phone")
 	pongAt := make(chan time.Time, 1)
 	go func() {
@@ -219,7 +257,7 @@ func TestEndToEndSequence(t *testing.T) {
 	// Step 3: the host restarts with the same store; its new disco key reaches the netmap.
 	oldDisco := h.e.DiscoKey()
 	h.stop()
-	h = l.startHost(t, hostKey)
+	h = l.startHost(t, hostKey, serve)
 	if h.e.DiscoKey() == oldDisco {
 		t.Fatal("restarted host kept its disco key")
 	}
@@ -234,7 +272,7 @@ func TestEndToEndSequence(t *testing.T) {
 	refused := l.unauthorized()
 	l.reset()
 	h.stop()
-	h = l.startHost(t, hostKey)
+	h = l.startHost(t, hostKey, serve)
 	waitFor(t, "401 and peer expiry", 15*time.Second, func() bool {
 		return l.unauthorized() > refused && !d.e.IsPeer(h.e.PublicKey())
 	})
@@ -276,7 +314,7 @@ func TestEndToEndSequence(t *testing.T) {
 	})
 	flowCtx, stopFlow := context.WithCancel(ctx)
 	defer stopFlow()
-	byDevice, byHost := flowBetween(flowCtx, d.e, h.e)
+	byDevice, byHost := flowBetween(t, flowCtx, d.e, h.e, serverPin)
 	// An engine announces new endpoints only to peers it has sent to lately, so
 	// each side must have sent and been heard before either changes its port.
 	waitFor(t, "media observed in each direction", 10*time.Second, func() bool { return byDevice.Load() > 0 && byHost.Load() > 0 })

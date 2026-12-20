@@ -22,7 +22,6 @@ import (
 	"github.com/darthShadow/shunpike/device/internal/warm"
 	"github.com/darthShadow/shunpike/engine"
 	"github.com/darthShadow/shunpike/engine/coordclient"
-	"github.com/darthShadow/shunpike/engine/peerhttp3"
 )
 
 // The tests share process-wide platform state, so none of them runs in parallel.
@@ -48,7 +47,7 @@ type fakeSession struct {
 	coordOpts  []coordclient.Options
 	coordErr   error
 	netChanges int
-	policies   []peerhttp3.Policy
+	policies   []engine.Policy
 	idle       int
 	rebinds    int
 	closed     bool
@@ -141,7 +140,7 @@ func (s *fakeSession) denyLocalNetwork() { s.mu.Lock(); s.localDenied = true; s.
 func (s *fakeSession) RoundTripper() http.RoundTripper {
 	return roundTripFunc(func(req *http.Request) (*http.Response, error) { return s.r.upstream(s.id, req) })
 }
-func (s *fakeSession) SetPolicy(p peerhttp3.Policy) error {
+func (s *fakeSession) SetPolicy(p engine.Policy) error {
 	s.mu.Lock()
 	s.policies = append(s.policies, p)
 	s.mu.Unlock()

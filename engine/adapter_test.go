@@ -1,9 +1,8 @@
 package engine
 
 import (
-	"errors"
+	"context"
 	"net"
-	"os"
 	"testing"
 	"time"
 
@@ -28,17 +27,22 @@ func TestPacketConnDropsUnknownSource(t *testing.T) {
 		return 0, net.ErrClosed
 	}}, nil)
 	defer func() { _ = p.Close() }()
+	var c collector
+	subscribeTo(t, p, c.deliver, noErr)
 	select {
 	case <-processed:
 	case <-time.After(time.Second):
-		t.Fatal("unknown source was queued instead of dropped")
+		t.Fatal("unknown source was not dropped")
 	}
-	if c := p.Counters(); c.UnknownSourceDrops != 1 {
-		t.Fatalf("UnknownSourceDrops=%d, want 1", c.UnknownSourceDrops)
+	counts := p.Counters()
+	if counts.UnknownSourceDrops != 1 {
+		t.Fatalf("UnknownSourceDrops=%d, want 1", counts.UnknownSourceDrops)
 	}
-	_ = p.SetReadDeadline(time.Now().Add(-time.Second))
-	if _, _, err := p.ReadFrom(make([]byte, 64)); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("read=%v, want deadline", err)
+	if got := c.take(); len(got) != 0 {
+		t.Fatalf("subscriber got %q from an unknown source", got)
+	}
+	if counts.NoEndpointDrops != 0 || counts.ReceiveBatches != 0 {
+		t.Fatalf("counters=%+v: a datagram dropped for its source is neither a delivered batch nor a no-endpoint drop", counts)
 	}
 }
 
@@ -64,14 +68,14 @@ func TestReceiveFunctionOrder(t *testing.T) {
 			p := newPacketConn(b, fns, func(protocol.NodeKey) bool { return true })
 			defer func() { _ = p.Close() }()
 			p.setPeers(map[key.NodePublic]conn.Endpoint{k: ep})
+			var c collector
+			subscribeTo(t, p, c.deliver, noErr)
 			close(ready)
-			_ = p.SetReadDeadline(time.Now().Add(time.Second))
-			if _, _, err := p.ReadFrom(make([]byte, 64)); err != nil {
-				t.Fatal(err)
-			}
-			c := p.Counters()
-			counts := []uint64{c.UDP4, c.UDP6, c.Relayed}
-			for i, n := range counts {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			poll(t, ctx, func() bool { return p.Counters().ReceiveBatches == 1 })
+			counts := p.Counters()
+			for i, n := range []uint64{counts.UDP4, counts.UDP6, counts.Relayed} {
 				want := uint64(0)
 				if i == kind {
 					want = 1

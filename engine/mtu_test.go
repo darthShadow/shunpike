@@ -23,16 +23,18 @@ func TestAdapterPacketLimit(t *testing.T) {
 	a, b, _ := engines(t)
 	// 1500 - IPv6(40) - UDP(8). Direct magicsock strips its 8-byte headroom.
 	payload := bytes.Repeat([]byte{0x40}, 1452)
+	delivered, unsubscribe := collectPackets(t, b.packets)
+	defer unsubscribe()
 	if n, err := a.packets.WriteTo(payload, Addr{Key: b.PublicKey()}); err != nil || n != len(payload) {
 		t.Fatalf("limit write=%d, %v; want %d, nil", n, err, len(payload))
 	}
-	if err := b.PacketConn().SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	got := make([]byte, 1500)
-	n, _, err := b.PacketConn().ReadFrom(got)
-	if err != nil || !bytes.Equal(got[:n], payload) {
-		t.Fatalf("limit packet intact=%t, length=%d, err=%v", bytes.Equal(got[:n], payload), n, err)
+	select {
+	case got := <-delivered:
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("limit packet intact=false, length=%d", len(got))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("limit packet was not delivered within 1s")
 	}
 	if n, err := a.packets.WriteTo(append(payload, 0), Addr{Key: b.PublicKey()}); n != 0 || !errors.Is(err, syscall.EMSGSIZE) {
 		t.Fatalf("oversize write=%d, %v; want 0, EMSGSIZE", n, err)
@@ -161,7 +163,7 @@ func testQUICConfig(client bool) *quic.Config {
 }
 func testRoundTripper(t *testing.T, client, server *Engine) *http3.Transport {
 	t.Helper()
-	tr := &quic.Transport{Conn: client.PacketConn()}
+	tr := &quic.Transport{Conn: client.packets}
 	t.Cleanup(func() { _ = tr.Close() })
 	return &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, QUICConfig: testQUICConfig(true), Dial: func(ctx context.Context, _ string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 		return tr.Dial(ctx, Addr{Key: server.PublicKey()}, tc, qc)

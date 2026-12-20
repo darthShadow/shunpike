@@ -9,7 +9,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -53,8 +52,8 @@ func hostTLS(t *testing.T) (*tls.Config, string) {
 // TestKnobChangeKeepsOneEngineAndBothReadsFinish runs a real host engine, a
 // real coordination server and the real launch path. A read is held open, a
 // host knob changes, and a second route opens: both finish on the one engine
-// generation. A second QUIC reader on the packet connection would steal the
-// first one's packets and break the held read.
+// generation. A knob change that replaced the engine would close the
+// connection the held read runs on and break it.
 func TestKnobChangeKeepsOneEngineAndBothReadsFinish(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
@@ -81,8 +80,10 @@ func TestKnobChangeKeepsOneEngineAndBothReadsFinish(t *testing.T) {
 	// The host engine, fed the directory's devices as an embedding server does.
 	hostPriv := engine.NodePrivateFromBytes(key.NewNode().Raw32())
 	ready := make(chan struct{})
+	tc, pin := hostTLS(t)
 	hostEng, err := engine.New(ctx, engine.Config{
 		PrivateKey: hostPriv, StaticNetwork: true, STUNServers: []string{stunAddr.String()},
+		Serve: &engine.ServeConfig{TLS: tc, Policy: engine.DefaultAcceptPolicy()},
 		Signaling: &engine.Signaling{Dial: func(c context.Context, _ string) (net.Conn, error) {
 			select {
 			case <-ready:
@@ -147,16 +148,11 @@ func TestKnobChangeKeepsOneEngineAndBothReadsFinish(t *testing.T) {
 		_, _ = io.WriteString(w, "-second")
 	})
 	mux.HandleFunc("/quick", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "quick") })
-	tc, pin := hostTLS(t)
-	h3 := peerhttp3.NewServer(hostEng, tc, peerhttp3.DefaultServerPolicy(), mux)
-	served := make(chan error, 1)
-	go func() { served <- h3.Serve(hostEng.PacketConn()) }()
-	t.Cleanup(func() {
-		_ = h3.Close()
-		if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			t.Error(err)
-		}
-	})
+	h3, err := peerhttp3.NewServer(hostEng, peerhttp3.H3(), mux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h3.Close() })
 
 	// The device: the real launch path on a fixed network.
 	pool := x509.NewCertPool()

@@ -121,15 +121,20 @@ fi
 cfg=$mode
 [ -f "$model/$cfg" ] || fault "no configuration $model/$cfg"
 
-sync=$(sed -n 's/^Sync commit: \([0-9a-f]\{7,40\}\).*/\1/p' "$readme" | head -n 1)
 want=$(sed -n 's/^Fingerprint: \([0-9a-f]\{64\}\)$/\1/p' "$readme" | head -n 1)
-[ -n "$sync" ] || fault "$readme has no 'Sync commit: <sha>' line"
 [ -n "$want" ] || fault "$readme has no 'Fingerprint: <64 hex digits>' line"
 if [ "$got" != "$want" ]; then
-	echo "formal staleness: covered files changed since sync commit $sync (expected $want, got $got); review diff, update model, run red-check, and update README.md" >&2
+	cat >&2 <<-EOF
+		formal staleness: the covered files changed since the fingerprint recorded in $readme
+		  expected: $want
+		  actual:   $got
+		The commit that recorded the expected fingerprint (the last resync):
+		  git log -1 -S'Fingerprint: $want' -- ':(top)formal/path_publication/README.md'
+		Review the diff of the covered files since that commit, update the model, run the red runs, and update README.md.
+	EOF
 	exit 3
 fi
-echo "formal fingerprint matches sync commit $sync: $got"
+echo "formal fingerprint matches: $got"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

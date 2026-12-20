@@ -87,16 +87,16 @@ func run(ctx context.Context, o options) error {
 	if (o.role != "server" && o.role != "client") || (o.mode != "throughput" && o.mode != "range") || o.port > 65535 || o.timeout <= 0 || o.duration < 0 || o.warmup < 0 || o.waitDirect < 0 || o.bytes <= 0 || o.warmupBytes < 0 {
 		return errors.New("invalid role, mode, port, duration or byte count")
 	}
-	p := peerhttp3.DefaultClientPolicy()
+	p := engine.DefaultDialPolicy()
 	if o.role == "server" {
-		p = peerhttp3.DefaultServerPolicy()
+		p = engine.DefaultAcceptPolicy()
 	} else {
 		p.MaxStreamReceiveWindow = o.window
 		if o.window == 0 {
 			p.InitialStreamReceiveWindow = 0
 		}
 	}
-	p.Loss = peerhttp3.LossProfile(o.loss)
+	p.Loss = engine.LossProfile(o.loss)
 	if err := p.Validate(); err != nil {
 		return err
 	}
@@ -112,23 +112,39 @@ func run(ctx context.Context, o options) error {
 		}
 		copy(scalar[:], b)
 	}
-	e, err := engine.New(ctx, engine.Config{PrivateKey: engine.NodePrivateFromBytes(scalar), Port: uint16(o.port), GSO: o.gso, StaticNetwork: true})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = e.Close() }()
-	var tc *tls.Config
+	cfg := engine.Config{PrivateKey: engine.NodePrivateFromBytes(scalar), Port: uint16(o.port), GSO: o.gso, StaticNetwork: true}
 	var pin string
 	if o.role == "server" {
+		var tc *tls.Config
+		var err error
 		tc, pin, err = serverIdentity()
 		if err != nil {
 			return err
 		}
+		cfg.Serve = &engine.ServeConfig{TLS: tc, Policy: p}
+	}
+	e, err := engine.New(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = e.Close() }()
+	if o.role == "server" {
 		if o.pinFile != "" {
 			if err := os.WriteFile(o.pinFile, []byte(pin+"\n"), 0600); err != nil {
 				return err
 			}
 		}
+		h, err := handlers(o.media)
+		if err != nil {
+			return err
+		}
+		// The protocol is registered before the peer's lease exists, so no
+		// admitted connection can find it missing.
+		s, err := peerhttp3.NewServer(e, peerhttp3.H3(), h)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = s.Close() }()
 	}
 	ep := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), e.LocalPort())
 	if o.advertise != "" {
@@ -167,18 +183,10 @@ func run(ctx context.Context, o options) error {
 		return err
 	}
 	if o.role == "server" {
-		h, err := handlers(o.media)
-		if err != nil {
-			return err
-		}
-		s := peerhttp3.NewServer(e, tc, p, h)
-		done := context.AfterFunc(ctx, func() { _ = s.Close() })
-		defer done()
-		err = s.Serve(e.PacketConn())
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
+		// The server runs until interrupted; the deferred Close ends the
+		// requests in flight, then the engine closes.
+		<-ctx.Done()
+		return nil
 	}
 	if o.pin != "" {
 		peer.Pin = o.pin

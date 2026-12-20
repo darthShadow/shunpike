@@ -4,11 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/netip"
@@ -28,7 +26,7 @@ import (
 
 func TestTransportRefusesUnresolvedHost(t *testing.T) {
 	// No engine exists: resolving an unknown host must fail before socket use.
-	tr := &Transport{Policy: DefaultClientPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{}, "", false }}
+	tr := &Transport{Policy: engine.DefaultDialPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{}, "", false }}
 	t.Cleanup(func() {
 		if err := tr.Close(); err != nil {
 			t.Error(err)
@@ -42,19 +40,6 @@ func TestTransportRefusesUnresolvedHost(t *testing.T) {
 		t.Fatalf("unresolved request = %v, %v", res, err)
 	}
 }
-
-// No UDP socket exists even when an incorrect cache comparison reaches Dial.
-type failedPacketConn struct{}
-
-func (failedPacketConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, net.ErrClosed }
-func (failedPacketConn) WriteTo([]byte, net.Addr) (int, error)  { return 0, net.ErrClosed }
-func (failedPacketConn) Close() error                           { return nil }
-func (failedPacketConn) LocalAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
-}
-func (failedPacketConn) SetDeadline(time.Time) error      { return nil }
-func (failedPacketConn) SetReadDeadline(time.Time) error  { return nil }
-func (failedPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
 func failedHTTP3(t *testing.T, dials *atomic.Int32) *http3.Transport {
 	t.Helper()
@@ -72,15 +57,12 @@ func failedHTTP3(t *testing.T, dials *atomic.Int32) *http3.Transport {
 
 func cachedFailure(t *testing.T, k protocol.NodeKey, pin string, dials *atomic.Int32) *Transport {
 	t.Helper()
-	udp := &quic.Transport{Conn: failedPacketConn{}}
-	t.Cleanup(func() {
-		if err := udp.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	return &Transport{Engine: &engine.Engine{}, Policy: DefaultClientPolicy(), udp: udp, hosts: map[string]*hostTransport{
+	tr := &Transport{Engine: &engine.Engine{}, Policy: engine.DefaultDialPolicy(), hosts: map[string]*hostTransport{
 		"peer.invalid": {key: k, pin: pin, http: failedHTTP3(t, dials)},
 	}}
+	// Each host transport closes in its own cleanup; this ends the drain watcher.
+	t.Cleanup(func() { _ = tr.Close() })
+	return tr
 }
 
 func TestTransportSamePinKeepsPool(t *testing.T) {
@@ -176,7 +158,7 @@ func TestTransportMalformedPinBeforePackets(t *testing.T) {
 	for _, pin := range []string{"!", "", "YQ=="} {
 		t.Run(pin, func(t *testing.T) {
 			// No engine: malformed pins must fail before adapter access.
-			tr := &Transport{Policy: DefaultClientPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{1}, pin, true }}
+			tr := &Transport{Policy: engine.DefaultDialPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{1}, pin, true }}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
@@ -184,44 +166,16 @@ func TestTransportMalformedPinBeforePackets(t *testing.T) {
 				t.Fatal(err)
 			}
 			res, err := tr.RoundTrip(r)
-			if err == nil || !strings.Contains(err.Error(), "pin") || res != nil || tr.udp != nil {
-				t.Fatalf("malformed pin result=%v/%v, transport initialized=%v", res, err, tr.udp != nil)
+			if err == nil || !strings.Contains(err.Error(), "pin") || res != nil || tr.hosts != nil {
+				t.Fatalf("malformed pin result=%v/%v, transport initialized=%v", res, err, tr.hosts != nil)
 			}
 		})
 	}
 }
 
-func TestPinnedTLSValidation(t *testing.T) {
-	cert := &x509.Certificate{RawSubjectPublicKeyInfo: []byte("trusted public key")}
-	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-	good := base64.StdEncoding.EncodeToString(sum[:])
-	for _, row := range []struct {
-		name, pin string
-		certs     []*x509.Certificate
-		valid     bool
-	}{
-		{"matching", good, []*x509.Certificate{cert}, true},
-		{"mismatch", base64.StdEncoding.EncodeToString(make([]byte, sha256.Size)), []*x509.Certificate{cert}, false},
-		{"malformed", "!", []*x509.Certificate{cert}, false},
-		{"trailing_garbage", good + "!!!!", []*x509.Certificate{cert}, false},
-		{"short", "YQ==", []*x509.Certificate{cert}, false},
-		{"absent_certificate", good, nil, false},
-	} {
-		t.Run(row.name, func(t *testing.T) {
-			c := PinnedTLS(row.pin)
-			if c.MinVersion != tls.VersionTLS13 || c.VerifyConnection == nil {
-				t.Fatalf("TLS config = %+v", c)
-			}
-			if err := c.VerifyConnection(tls.ConnectionState{PeerCertificates: row.certs}); (err == nil) != row.valid {
-				t.Fatalf("VerifyConnection() = %v, valid=%v", err, row.valid)
-			}
-		})
-	}
-}
-
-func TestPeerFromContextWithoutConnection(t *testing.T) {
-	if k, ok := PeerFromContext(context.Background()); ok || !k.IsZero() {
-		t.Fatalf("peer = %v/%v, want absent", k, ok)
+func TestConnFromContextWithoutConnection(t *testing.T) {
+	if c, ok := ConnFromContext(context.Background()); ok || c != nil {
+		t.Fatalf("connection = %v/%v, want absent", c, ok)
 	}
 }
 
@@ -263,10 +217,10 @@ func pairClient(t *testing.T, client *engine.Engine, hosts ...*engine.Engine) {
 // one, the held request finishes on its old connection, and one QUIC transport
 // serves them all.
 func TestSetPolicyAppliesAtTheNextDial(t *testing.T) {
-	client := testEngine(t, privateKey(t), 0)
-	hostA, hostB := testEngine(t, privateKey(t), 0), testEngine(t, privateKey(t), 0)
-	pairClient(t, client, hostA, hostB)
 	tc, pin := testTLS(t)
+	client := testEngine(t, privateKey(t), 0, nil)
+	hostA, hostB := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, tc)
+	pairClient(t, client, hostA, hostB)
 	release, started := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	releaseHeld := func() { releaseOnce.Do(func() { close(release) }) }
@@ -285,11 +239,11 @@ func TestSetPolicyAppliesAtTheNextDial(t *testing.T) {
 		case <-r.Context().Done():
 		}
 	})
-	startServer(t, hostA, NewServer(hostA, tc, DefaultServerPolicy(), handlerA))
-	startServer(t, hostB, NewServer(hostB, tc, DefaultServerPolicy(), rangeHandler()))
+	startServer(t, hostA, handlerA)
+	startServer(t, hostB, rangeHandler())
 
 	keys := map[string]protocol.NodeKey{"a.invalid": hostA.PublicKey(), "b.invalid": hostB.PublicKey()}
-	tr := &Transport{Engine: client, Policy: DefaultClientPolicy(), Resolve: func(host string) (protocol.NodeKey, string, bool) {
+	tr := &Transport{Engine: client, Policy: engine.DefaultDialPolicy(), Resolve: func(host string) (protocol.NodeKey, string, bool) {
 		k, ok := keys[host]
 		return k, pin, ok
 	}}
@@ -348,14 +302,11 @@ func TestSetPolicyAppliesAtTheNextDial(t *testing.T) {
 
 	held := get("https://a.invalid/held")
 	<-started
-	tr.mu.Lock()
-	udp := tr.udp
-	tr.mu.Unlock()
 
-	if err := tr.SetPolicy(Policy{}); err == nil {
+	if err := tr.SetPolicy(engine.Policy{}); err == nil {
 		t.Fatal("SetPolicy accepted a policy with no loss profile")
 	}
-	flipped := DefaultClientPolicy()
+	flipped := engine.DefaultDialPolicy()
 	flipped.ACKDecimation = false
 	if err := tr.SetPolicy(flipped); err != nil {
 		t.Fatal(err)
@@ -389,11 +340,6 @@ func TestSetPolicyAppliesAtTheNextDial(t *testing.T) {
 			t.Errorf("dials to %s = %v, want %v (ACKDecimation of each, in order)", host, got, w)
 		}
 	}
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	if tr.udp != udp {
-		t.Error("the QUIC transport was replaced, want one for the Transport's life")
-	}
 }
 
 // trackedBody records whether the request body was closed.
@@ -415,18 +361,27 @@ func TestTransportClosesRequestBodyOnEarlyErrors(t *testing.T) {
 		url  string
 		tr   func() *Transport
 	}{
-		{"not https", "http://peer.invalid/up", func() *Transport { return &Transport{Policy: DefaultClientPolicy(), Resolve: resolved} }},
-		{"invalid policy", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: Policy{Loss: "bogus"}, Resolve: resolved} }},
-		{"no resolver", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: DefaultClientPolicy()} }},
+		{"not https", "http://peer.invalid/up", func() *Transport { return &Transport{Policy: engine.DefaultDialPolicy(), Resolve: resolved} }},
+		{"invalid policy", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: engine.Policy{Loss: "bogus"}, Resolve: resolved} }},
+		{"no resolver", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: engine.DefaultDialPolicy()} }},
 		{"unresolved host", "https://peer.invalid/up", func() *Transport {
-			return &Transport{Policy: DefaultClientPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{}, "", false }}
+			return &Transport{Policy: engine.DefaultDialPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{}, "", false }}
 		}},
 		{"invalid pin", "https://peer.invalid/up", func() *Transport {
-			return &Transport{Policy: DefaultClientPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{1}, "bogus", true }}
+			return &Transport{Policy: engine.DefaultDialPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{1}, "bogus", true }}
 		}},
-		{"no engine", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: DefaultClientPolicy(), Resolve: resolved} }},
+		{"no engine", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: engine.DefaultDialPolicy(), Resolve: resolved} }},
+		{"engine draining", "https://peer.invalid/up", func() *Transport {
+			e := testEngine(t, privateKey(t), 0, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := e.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+			return &Transport{Engine: e, Policy: engine.DefaultDialPolicy(), Resolve: resolved}
+		}},
 		{"closed", "https://peer.invalid/up", func() *Transport {
-			tr := &Transport{Engine: &engine.Engine{}, Policy: DefaultClientPolicy(), Resolve: resolved}
+			tr := &Transport{Engine: &engine.Engine{}, Policy: engine.DefaultDialPolicy(), Resolve: resolved}
 			if err := tr.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -446,5 +401,56 @@ func TestTransportClosesRequestBodyOnEarlyErrors(t *testing.T) {
 				t.Fatal("the request body stayed open after the error")
 			}
 		})
+	}
+}
+
+// A bodyless GET that waits for a new identity after a failed dial ends with
+// engine.ErrShutdown once the engine's Shutdown starts, not at the handshake
+// timeout.
+func TestTransportRetryWaitEndsWhenEngineDrains(t *testing.T) {
+	e := testEngine(t, privateKey(t), 0, nil)
+	k := protocol.NodeKey{1}
+	pin := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
+	var dials atomic.Int32
+	tr := &Transport{Engine: e, Policy: engine.DefaultDialPolicy(), hosts: map[string]*hostTransport{
+		"peer.invalid": {key: k, pin: pin, http: failedHTTP3(t, &dials)},
+	}, Resolve: func(string) (protocol.NodeKey, string, bool) { return k, pin, true }}
+	t.Cleanup(func() { _ = tr.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		res, err := tr.RoundTrip(r)
+		if res != nil {
+			_ = res.Body.Close()
+		}
+		result <- err
+	}()
+	// The first dial failed, so the request now waits for a new identity.
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for dials.Load() == 0 {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("the request never dialed")
+		}
+	}
+	sctx, scancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer scancel()
+	if err := e.Shutdown(sctx); err != nil {
+		t.Fatalf("Shutdown = %v, want nil", err)
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, engine.ErrShutdown) {
+			t.Fatalf("RoundTrip = %v, want engine.ErrShutdown", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RoundTrip was still waiting for a new identity 3s after the engine's Shutdown")
 	}
 }

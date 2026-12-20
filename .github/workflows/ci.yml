@@ -40,9 +40,10 @@ jobs:
       - run: go test -race ./...
       - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
       - run: bash scripts/check-ci.sh
+      - run: go run scripts/checkapi.go
 
   # The direct-path publication model: TLC checks formal/path_publication, and the
-  # script first refuses a model whose covered code changed since its sync commit.
+  # script first refuses a model whose covered code changed since its recorded fingerprint.
   # ubuntu-latest ships Java, which TLC needs.
   formal:
     runs-on: ubuntu-latest

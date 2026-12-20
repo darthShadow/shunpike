@@ -3,9 +3,15 @@ package engine_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -309,12 +315,14 @@ type host struct {
 // startHost runs a host the way an embedding server does: it publishes the
 // host entry and its confirmations, and feeds the directory's devices to its
 // engine. The engine's own signaling connection waits for the first entry.
-func (l *lab) startHost(t *testing.T, priv engine.NodePrivate) *host {
+// Each configure function edits the engine's configuration before New, so a
+// test can make the host serve.
+func (l *lab) startHost(t *testing.T, priv engine.NodePrivate, configure ...func(*engine.Config)) *host {
 	t.Helper()
 	ctx, cancel := context.WithCancel(l.ctx)
 	ready := make(chan struct{})
 	cmm, logger := newCallMeMaybeLog()
-	e, err := engine.New(ctx, engine.Config{
+	cfg := engine.Config{
 		PrivateKey:    priv,
 		StaticNetwork: true,
 		STUNServers:   []string{l.stun},
@@ -331,7 +339,11 @@ func (l *lab) startHost(t *testing.T, priv engine.NodePrivate) *host {
 			}
 			return l.wrap(priv.Public(), conn), nil
 		}},
-	})
+	}
+	for _, f := range configure {
+		f(&cfg)
+	}
+	e, err := engine.New(ctx, cfg)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -488,6 +500,27 @@ func (l *lab) ready(t *testing.T, d *device, h *host) {
 	if err := d.e.Ready(ctx, h.e.PublicKey()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// servingTLS returns a self-signed server configuration and the base64 SHA-256
+// pin of its public key, which a dial of the host checks.
+func servingTLS(t *testing.T) (*tls.Config, string) {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"peer.invalid"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: k}}}, base64.StdEncoding.EncodeToString(sum[:])
 }
 
 func tlsFor(srv *httptest.Server) *tls.Config {

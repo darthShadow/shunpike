@@ -19,14 +19,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"os"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/quic-go/quic-go"
 	"github.com/tailscale/wireguard-go/conn"
 	"tailscale.com/derp/derphttp"
 	"tailscale.com/derp/derpserver"
@@ -104,6 +102,25 @@ func engines(t *testing.T) (*Engine, *Engine, *tls.Config) {
 	return a, b, testTLS(t)
 }
 
+// collectPackets attaches a test subscriber to p, which must have none, and
+// returns a channel of copies of the packets it delivers and the function that
+// detaches it. The subscriber never blocks the receive worker: a packet past the
+// channel's 64 is dropped.
+func collectPackets(t *testing.T, p *packetConn) (<-chan []byte, func()) {
+	t.Helper()
+	got := make(chan []byte, 64)
+	unsubscribe, ok := p.SubscribePackets(func(data []byte, _ net.Addr) {
+		select {
+		case got <- bytes.Clone(data):
+		default:
+		}
+	}, func(error) {})
+	if !ok {
+		t.Fatal("the packet adapter already has a subscriber")
+	}
+	return got, unsubscribe
+}
+
 func testTLS(t *testing.T) *tls.Config {
 	t.Helper()
 	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -128,7 +145,7 @@ func testTLS(t *testing.T) *tls.Config {
 
 func TestEngineStartExposesDFBind(t *testing.T) {
 	e := testEngine(t, Config{})
-	if e.PacketConn() == nil || !e.packets.SupportsDF() {
+	if e.packets == nil || !e.packets.SupportsDF() {
 		t.Fatal("engine does not expose DF-capable bind")
 	}
 }
@@ -357,10 +374,11 @@ func TestSTUNEndpointsReadsTheLastNetcheck(t *testing.T) {
 	want := []netip.AddrPort{best, netip.MustParseAddrPort("203.0.113.6:41641"), netip.MustParseAddrPort("203.0.113.8:41641")}
 	var got []netip.AddrPort
 	// A netcheck the engine runs itself can replace the stored report, so
-	// record this one again until it is the one STUNEndpoints reads.
+	// record this one again until it is the one STUNEndpoints reads. The helper
+	// stamps the report with its last argument, so that is an hour ahead: the
+	// engine's own reports are older.
 	holdsWithin(5*time.Second, func() bool {
-		report.Now = time.Now().Add(time.Hour)
-		e.magic.AddNetcheckReportForTest(&tailcfg.DERPMap{}, report, time.Now())
+		e.magic.AddNetcheckReportForTest(&tailcfg.DERPMap{}, report, time.Now().Add(time.Hour))
 		got = e.STUNEndpoints()
 		return slices.Equal(got, want)
 	})
@@ -467,14 +485,36 @@ func TestRelayedDataGatePerPeer(t *testing.T) {
 			t.Fatalf("relay disco=%+v err=%v", pong, err)
 		}
 	}
-	for _, peer := range []*Engine{allowed, denied} {
-		if _, err := a.PacketConn().WriteTo(make([]byte, 1200), Addr{Key: peer.PublicKey()}); err != nil {
+	// Every engine has a subscriber before the first send, so a packet the gate
+	// lets through reaches one. a subscribes too: an admitted packet from denied
+	// would show in its received packets.
+	atA, stopA := collectPackets(t, a.packets)
+	defer stopA()
+	atAllowed, stopAllowed := collectPackets(t, allowed.packets)
+	defer stopAllowed()
+	atDenied, stopDenied := collectPackets(t, denied.packets)
+	defer stopDenied()
+	const sends = 3
+	sentBefore := a.Counters().RelayedSent
+	linkSentBefore := a.Link(allowed.PublicKey()).RelayedSent
+	linkReceivedBefore := allowed.Link(a.PublicKey()).RelayedReceived
+	for range sends {
+		if _, err := a.packets.WriteTo(make([]byte, 1200), Addr{Key: allowed.PublicKey()}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_ = allowed.PacketConn().SetReadDeadline(time.Now().Add(time.Second))
-	if n, _, err := allowed.PacketConn().ReadFrom(make([]byte, 1452)); err != nil || n != 1200 {
-		t.Fatalf("allowed receive=%d err=%v", n, err)
+	if _, err := a.packets.WriteTo(make([]byte, 1200), Addr{Key: denied.PublicKey()}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range sends {
+		select {
+		case got := <-atAllowed:
+			if len(got) != 1200 {
+				t.Fatalf("allowed packet %d has %d bytes, want 1200", i, len(got))
+			}
+		case <-ctx.Done():
+			t.Fatalf("allowed received %d of %d packets: %v", i, sends, ctx.Err())
+		}
 	}
 	// A disco reply fences the denied data send on the same ordered stream.
 	if _, err := a.ping(ctx, nodePublic(denied.PublicKey())); err != nil {
@@ -483,16 +523,36 @@ func TestRelayedDataGatePerPeer(t *testing.T) {
 	if a.RelayedDataSuppressed() != 1 {
 		t.Fatalf("suppressed=%d, want 1", a.RelayedDataSuppressed())
 	}
-	_ = denied.PacketConn().SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-	if _, _, err := denied.PacketConn().ReadFrom(make([]byte, 1452)); !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("denied receive=%v, want deadline", err)
+	// The fence ran after the suppressed send, so a packet that had been sent
+	// would already have reached denied.
+	select {
+	case <-atDenied:
+		t.Fatal("denied received relayed data")
+	default:
 	}
-	if _, err := denied.PacketConn().WriteTo(make([]byte, 1200), Addr{Key: a.PublicKey()}); err != nil {
+	// Relayed counts cover a's sends to allowed and allowed's receipts, and
+	// neither a's send to denied nor anything of denied.
+	if got := a.Counters().RelayedSent - sentBefore; got != sends {
+		t.Fatalf("a.Counters().RelayedSent rose by %d, want %d", got, sends)
+	}
+	if got := a.Link(allowed.PublicKey()).RelayedSent - linkSentBefore; got != sends {
+		t.Fatalf("a.Link(allowed).RelayedSent rose by %d, want %d", got, sends)
+	}
+	if got := allowed.Link(a.PublicKey()).RelayedReceived - linkReceivedBefore; got != sends {
+		t.Fatalf("allowed.Link(a).RelayedReceived rose by %d, want %d", got, sends)
+	}
+	if l := a.Link(denied.PublicKey()); l.RelayedSent != 0 || l.NoPath != NoPathRelayNotAllowed {
+		t.Fatalf("a.Link(denied) has RelayedSent=%d NoPath=%q, want 0 and %q", l.RelayedSent, l.NoPath, NoPathRelayNotAllowed)
+	}
+	if _, err := denied.packets.WriteTo(make([]byte, 1200), Addr{Key: a.PublicKey()}); err != nil {
 		t.Fatal(err)
 	}
 	poll(t, ctx, func() bool { return a.Counters().RelayedDrops == 1 })
-	if a.Counters().ReceiveBatches != 0 {
+	if a.Counters().ReceiveBatches != 0 || len(atA) != 0 {
 		t.Fatal("denied inbound DERP data was admitted")
+	}
+	if got := a.Link(denied.PublicKey()).RelayedReceived; got != 0 {
+		t.Fatalf("a.Link(denied).RelayedReceived=%d, want 0", got)
 	}
 	// Both peers' disco still works after data suppression.
 	for _, peer := range []*Engine{allowed, denied} {
@@ -580,46 +640,28 @@ func TestWebSocketDialerSendsHeadersEveryConnect(t *testing.T) {
 
 // Retain a concrete disco message reference in the relay fixture's package.
 var _ disco.Message = (*disco.Ping)(nil)
-var _ *quic.Conn
 
 // A removed peer's client must receive the application close, not wait for its
 // idle timeout.
 func TestRemovedPeerClientSeesLeaseRemoved(t *testing.T) {
-	server, client, tlsConf := engines(t)
-	srvTransport := &quic.Transport{Conn: server.PacketConn()}
-	t.Cleanup(func() { _ = srvTransport.Close() })
-	srvTLS := tlsConf.Clone()
-	srvTLS.NextProtos = []string{"test"}
-	l, err := srvTransport.Listen(srvTLS, &quic.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = l.Close() })
-	cliTransport := &quic.Transport{Conn: client.PacketConn()}
-	t.Cleanup(func() { _ = cliTransport.Close() })
+	rig := newRig(t, rigOpts{})
+	proto := Protocol{Name: "test", CloseCode: 0x201}
+	accepted := make(chan struct{})
+	mustHandle(t, rig.host, proto, func(c *Conn) {
+		close(accepted)
+		holdHandler(c)
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	conn, err := cliTransport.Dial(ctx, Addr{Key: server.PublicKey()}, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"test"}}, &quic.Config{MaxIdleTimeout: time.Minute})
-	if err != nil {
-		t.Fatal(err)
-	}
-	accepted, err := l.Accept(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := server.TrackConnection(accepted); err != nil {
-		t.Fatal(err)
-	}
-	if err := server.SetPeers(nil); err != nil {
-		t.Fatal(err)
-	}
+	conn := rig.mustDial(t, ctx, proto)
 	select {
-	case <-conn.Context().Done():
+	case <-accepted:
 	case <-ctx.Done():
-		t.Fatal("client saw no close within 5 s of the peer's removal")
+		t.Fatal("the host did not run its handler")
 	}
-	var appErr *quic.ApplicationError
-	if !errors.As(context.Cause(conn.Context()), &appErr) || !appErr.Remote || appErr.ErrorCode != 0x100 || appErr.ErrorMessage != "lease removed" {
-		t.Fatalf("client close = %v, want remote application error 0x100 \"lease removed\"", context.Cause(conn.Context()))
+	if err := rig.host.SetPeers(nil); err != nil {
+		t.Fatal(err)
 	}
+	// The client sees the close, not an idle timeout, within 5 s of the removal.
+	wantCloseCause(t, ctx, conn, 0x201, "lease removed", true)
 }

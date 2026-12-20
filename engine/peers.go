@@ -104,10 +104,10 @@ func (e *Engine) applyPeersLocked(next map[key.NodePublic]Peer, now time.Time) e
 			// A new peer or a new disco identity starts over: the old path was
 			// published under the old key and proves nothing about it.
 			e.discovery[k] = directDiscovery{first: now}
-			if _, ok := e.paths[k]; ok {
+			if e.writePathLocked(k, pathRemove, directPath{}, causeDiscoChanged) {
 				changed = true
 			}
-			delete(e.paths, k)
+			e.links.markDirty(k)
 			needsProbe = true
 		} else if !slices.Equal(prev.Endpoints().AsSlice(), n.Endpoints) {
 			// An endpoint-only update keeps the record. The advertised list does
@@ -120,11 +120,11 @@ func (e *Engine) applyPeersLocked(next map[key.NodePublic]Peer, now time.Time) e
 	}
 	for k := range old {
 		if _, ok := peers[k]; !ok {
-			if _, ok := e.paths[k]; ok {
+			if e.writePathLocked(k, pathRemove, directPath{}, causeRemoved) {
 				changed = true
 			}
-			delete(e.paths, k)
 			delete(e.discovery, k)
+			e.links.forget(k)
 		}
 	}
 	e.peers = peers

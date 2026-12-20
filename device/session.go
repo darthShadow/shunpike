@@ -39,14 +39,14 @@ type session interface {
 	// RoundTripper carries upstream requests over the engine.
 	RoundTripper() http.RoundTripper
 	// SetPolicy applies a policy to connections dialed from now on.
-	SetPolicy(p peerhttp3.Policy) error
+	SetPolicy(p engine.Policy) error
 }
 
 // launchArgs is what a new engine generation is built from.
 type launchArgs struct {
 	host   Host
 	key    engine.NodePrivate
-	policy peerhttp3.Policy
+	policy engine.Policy
 	// headers returns the signaling headers and the coordination generation they
 	// were read under; status reports a signaling status of that generation.
 	headers func(context.Context) (http.Header, int64, error)
@@ -134,7 +134,7 @@ func (s *liveSession) Rebind() { s.eng.Rebind() }
 
 func (s *liveSession) RoundTripper() http.RoundTripper { return s.tr }
 
-func (s *liveSession) SetPolicy(p peerhttp3.Policy) error { return s.tr.SetPolicy(p) }
+func (s *liveSession) SetPolicy(p engine.Policy) error { return s.tr.SetPolicy(p) }
 
 func (s *liveSession) CloseIdle() { s.tr.CloseIdleConnections() }
 
@@ -146,8 +146,8 @@ func (s *liveSession) Close() error {
 }
 
 // policyFor builds the transport policy a host's knobs ask for.
-func policyFor(h Host) peerhttp3.Policy {
-	p := peerhttp3.DefaultClientPolicy()
+func policyFor(h Host) engine.Policy {
+	p := engine.DefaultDialPolicy()
 	if h.ACKDecimation != nil {
 		p.ACKDecimation = *h.ACKDecimation
 	}

@@ -38,13 +38,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -54,7 +48,6 @@ import (
 	"io/fs"
 	"maps"
 	"math"
-	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -382,27 +375,6 @@ type discoRunInfo struct {
 	DiscoCounts map[string][2]int `json:"disco_counts_tap_log"`
 }
 
-// discoLoadTLS returns a self-signed server configuration and the base64 SHA-256
-// pin of its public key, which peerhttp3.Transport checks.
-func discoLoadTLS(t *testing.T) (*tls.Config, string) {
-	t.Helper()
-	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"peer.invalid"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: k}}}, base64.StdEncoding.EncodeToString(sum[:])
-}
-
 // discoServeSTUN answers STUN binding requests on a loopback UDP port until the
 // test ends.
 func discoServeSTUN(t *testing.T, port int) {
@@ -679,13 +651,19 @@ func runDiscoLoad(t *testing.T, o discoOpts, dir string) (*discoRunInfo, []disco
 
 	hostPriv := engine.NodePrivateFromBytes(key.NewNode().Raw32())
 	rec.name(hostPriv.Public(), discoHostName)
-	h := l.startHost(t, hostPriv)
 	var tlsClientPin string
+	var hostOptions []func(*engine.Config)
 	if o.MediaMbit > 0 {
 		var serverTLS *tls.Config
-		serverTLS, tlsClientPin = discoLoadTLS(t)
-		srv := peerhttp3.NewServer(h.e, serverTLS, peerhttp3.DefaultServerPolicy(), discoMediaHandler(o.MediaMbit))
-		go func() { _ = srv.Serve(h.e.PacketConn()) }()
+		serverTLS, tlsClientPin = servingTLS(t)
+		hostOptions = append(hostOptions, hostServing(serverTLS, engine.DefaultAcceptPolicy()))
+	}
+	h := l.startHost(t, hostPriv, hostOptions...)
+	if o.MediaMbit > 0 {
+		srv, err := peerhttp3.NewServer(h.e, peerhttp3.H3(), discoMediaHandler(o.MediaMbit))
+		if err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(func() { _ = srv.Close() })
 	}
 	mediaCtx, stopMedia := context.WithCancel(ctx)
@@ -698,7 +676,7 @@ func runDiscoLoad(t *testing.T, o discoOpts, dir string) (*discoRunInfo, []disco
 		if o.MediaMbit <= 0 {
 			return
 		}
-		tr := &peerhttp3.Transport{Engine: dev.d.e, Policy: peerhttp3.DefaultClientPolicy(), Resolve: func(host string) (protocol.NodeKey, string, bool) {
+		tr := &peerhttp3.Transport{Engine: dev.d.e, Policy: engine.DefaultDialPolicy(), Resolve: func(host string) (protocol.NodeKey, string, bool) {
 			return h.e.PublicKey(), tlsClientPin, host == "peer.invalid"
 		}}
 		t.Cleanup(func() { _ = tr.Close() })

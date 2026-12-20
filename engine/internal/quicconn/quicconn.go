@@ -1,0 +1,60 @@
+// Package quicconn is the bridge between package engine and the packages that
+// build on it inside this module, such as engine/peerhttp3. It gives them the
+// raw QUIC connection, a dial that takes a QUIC configuration adjustment, the
+// engine's drain channel and its error translation, none of which package
+// engine exports, because the engine's API holds no quic-go type.
+//
+// Go's internal rule limits importers to engine/..., and this package imports
+// no engine package: engine registers its functions in init, so there is no
+// import cycle. Values typed any are *engine.Engine, *engine.Conn and
+// engine.Policy.
+package quicconn
+
+import (
+	"context"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"github.com/darthShadow/shunpike/coordination/protocol"
+)
+
+// Hooks are the functions package engine registers once, in init.
+type Hooks struct {
+	// Raw returns the QUIC connection under a *engine.Conn.
+	Raw func(conn any) *quic.Conn
+	// Dial runs Engine.Dial's admission, pinning and error translation. It
+	// applies adjust, when set, to the QUIC configuration before the dial, and
+	// returns a *engine.Conn.
+	Dial func(ctx context.Context, eng any, peer protocol.NodeKey, protoName string, closeCode uint64, pin string, policy any, adjust func(*quic.Config)) (any, error)
+	// Draining returns the channel Engine.Shutdown closes.
+	Draining func(eng any) <-chan struct{}
+	// HandshakeTimeout returns how long a dial under the policy waits.
+	HandshakeTimeout func(policy any) time.Duration
+	// TranslateError converts a quic-go error into an engine error.
+	TranslateError func(err error) error
+}
+
+var hooks Hooks
+
+// Register installs the hooks. Package engine calls it once, in init.
+func Register(h Hooks) { hooks = h }
+
+// Raw returns the QUIC connection under conn, a *engine.Conn.
+func Raw(conn any) *quic.Conn { return hooks.Raw(conn) }
+
+// Dial dials peer on eng, a *engine.Engine, with policy, an engine.Policy,
+// and returns a *engine.Conn.
+func Dial(ctx context.Context, eng any, peer protocol.NodeKey, protoName string, closeCode uint64, pin string, policy any, adjust func(*quic.Config)) (any, error) {
+	return hooks.Dial(ctx, eng, peer, protoName, closeCode, pin, policy, adjust)
+}
+
+// Draining returns the channel eng closes when its Shutdown starts.
+func Draining(eng any) <-chan struct{} { return hooks.Draining(eng) }
+
+// HandshakeTimeout returns how long a dial under policy waits for the handshake.
+func HandshakeTimeout(policy any) time.Duration { return hooks.HandshakeTimeout(policy) }
+
+// TranslateError returns err as an engine error, so that no quic-go or
+// Tailscale type remains in its unwrap chain.
+func TranslateError(err error) error { return hooks.TranslateError(err) }

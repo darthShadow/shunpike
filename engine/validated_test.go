@@ -270,7 +270,7 @@ func TestAHoldNeverWidensWhatTheEngineShows(t *testing.T) {
 // peer's connections; a refresh, a hold and a clear do not.
 func TestRefreshHoldAndClearRunNoProbeNow(t *testing.T) {
 	f := newValidatedFixture()
-	f.e.connections = map[*quic.Conn]key.NodePublic{new(quic.Conn): f.k, new(quic.Conn): f.k, new(quic.Conn): key.NewNode().Public()}
+	f.e.peerConns = map[key.NodePublic]map[ConnID]*Conn{f.k: {1: {raw: new(quic.Conn)}, 2: {raw: new(quic.Conn)}}, key.NewNode().Public(): {3: {raw: new(quic.Conn)}}}
 	if n := f.push(f.direct(validatedAddr, trustWindow, true)); n != 2 {
 		t.Fatalf("a changed direct push probed %d connections, want the peer's 2", n)
 	}

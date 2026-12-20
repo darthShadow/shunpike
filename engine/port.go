@@ -6,7 +6,6 @@ import (
 	"net/netip"
 
 	"tailscale.com/tailcfg"
-	"tailscale.com/types/key"
 )
 
 // ErrPortUnavailable means the requested fixed UDP port could not be bound.
@@ -91,10 +90,13 @@ func (e *Engine) Rebind() {
 	e.magic.ReSTUN("engine-explicit-rebind")
 }
 
-// dropConfirmationsLocked forgets every direct path the engine holds and the
-// peers' leased confirmations.
+// dropConfirmationsLocked forgets every direct path the engine holds, which
+// advances the epoch of each peer that had one, and the peers' leased
+// confirmations.
 func (e *Engine) dropConfirmationsLocked() {
-	e.paths = map[key.NodePublic]directPath{}
+	for k := range e.paths {
+		e.writePathLocked(k, pathRemove, directPath{}, causeRebind)
+	}
 	for k, p := range e.peerConfig {
 		p.Confirmation = nil
 		e.peerConfig[k] = p

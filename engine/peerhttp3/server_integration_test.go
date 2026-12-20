@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,9 +58,15 @@ func privateKey(t *testing.T) engine.NodePrivate {
 	return engine.NodePrivateFromBytes(b)
 }
 
-func testEngine(t *testing.T, k engine.NodePrivate, port uint16) *engine.Engine {
+// testEngine starts an engine on port. It serves with tc, which is nil for an
+// engine that only dials.
+func testEngine(t *testing.T, k engine.NodePrivate, port uint16, tc *tls.Config) *engine.Engine {
 	t.Helper()
-	e, err := engine.New(t.Context(), engine.Config{PrivateKey: k, Port: port, StaticNetwork: true, GSO: true})
+	c := engine.Config{PrivateKey: k, Port: port, StaticNetwork: true, GSO: true}
+	if tc != nil {
+		c.Serve = &engine.ServeConfig{TLS: tc, Policy: engine.DefaultAcceptPolicy()}
+	}
+	e, err := engine.New(t.Context(), c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,23 +98,28 @@ func pair(t *testing.T, a, b *engine.Engine) {
 	}
 }
 
-func startServer(t *testing.T, e *engine.Engine, s *http3.Server) func() {
+// startServer serves h over H3 on e until the test ends or stop runs.
+func startServer(t *testing.T, e *engine.Engine, h http.Handler) (*Server, func()) {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- s.Serve(e.PacketConn()) }()
+	return startServerFor(t, e, H3(), h)
+}
+
+func startServerFor(t *testing.T, e *engine.Engine, p engine.Protocol, h http.Handler) (*Server, func()) {
+	t.Helper()
+	s, err := NewServer(e, p, h)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var once sync.Once
 	stop := func() {
 		once.Do(func() {
 			if err := s.Close(); err != nil {
 				t.Error(err)
 			}
-			if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) {
-				t.Error(err)
-			}
 		})
 	}
 	t.Cleanup(stop)
-	return stop
+	return s, stop
 }
 
 func rangeHandler() http.Handler {
@@ -118,7 +130,7 @@ func rangeHandler() http.Handler {
 
 func transportFor(t *testing.T, e *engine.Engine, k protocol.NodeKey, pin string) *Transport {
 	t.Helper()
-	tr := &Transport{Engine: e, Policy: DefaultClientPolicy(), Resolve: func(host string) (protocol.NodeKey, string, bool) { return k, pin, host == "peer.invalid" }}
+	tr := &Transport{Engine: e, Policy: engine.DefaultDialPolicy(), Resolve: func(host string) (protocol.NodeKey, string, bool) { return k, pin, host == "peer.invalid" }}
 	t.Cleanup(func() {
 		if err := tr.Close(); err != nil {
 			t.Error(err)
@@ -159,20 +171,95 @@ func checkRange(t *testing.T, res *http.Response) {
 	}
 }
 
+// get sends a GET for path to peer.invalid and bounds it by d.
+func get(t *testing.T, tr http.RoundTripper, path string, d time.Duration) (*http.Response, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), d)
+	t.Cleanup(cancel)
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr.RoundTrip(r)
+}
+
+// heldHandler answers every path with "ok" except /held: that one sends its
+// headers, tells the test, and then waits for release or for its request to end.
+type heldHandler struct {
+	started  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	canceled atomic.Bool
+}
+
+func newHeld() *heldHandler {
+	return &heldHandler{started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (h *heldHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/held" {
+		_, _ = io.WriteString(w, "ok")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	w.(http.Flusher).Flush()
+	h.once.Do(func() { close(h.started) })
+	select {
+	case <-h.release:
+		_, _ = io.WriteString(w, "tail")
+	case <-r.Context().Done():
+		h.canceled.Store(true)
+	}
+}
+
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not happen within 5s", what)
+	}
+}
+
+// forkTypesIn lists the types in err's unwrap tree declared in the quic-go or
+// Tailscale modules, dereferencing pointer types first.
+func forkTypesIn(err error) []string {
+	if err == nil {
+		return nil
+	}
+	var found []string
+	typ := reflect.TypeOf(err)
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	if p := typ.PkgPath(); strings.HasPrefix(p, "github.com/quic-go/quic-go") || strings.HasPrefix(p, "tailscale.com") {
+		found = append(found, p+"."+typ.Name())
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		found = append(found, forkTypesIn(e.Unwrap())...)
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			found = append(found, forkTypesIn(inner)...)
+		}
+	}
+	return found
+}
+
 func TestHTTP3RangeOverEngine(t *testing.T) {
-	a, b := testEngine(t, privateKey(t), 0), testEngine(t, privateKey(t), 0)
-	pair(t, a, b)
 	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if k, ok := PeerFromContext(r.Context()); !ok || k != b.PublicKey() {
-			t.Errorf("request peer=%v/%v, want %v", k, ok, b.PublicKey())
+		if c, ok := ConnFromContext(r.Context()); !ok || c.Peer() != b.PublicKey() || c.Protocol() != http3.NextProtoH3 {
+			t.Errorf("request connection ok=%v, want a connection from %v on h3", ok, b.PublicKey())
 		}
 		if r.Header.Get("Authorization") != "test credential" {
 			t.Error("request authorization changed")
 		}
 		rangeHandler().ServeHTTP(w, r)
 	})
-	startServer(t, a, NewServer(a, tc, DefaultServerPolicy(), h))
+	startServer(t, a, h)
 	tr := transportFor(t, b, a.PublicKey(), pin)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -195,17 +282,16 @@ func TestHTTP3RangeOverEngine(t *testing.T) {
 }
 
 func TestTransportSamePinReusesConnection(t *testing.T) {
-	a, b := testEngine(t, privateKey(t), 0), testEngine(t, privateKey(t), 0)
-	pair(t, a, b)
 	tc, pin := testTLS(t)
-	s := NewServer(a, tc, DefaultServerPolicy(), rangeHandler())
-	admit := s.ConnContext
-	var connections atomic.Int32
-	s.ConnContext = func(ctx context.Context, c *quic.Conn) context.Context {
-		connections.Add(1)
-		return admit(ctx, c)
-	}
-	startServer(t, a, s)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	var connections sync.Map
+	startServer(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c, ok := ConnFromContext(r.Context()); ok {
+			connections.Store(c.ID(), struct{}{})
+		}
+		rangeHandler().ServeHTTP(w, r)
+	}))
 	tr := transportFor(t, b, a.PublicKey(), pin)
 	var resolves atomic.Int32
 	tr.Resolve = func(string) (protocol.NodeKey, string, bool) {
@@ -219,119 +305,46 @@ func TestTransportSamePinReusesConnection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if connections.Load() != 1 || resolves.Load() != 3 {
-		t.Fatalf("same pin connections=%d resolves=%d, want 1/3", connections.Load(), resolves.Load())
+	var n int
+	connections.Range(func(any, any) bool { n++; return true })
+	if n != 1 || resolves.Load() != 3 {
+		t.Fatalf("same pin connections=%d resolves=%d, want 1/3", n, resolves.Load())
 	}
 }
 
-func TestServerRefusesNonPeer(t *testing.T) {
-	t.Run("connection", func(t *testing.T) {
-		a, b := testEngine(t, privateKey(t), 0), testEngine(t, privateKey(t), 0)
-		pair(t, a, b)
-		tc, pin := testTLS(t)
-		var reached atomic.Bool
-		s := NewServer(a, tc, DefaultServerPolicy(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Store(true) }))
-		original := s.ConnContext
-		seen := make(chan *quic.Conn, 1)
-		s.ConnContext = func(ctx context.Context, c *quic.Conn) context.Context {
-			// Revoke after adapter admission, before the connection boundary.
-			a.Expire()
-			ctx = original(ctx, c)
-			select {
-			case <-c.Context().Done():
-			default:
-				t.Error("non-peer connection remained open when admission returned")
-			}
-			seen <- c
-			return ctx
-		}
-		startServer(t, a, s)
-		tr := transportFor(t, b, a.PublicKey(), pin)
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		defer cancel()
-		r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://peer.invalid/media", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		requestDone := make(chan error, 1)
-		go func() {
-			res, err := tr.RoundTrip(r)
-			if res != nil {
-				_ = res.Body.Close()
-			}
-			requestDone <- err
-		}()
-		observationCtx, stopObserving := context.WithTimeout(t.Context(), 3*time.Second)
-		defer stopObserving()
-		var c *quic.Conn
-		select {
-		case c = <-seen:
-		case <-observationCtx.Done():
-			select {
-			case c = <-seen:
-			default:
-				t.Fatal("connection admission was not exercised")
-			}
-		}
-		// Peer removal can prevent the close packet from reaching the client.
-		// Observe local closure before waiting for the request's deadline.
-		if c.Context().Err() == nil {
-			select {
-			case <-c.Context().Done():
-			case <-observationCtx.Done():
-				if c.Context().Err() == nil {
-					t.Fatal("non-peer connection remained open")
-				}
-			}
-		}
-		if err := <-requestDone; err == nil {
-			t.Fatal("non-peer request succeeded")
-		}
-		if reached.Load() {
-			t.Fatal("non-peer reached handler")
-		}
-	})
-	t.Run("expired_request", func(t *testing.T) {
-		a, b := testEngine(t, privateKey(t), 0), testEngine(t, privateKey(t), 0)
-		pair(t, a, b)
-		tc, pin := testTLS(t)
-		contexts := make(chan context.Context, 1)
-		s := NewServer(a, tc, DefaultServerPolicy(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { contexts <- r.Context(); rangeHandler().ServeHTTP(w, r) }))
-		startServer(t, a, s)
-		checkRange(t, rangeRequest(t, transportFor(t, b, a.PublicKey(), pin)))
-		ctx := <-contexts
-		a.Expire()
-		// Tracked connections close on expiry; replay their retained identity
-		// directly at the request boundary to prove its independent check.
-		r := httptest.NewRequest(http.MethodGet, "https://peer.invalid/media", nil).WithContext(context.WithoutCancel(ctx))
-		rec := httptest.NewRecorder()
-		s.Handler.ServeHTTP(rec, r)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("expired request status=%d, want 403", rec.Code)
-		}
-	})
+// A request that keeps a retained connection identity after the peer's lease
+// ended is refused at the request boundary, independent of the connection close.
+func TestRequestAfterLeaseRevokedGets403(t *testing.T) {
+	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	contexts := make(chan context.Context, 1)
+	s, _ := startServer(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { contexts <- r.Context(); rangeHandler().ServeHTTP(w, r) }))
+	checkRange(t, rangeRequest(t, transportFor(t, b, a.PublicKey(), pin)))
+	ctx := <-contexts
+	a.Expire()
+	// Connections close on expiry; replay their retained identity directly at
+	// the request boundary to prove its independent check.
+	r := httptest.NewRequest(http.MethodGet, "https://peer.invalid/media", nil).WithContext(context.WithoutCancel(ctx))
+	rec := httptest.NewRecorder()
+	s.h3.Handler.ServeHTTP(rec, r)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expired request status=%d, want 403", rec.Code)
+	}
 }
 
-func TestPinnedTLSRefusesOtherKey(t *testing.T) {
-	a, b := testEngine(t, privateKey(t), 0), testEngine(t, privateKey(t), 0)
-	pair(t, a, b)
+func TestPinRefusesOtherKey(t *testing.T) {
 	tc, pin := testTLS(t)
-	startServer(t, a, NewServer(a, tc, DefaultServerPolicy(), rangeHandler()))
-	udp := &quic.Transport{Conn: b.PacketConn()}
-	defer func() {
-		if err := udp.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	startServer(t, a, rangeHandler())
 	for _, good := range []bool{false, true} {
 		p := pin
 		if !good {
 			p = base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
 		}
-		conf := PinnedTLS(p)
-		conf.NextProtos = []string{http3.NextProtoH3}
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		c, err := udp.Dial(ctx, engine.Addr{Key: a.PublicKey()}, conf, DefaultClientPolicy().QUICConfig())
+		c, err := b.Dial(ctx, a.PublicKey(), engine.DialConfig{Protocol: H3(), Pin: p, Policy: engine.DefaultDialPolicy()})
 		cancel()
 		if good && err != nil {
 			t.Fatalf("matching pin: %v", err)
@@ -340,17 +353,17 @@ func TestPinnedTLSRefusesOtherKey(t *testing.T) {
 			t.Fatal("wrong pin accepted")
 		}
 		if c != nil {
-			_ = c.CloseWithError(0, "test complete")
+			_ = c.Close(0, "test complete")
 		}
 	}
 }
 
 func TestTransportRetriesAfterHostRestart(t *testing.T) {
 	k := privateKey(t)
-	a, b := testEngine(t, k, 0), testEngine(t, privateKey(t), 0)
-	pair(t, a, b)
 	tc, pin := testTLS(t)
-	stop := startServer(t, a, NewServer(a, tc, DefaultServerPolicy(), rangeHandler()))
+	a, b := testEngine(t, k, 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	_, stop := startServer(t, a, rangeHandler())
 	failed := make(chan struct{}, 1)
 	var current atomic.Value
 	current.Store(pin)
@@ -379,13 +392,13 @@ func TestTransportRetriesAfterHostRestart(t *testing.T) {
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
-	next := testEngine(t, k, port)
+	newTLS, newPin := testTLS(t)
+	next := testEngine(t, k, port, newTLS)
 	if next.DiscoKey() == disco {
 		t.Fatal("restart retained discovery key")
 	}
 	pair(t, next, b)
-	newTLS, newPin := testTLS(t)
-	startServer(t, next, NewServer(next, newTLS, DefaultServerPolicy(), rangeHandler()))
+	startServer(t, next, rangeHandler())
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
@@ -426,10 +439,10 @@ func TestTransportRetriesAfterHostRestart(t *testing.T) {
 // for the resolver to supply the new pin instead of returning the error at once.
 func TestTransportWaitsAfterRedialFailsOnDeadConnection(t *testing.T) {
 	k := privateKey(t)
-	a, b := testEngine(t, k, 0), testEngine(t, privateKey(t), 0)
-	pair(t, a, b)
 	tc, pin := testTLS(t)
-	stop := startServer(t, a, NewServer(a, tc, DefaultServerPolicy(), rangeHandler()))
+	a, b := testEngine(t, k, 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	_, stop := startServer(t, a, rangeHandler())
 	var current atomic.Value
 	current.Store(pin)
 	tr := transportFor(t, b, a.PublicKey(), pin)
@@ -441,10 +454,10 @@ func TestTransportWaitsAfterRedialFailsOnDeadConnection(t *testing.T) {
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
-	next := testEngine(t, k, port)
-	pair(t, next, b)
 	newTLS, newPin := testTLS(t)
-	startServer(t, next, NewServer(next, newTLS, DefaultServerPolicy(), rangeHandler()))
+	next := testEngine(t, k, port, newTLS)
+	pair(t, next, b)
+	startServer(t, next, rangeHandler())
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
@@ -487,14 +500,14 @@ func TestTransportWaitsAfterRedialFailsOnDeadConnection(t *testing.T) {
 // problem, so the transport returns its error without waiting for the resolver
 // to change.
 func TestTransportReturnsConnectedFailureAtOnce(t *testing.T) {
-	a, b := testEngine(t, privateKey(t), 0), testEngine(t, privateKey(t), 0)
-	pair(t, a, b)
 	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
 	h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		// Aborting the handler resets the request stream on a live connection.
 		panic(http.ErrAbortHandler)
 	})
-	startServer(t, a, NewServer(a, tc, DefaultServerPolicy(), h))
+	startServer(t, a, h)
 	tr := transportFor(t, b, a.PublicKey(), pin)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -514,5 +527,518 @@ func TestTransportReturnsConnectedFailureAtOnce(t *testing.T) {
 	}
 	if elapsed > time.Second {
 		t.Fatalf("error took %v, want it returned at once", elapsed)
+	}
+}
+
+// One engine serves HTTP/3 and dials a peer that does the same, with requests
+// in both directions at once. The server's request after the client's first
+// must complete on the same endpoint.
+func TestOneEngineServesAndDials(t *testing.T) {
+	tcA, pinA := testTLS(t)
+	tcB, pinB := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tcA), testEngine(t, privateKey(t), 0, tcB)
+	pair(t, a, b)
+	answer := func(name string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, name) })
+	}
+	startServer(t, a, answer("a"))
+	startServer(t, b, answer("b"))
+	aToB := transportFor(t, a, b.PublicKey(), pinB)
+	bToA := transportFor(t, b, a.PublicKey(), pinA)
+	ask := func(tr *Transport, want string) error {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/who", nil)
+		if err != nil {
+			return err
+		}
+		res, err := tr.RoundTrip(r)
+		if err != nil {
+			return err
+		}
+		body, err := io.ReadAll(res.Body)
+		if cerr := res.Body.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
+		if string(body) != want {
+			return errors.New("answer " + string(body) + ", want " + want)
+		}
+		return nil
+	}
+	// The first request each way, in order, then four concurrent streams of
+	// requests each way.
+	if err := ask(bToA, "a"); err != nil {
+		t.Fatalf("b to a, first request: %v", err)
+	}
+	if err := ask(aToB, "b"); err != nil {
+		t.Fatalf("a to b, first request: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 5 {
+				if err := ask(bToA, "a"); err != nil {
+					t.Errorf("b to a: %v", err)
+					return
+				}
+			}
+		})
+		wg.Go(func() {
+			for range 5 {
+				if err := ask(aToB, "b"); err != nil {
+					t.Errorf("a to b: %v", err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestNewServerRefusesBadArguments(t *testing.T) {
+	tc, _ := testTLS(t)
+	serving, dialOnly := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	closeIfServer := func(s *Server) {
+		if s != nil {
+			_ = s.Close()
+		}
+	}
+	s, err := NewServer(nil, H3(), rangeHandler())
+	closeIfServer(s)
+	if err == nil {
+		t.Error("NewServer accepted a nil engine")
+	}
+	s, err = NewServer(serving, H3(), nil)
+	closeIfServer(s)
+	if err == nil {
+		t.Error("NewServer accepted a nil handler")
+	}
+	s, err = NewServer(dialOnly, H3(), rangeHandler())
+	closeIfServer(s)
+	if !errors.Is(err, engine.ErrNotServing) {
+		t.Errorf("NewServer on an engine without Serve = %v, want engine.ErrNotServing", err)
+	}
+	// None of the refusals above registered the protocol.
+	first, err := NewServer(serving, H3(), rangeHandler())
+	if err != nil {
+		t.Fatalf("NewServer after refusals: %v", err)
+	}
+	t.Cleanup(func() { _ = first.Close() })
+	s, err = NewServer(serving, H3(), rangeHandler())
+	closeIfServer(s)
+	if err == nil {
+		t.Error("NewServer registered the same protocol twice")
+	}
+}
+
+// A host that does not serve the protocol refuses the dial, and a bodyless GET
+// returns that refusal at once instead of waiting for the resolver to change.
+func TestRefusedProtocolReturnsAtOnce(t *testing.T) {
+	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	startServerFor(t, a, engine.Protocol{Name: "test-other/1", CloseCode: 7}, rangeHandler())
+	tr := transportFor(t, b, a.PublicKey(), pin)
+	start := time.Now()
+	res, err := get(t, tr, "/media", 5*time.Second)
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = res.Body.Close()
+		t.Fatal("GET to a host without the protocol succeeded")
+	}
+	if !errors.Is(err, engine.ErrProtocolRefused) {
+		t.Fatalf("error = %v, want engine.ErrProtocolRefused", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("refusal took %v, want one handshake round trip", elapsed)
+	}
+}
+
+func TestServerCloseUnregisters(t *testing.T) {
+	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	s, _ := startServer(t, a, rangeHandler())
+	dial := func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		c, err := b.Dial(ctx, a.PublicKey(), engine.DialConfig{Protocol: H3(), Pin: pin, Policy: engine.DefaultDialPolicy()})
+		if c != nil {
+			_ = c.Close(0, "test complete")
+		}
+		return err
+	}
+	if err := dial(); err != nil {
+		t.Fatalf("dial before Close: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := dial(); !errors.Is(err, engine.ErrProtocolRefused) {
+		t.Fatalf("dial after Close = %v, want engine.ErrProtocolRefused", err)
+	}
+}
+
+// Engine.Shutdown on the host sends GOAWAY, lets the request in flight finish
+// with 200, refuses a request made after it started, and ends once the client
+// has closed its connection.
+func TestEngineShutdownDrainsHTTP3Request(t *testing.T) {
+	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	h := newHeld()
+	startServer(t, a, h)
+	tr := transportFor(t, b, a.PublicKey(), pin)
+	held, err := get(t, tr, "/held", 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.started, "the held request starting")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- a.Shutdown(ctx) }()
+
+	// Until the drain reaches the host, a request is answered; once it has, the
+	// host refuses the new connection the request needs.
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for refused := false; !refused; {
+		res, err := get(t, tr, "/media", 2*time.Second)
+		switch {
+		case err == nil:
+			_ = res.Body.Close()
+		case errors.Is(err, context.DeadlineExceeded):
+			t.Fatalf("a request during the drain timed out instead of being refused: %v", err)
+		default:
+			if bad := forkTypesIn(err); len(bad) > 0 {
+				t.Fatalf("refusal %v holds fork types %v", err, bad)
+			}
+			refused = true
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("the host never refused a request during its Shutdown")
+		}
+	}
+	select {
+	case err := <-shutdown:
+		t.Fatalf("Shutdown returned %v while a request was in flight", err)
+	default:
+	}
+	close(h.release)
+	body, err := io.ReadAll(held.Body)
+	if err != nil || string(body) != "tail" || held.StatusCode != http.StatusOK {
+		t.Fatalf("held request status=%d body=%q err=%v, want 200 tail", held.StatusCode, body, err)
+	}
+	if err := held.Body.Close(); err != nil {
+		t.Error(err)
+	}
+	if h.canceled.Load() {
+		t.Error("Shutdown canceled the request in flight")
+	}
+	select {
+	case err := <-shutdown:
+		if err != nil {
+			t.Fatalf("Shutdown = %v, want nil: the client closes after GOAWAY once its request is done", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Shutdown did not finish after the request completed")
+	}
+}
+
+// Engine.Shutdown on the client refuses new requests with engine.ErrShutdown,
+// lets the request in flight finish, and closes the pooled connection once it
+// is idle, so Shutdown can end.
+func TestTransportDrainsWithItsEngine(t *testing.T) {
+	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	h := newHeld()
+	startServer(t, a, h)
+	tr := transportFor(t, b, a.PublicKey(), pin)
+	held, err := get(t, tr, "/held", 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.started, "the held request starting")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- b.Shutdown(ctx) }()
+
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		res, err := get(t, tr, "/media", 2*time.Second)
+		if err == nil {
+			_ = res.Body.Close()
+		} else if errors.Is(err, engine.ErrShutdown) {
+			break
+		} else {
+			t.Fatalf("request while the engine drains = %v, want engine.ErrShutdown", err)
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("the transport never refused a request during its engine's Shutdown")
+		}
+	}
+	select {
+	case err := <-shutdown:
+		t.Fatalf("Shutdown returned %v while a request was in flight", err)
+	default:
+	}
+	close(h.release)
+	body, err := io.ReadAll(held.Body)
+	if err != nil || string(body) != "tail" {
+		t.Fatalf("held request body=%q err=%v, want tail", body, err)
+	}
+	if err := held.Body.Close(); err != nil {
+		t.Error(err)
+	}
+	select {
+	case err := <-shutdown:
+		if err != nil {
+			t.Fatalf("Shutdown = %v, want nil: the idle pooled connection closes with the last response body", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Shutdown did not finish after the request completed")
+	}
+}
+
+// gatedBody is a request body whose Read waits for the test. Close does not end
+// that Read, so the upload is still sending after its response closed.
+type gatedBody struct {
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *gatedBody) Read([]byte) (int, error) {
+	<-b.release
+	return 0, io.EOF
+}
+
+func (b *gatedBody) Close() error { return nil }
+
+// open lets the Read return.
+func (b *gatedBody) open() { b.once.Do(func() { close(b.release) }) }
+
+// Engine.Shutdown on the client ends after the application closes the response
+// of a request whose upload is still sending. The HTTP/3 client holds the
+// stream until the upload's Read returns, so the connection is never idle again
+// and the host sends no GOAWAY: only the Transport's own close ends it.
+func TestTransportDrainsWhenResponseClosesDuringUpload(t *testing.T) {
+	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	h := newHeld()
+	startServer(t, a, h)
+	tr := transportFor(t, b, a.PublicKey(), pin)
+	body := &gatedBody{release: make(chan struct{})}
+	t.Cleanup(body.open)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPut, "https://peer.invalid/held", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ContentLength = -1
+	res, err := tr.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.started, "the held response starting")
+	sctx, scancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer scancel()
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- b.Shutdown(sctx) }()
+
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		other, err := get(t, tr, "/media", 2*time.Second)
+		if err == nil {
+			_ = other.Body.Close()
+		} else if errors.Is(err, engine.ErrShutdown) {
+			break
+		} else {
+			t.Fatalf("request while the engine drains = %v, want engine.ErrShutdown", err)
+		}
+		select {
+		case <-tick.C:
+		case <-sctx.Done():
+			t.Fatal("the transport never refused a request during its engine's Shutdown")
+		}
+	}
+	if err := res.Body.Close(); err != nil {
+		t.Error(err)
+	}
+	// The upload's Read returns only now, after the response closed.
+	body.open()
+	if err := <-shutdown; err != nil {
+		t.Fatalf("Shutdown = %v, want nil: the pooled connection closes once no request is in flight", err)
+	}
+}
+
+// A server on a protocol with its own close code closes with that code, never
+// H3_NO_ERROR, when Shutdown's context ends first, and Shutdown survives
+// connections entering while it runs.
+func TestCustomProtocolShutdownTimeout(t *testing.T) {
+	custom := engine.Protocol{Name: "test-h3-custom/1", CloseCode: 0x2a}
+	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	h := newHeld() // release is never closed: the request ends only with its connection
+	s, _ := startServerFor(t, a, custom, h)
+	tr := transportFor(t, b, a.PublicKey(), pin)
+	tr.Protocol = custom
+	held, err := get(t, tr, "/held", 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, h.started, "the held request starting")
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				c, err := b.Dial(ctx, a.PublicKey(), engine.DialConfig{Protocol: custom, Pin: pin, Policy: engine.DefaultDialPolicy()})
+				cancel()
+				if err == nil {
+					_ = c.Close(0, "entry stress")
+				}
+			}
+		})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	err = s.Shutdown(ctx)
+	cancel()
+	close(stop)
+	wg.Wait()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown = %v, want context.DeadlineExceeded", err)
+	}
+
+	_, err = io.ReadAll(held.Body)
+	ce, ok := errors.AsType[*engine.CloseError](err)
+	if !ok || ce.Code != custom.CloseCode || !ce.Remote {
+		t.Fatalf("held response error = %v, want a peer *engine.CloseError with code %#x", err, custom.CloseCode)
+	}
+	_ = held.Body.Close()
+}
+
+// Errors from a real HTTP/3 stream reset and from a lease revoked in the middle
+// of a request are engine errors, from RoundTrip and from the response body.
+func TestErrorsCarryNoForkTypes(t *testing.T) {
+	isStream := func(err error) bool { _, ok := errors.AsType[*engine.StreamError](err); return ok }
+	isClose := func(err error) bool { _, ok := errors.AsType[*engine.CloseError](err); return ok }
+	for _, row := range []struct {
+		name string
+		// handler runs on the host. It calls started once it has sent what it
+		// will before the failure, and a reset waits for proceed.
+		handler func(started func(), proceed <-chan struct{}, w http.ResponseWriter, r *http.Request)
+		revoke  bool // the failure is the test ending the client's lease, not a reset
+		inBody  bool // the failure shows in the response body, not in RoundTrip
+		is      func(error) bool
+		want    string
+	}{
+		{"reset before headers", func(started func(), proceed <-chan struct{}, _ http.ResponseWriter, _ *http.Request) {
+			started()
+			<-proceed
+			panic(http.ErrAbortHandler)
+		}, false, false, isStream, "*engine.StreamError"},
+		{"reset mid body", func(started func(), proceed <-chan struct{}, w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "partial")
+			w.(http.Flusher).Flush()
+			started()
+			<-proceed
+			panic(http.ErrAbortHandler)
+		}, false, true, isStream, "*engine.StreamError"},
+		{"revoked before headers", func(started func(), _ <-chan struct{}, _ http.ResponseWriter, r *http.Request) {
+			started()
+			<-r.Context().Done()
+		}, true, false, isClose, "*engine.CloseError"},
+		{"revoked mid body", func(started func(), _ <-chan struct{}, w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			started()
+			<-r.Context().Done()
+		}, true, true, isClose, "*engine.CloseError"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			tc, pin := testTLS(t)
+			a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+			pair(t, a, b)
+			started, proceed := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			startServer(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				row.handler(func() { once.Do(func() { close(started) }) }, proceed, w, r)
+			}))
+			tr := transportFor(t, b, a.PublicKey(), pin)
+			type result struct {
+				res *http.Response
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				res, err := get(t, tr, "/media", 5*time.Second)
+				done <- result{res, err}
+			}()
+			// fail makes the failure happen: the lease ends, or the handler resets.
+			fail := func() {
+				if row.revoke {
+					a.Expire()
+				} else {
+					close(proceed)
+				}
+			}
+			waitFor(t, started, "the handler starting")
+			var got result
+			if row.inBody {
+				// A reset can discard headers still in flight, so the failure waits
+				// until the client has them.
+				got = <-done
+				fail()
+			} else {
+				fail()
+				got = <-done
+			}
+			err := got.err
+			if row.inBody {
+				if err != nil {
+					t.Fatalf("RoundTrip = %v, want the response headers", err)
+				}
+				_, err = io.ReadAll(got.res.Body)
+				if cerr := got.res.Body.Close(); cerr != nil {
+					if bad := forkTypesIn(cerr); len(bad) > 0 {
+						t.Errorf("Close error %v holds fork types %v", cerr, bad)
+					}
+				}
+			} else if got.res != nil {
+				_ = got.res.Body.Close()
+			}
+			if err == nil {
+				t.Fatal("the failure did not reach the caller")
+			}
+			if !row.is(err) {
+				t.Errorf("error = %v (%T), want %s", err, err, row.want)
+			}
+			if bad := forkTypesIn(err); len(bad) > 0 {
+				t.Errorf("error %v holds fork types %v", err, bad)
+			}
+		})
 	}
 }

@@ -759,21 +759,20 @@ func TestVirtualTimeDeviceFetch(t *testing.T) {
 	virtualTime(t, func(t *testing.T) {
 		v := newVNet(t, 20*time.Millisecond)
 		vc := newVCoord(v.ctx, t)
-		hostEng := v.engine(t, v.f.host("198.51.100.10"), func(cfg *engine.Config) { cfg.Signaling = vc.hostSignaling() })
+		tc, pin := hostTLS(t)
+		hostEng := v.engine(t, v.f.host("198.51.100.10"), func(cfg *engine.Config) {
+			cfg.Signaling = vc.hostSignaling()
+			cfg.Serve = &engine.ServeConfig{TLS: tc, Policy: engine.DefaultAcceptPolicy()}
+		})
 		vc.serveHost(t, hostEng)
 
 		mux := http.NewServeMux()
 		mux.HandleFunc("/quick", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "quick") })
-		tc, pin := hostTLS(t)
-		h3 := peerhttp3.NewServer(hostEng, tc, peerhttp3.DefaultServerPolicy(), mux)
-		served := make(chan error, 1)
-		go func() { served <- h3.Serve(hostEng.PacketConn()) }()
-		t.Cleanup(func() {
-			_ = h3.Close()
-			if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
-				t.Errorf("host HTTP/3 server: %v", err)
-			}
-		})
+		h3, err := peerhttp3.NewServer(hostEng, peerhttp3.H3(), mux)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h3.Close() })
 
 		// The gateway listens on an in-memory network.
 		var current atomic.Pointer[memnet.Listener]

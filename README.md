@@ -1,22 +1,22 @@
 # Shunpike
 
-Shunpike is a Go library that connects peers over a direct UDP path and serves HTTP/3 across it. A coordination service tells each device which peers it may contact. The engine turns that peer list into direct QUIC connections.
+Shunpike is a Go library that connects peers over a direct UDP path and runs QUIC across it, carrying HTTP/3 and any protocol an application registers. A coordination service tells each device which peers it may contact. The engine turns that peer list into direct QUIC connections.
 
 ## Status
 
-Shunpike is pre-1.0. The exported Go API and the coordination wire protocol can change in any release before 1.0. It is a general transport engine for direct connections between a host and its devices, and it builds against forks of quic-go and Tailscale (see [Forks](#forks)). The engine carries QUIC only: it has no TCP client, and HTTP/1.1 runs on each platform's own stack.
+Shunpike is pre-1.0. The exported Go API and the coordination wire protocol can change in any release before 1.0. It is a general transport engine for direct connections between a host and its devices: one QUIC endpoint per engine that dials and accepts, carrying HTTP/3 and any protocol an application registers, and it builds against forks of quic-go and Tailscale (see [Forks](#forks)). The engine carries QUIC only: it has no TCP client, and HTTP/1.1 runs on each platform's own stack.
 
 ## Goals
 
-On a clean, short path, a transfer over Shunpike should cost as close as possible to a single HTTP/1.1 or HTTP/2 stream over TCP: bytes on the wire, requests, connections and CPU per second of media. On a lossy or long path it should deliver better throughput, startup and seek times than that stream. Judge each change to the engine, `peerhttp3` or the forks against both conditions.
+On a clean, short path, a transfer over Shunpike should cost as close as possible to a single HTTP/1.1 or HTTP/2 stream over TCP: bytes on the wire, requests, connections and CPU per second of transfer. On a lossy or long path it should deliver better throughput, startup and seek times than that stream. Judge each change to the engine, `peerhttp3` or the forks against both conditions.
 
 ## Packages
 
 | Package | What it does |
 |---|---|
-| `engine` | Wraps one Tailscale magicsock bind behind a `net.PacketConn` that quic-go can use. `Engine.SetPeers` replaces the peer graph, `Engine.SetAdvertisedEndpoints` replaces the explicitly configured endpoints the engine registers, `Engine.RegistrationChanged` signals a change to the registration, `Engine.Ready` waits for direct evidence in both directions, `Engine.Path` reports each peer's path class, and `Engine.Endpoints` lists the registered endpoints with the source that found each. Relayed data stays denied unless `Config.RelayedDataAllowed` permits the peer. |
+| `engine` | Owns one Tailscale magicsock bind and the one QUIC endpoint on it. `Engine.SetPeers` replaces the peer graph, `Engine.SetAdvertisedEndpoints` replaces the explicitly configured endpoints the engine registers, `Engine.RegistrationChanged` signals a change to the registration, `Engine.Ready` waits for direct evidence in both directions, `Engine.Path` reports each peer's path class, and `Engine.Endpoints` lists the registered endpoints with the source that found each. Relayed data stays denied unless `Config.RelayedDataAllowed` permits the peer. `Engine.Handle` registers a protocol by its ALPN name, `Engine.Dial` opens a connection to a leased peer, `Engine.Shutdown` drains every protocol before closing, and `Engine.Link` and `Engine.WatchLinks` report each peer's path epoch, the reason it has no direct path, its relayed packets and its connection statistics. |
 | `engine` probes | `ProbeCapabilities` reads local UDP socket facilities and sends no packets. `ProbeNAT` observes the NAT through the STUN servers you supply. `ProbePortMapping` discovers UPnP, NAT-PMP and PCP without creating a mapping. Each probe runs only when called and disables Tailscale network namespace binding. |
-| `engine/peerhttp3` | Serves and dials HTTP/3 over an engine's packet connection. A server closes connections that have no live peer lease and checks the lease again on every request. A client authenticates the peer by a pinned SPKI SHA-256 digest. `Policy` sets the loss profile and receive credit. |
+| `engine/peerhttp3` | Serves and dials HTTP/3 as one protocol on an engine's QUIC endpoint. A server checks the peer's lease again on every request. A client authenticates the peer by a pinned SPKI SHA-256 digest. |
 | `engine/coordclient` | `Run` keeps an engine registered with a coordination service and follows its netmap. |
 | `engine/cmd/peerhttp3` | A command that runs a `peerhttp3` server or a timed client over a static peer graph. |
 | `device` | The core a mobile or desktop app embeds to reach a host directly. A `Client` advises whether to play on the direct path, serves routes through a token-scoped loopback gateway, watches the path and raises fallback or stop actions, keeps the engine warm only while demand lasts, and follows the platform's low power, foreground and network state. It holds no app names, and a route keeps the media headers the app gives it in memory only. |
@@ -40,8 +40,10 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 - Optional ACK decimation, set with `Config.ACKDecimation`.
 - BBRv3 fixes for paths longer than 100 ms and for receivers that run out of stream credit.
 - Path MTU black-hole recovery, set with `Config.PMTUBlackHoleDetection`. Packet connections that are not UDP sockets can opt in to Don't Fragment and GSO through methods.
-- A stream gap limit that scales with the receive window, set with `Config.ScaledStreamGapLimit`. Both `peerhttp3` default policies enable it; a `peerhttp3` server admits only peers with a live lease.
+- A stream gap limit that scales with the receive window, set with `Config.ScaledStreamGapLimit`. Both engine default policies enable it; an engine admits only peers with a live lease.
 - `Conn.ProbeNow`, which sends PING-only probes while a connection is in PTO backoff.
+- A receive subscription: a packet connection that opts in hands each datagram to the `Transport` on its own receive goroutine, with no listen goroutine. The engine's endpoint always uses it.
+- `Config.BlockReceiveQueue`, which makes a full connection queue wait instead of dropping, pausing the goroutine that delivered the packet, and every connection it delivers to, meanwhile. The engine sets it only on an engine that does not serve.
 - A `shunpike_research` build tag that compiles tuning controls and diagnostic counters. Default builds exclude them.
 
 ### Tailscale
@@ -49,6 +51,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 [github.com/darthShadow/tailscale](https://github.com/darthShadow/tailscale) patches `v1.106.7`.
 
 - `Options.RelayedDataAllowed` decides for each peer whether non-disco data may go over DERP, and `Conn.DERPDataSuppressed` counts refused copies.
+- `Options.RelayedDataSent` reports each data packet queued to a relay, by peer, so the engine counts relayed sends.
 - `Options.QUICDontFragment` sets Don't Fragment on every UDP bind, including the socket that replaces one after a rebind.
 - `derphttp.Client.StreamDial` and `magicsock.Options.SignalingRegions` let the caller authenticate DERP signaling streams. A region with no nodes returns an error instead of panicking.
 - `Options.MaxCallMeMaybeEndpoints` caps the endpoints in each CallMeMaybe message, and the exported `CapEndpoints` makes the same selection.
@@ -60,9 +63,9 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 A consumer module must add the same two `replace` lines to its own `go.mod`. Go ignores `replace` directives in a dependency's `go.mod`, so the lines in this repository do not reach the consumer.
 
 ```
-replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.3
+replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.6
 
-replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261218153935-59b164f9186a
+replace tailscale.com => github.com/darthShadow/tailscale v1.106.7-shunpike.1
 ```
 
 ## Versions and Tags
@@ -79,6 +82,7 @@ go build ./...
 go test -race ./...
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
 bash scripts/check-ci.sh
+go run scripts/checkapi.go
 bash scripts/verify-formal.sh
 go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 ```

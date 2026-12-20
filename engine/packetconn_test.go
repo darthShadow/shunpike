@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -108,16 +108,21 @@ func TestPacketConnCloseDrainsBindSentinel(t *testing.T) {
 			}
 		}
 	})
-	// No ReadFrom calls: the QUIC listener has already stopped consuming.
+	// No subscriber: the QUIC endpoint has already stopped consuming.
 	b.frames <- []byte("A")
 	select {
 	case <-b.taken:
 	case <-time.After(2 * time.Second):
 		t.Fatal("receive worker did not take frame A")
 	}
+	// A worker that dropped frame A must be back at the bind for frame B. One that
+	// waited for a reader would leave B unread, and Close's sentinel without a
+	// consumer.
 	b.frames <- []byte("B")
-	if got := len(b.frames); got != 1 {
-		t.Fatalf("queued frames=%d, want frame B in the one-slot channel", got)
+	select {
+	case <-b.taken:
+	case <-time.After(2 * time.Second):
+		t.Fatal("receive worker did not take frame B after dropping frame A")
 	}
 	startClose()
 	select {
@@ -145,73 +150,15 @@ func TestPacketConnReportsReceiveFailure(t *testing.T) {
 		return 0, net.ErrClosed
 	}}, nil)
 	defer func() { _ = p.Close() }()
-	_ = p.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	_, _, err := p.ReadFrom(make([]byte, 1200))
-	if !errors.Is(err, want) {
-		t.Fatalf("ReadFrom error=%v, want %v", err, want)
-	}
-}
-func TestPacketConnKeepsBatchUntilLastCopy(t *testing.T) {
-	b := &fixtureBind{closed: make(chan struct{})}
-	calls := make(chan *byte, 3)
-	ready := make(chan struct{})
-	call := 0
-	ep := fixtureEndpoint{}
-	p := newPacketConn(b, []conn.ReceiveFunc{func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
-		<-ready
-		call++
-		if call > 3 {
-			<-b.closed
-			return 0, net.ErrClosed
-		}
-		copy(slab, []string{"abcd", "efgh", "ijkl"}[call-1])
-		packets[0] = conn.ReceivedPacket{Offset: 0, Size: 2, Endpoint: ep}
-		packets[1] = conn.ReceivedPacket{Offset: 2, Size: 2, Endpoint: ep}
-		calls <- &slab[0]
-		return 2, nil
-	}}, nil)
-	defer func() { _ = p.Close() }()
-	p.setPeers(map[key.NodePublic]conn.Endpoint{key.NewNode().Public(): ep})
-	close(ready)
-	_ = p.SetReadDeadline(time.Now().Add(time.Second))
-	buf := make([]byte, 1200)
-	n, _, err := p.ReadFrom(buf)
-	if err != nil || string(buf[:n]) != "ab" {
-		t.Fatalf("first read=%q err=%v", buf[:n], err)
-	}
-	firstSlab := <-calls
-	var secondSlab *byte
+	errs := make(chan error, 2)
+	subscribeTo(t, p, func([]byte, net.Addr) {}, func(err error) { errs <- err })
 	select {
-	case secondSlab = <-calls:
-		if secondSlab == firstSlab {
-			t.Fatal("slab reused before final packet copied")
+	case err := <-errs:
+		if !errors.Is(err, want) {
+			t.Fatalf("subscriber error=%v, want %v", err, want)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("second receive did not overlap the first batch's remaining copy")
-	}
-	n, _, err = p.ReadFrom(buf)
-	if err != nil || string(buf[:n]) != "cd" {
-		t.Fatalf("second read=%q err=%v", buf[:n], err)
-	}
-	// Accepting batch two releases the producer to reuse slab one. Slab two
-	// still holds its last packet and must not be overwritten by receive three.
-	n, _, err = p.ReadFrom(buf)
-	if err != nil || string(buf[:n]) != "ef" {
-		t.Fatalf("third read=%q err=%v", buf[:n], err)
-	}
-	select {
-	case thirdSlab := <-calls:
-		if thirdSlab != firstSlab || thirdSlab == secondSlab {
-			t.Fatal("third receive did not reuse only the fully copied slab")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("batch did not release after last copy")
-	}
-	for i, want := range []string{"gh", "ij", "kl"} {
-		n, _, err = p.ReadFrom(buf)
-		if err != nil || string(buf[:n]) != want {
-			t.Fatalf("remaining read %d=%q err=%v, want %q", i, buf[:n], err, want)
-		}
+		t.Fatal("receive failure never reached the subscriber")
 	}
 }
 
@@ -247,87 +194,20 @@ func TestPacketConnFiltersEmptyEntries(t *testing.T) {
 	}}, nil)
 	defer func() { _ = p.Close() }()
 	p.setPeers(map[key.NodePublic]conn.Endpoint{peer: ep})
+	var c collector
+	subscribeTo(t, p, c.deliver, noErr)
 	close(ready)
-	_ = p.SetReadDeadline(time.Now().Add(time.Second))
-	buf := make([]byte, 32)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	poll(t, ctx, func() bool { return len(c.take()) == 3 })
+	got, froms := c.takeWithAddrs()
 	for i, data := range []string{"left", "\x07", "right"} {
-		n, from, err := p.ReadFrom(buf)
-		if err != nil || string(buf[:n]) != data || from != (Addr{Key: nodeKey(peer)}) {
-			t.Fatalf("read %d=%q from %v error=%v, want %q from %v", i, buf[:n], from, err, data, Addr{Key: nodeKey(peer)})
+		if got[i] != data || froms[i] != (Addr{Key: nodeKey(peer)}) {
+			t.Errorf("datagram %d=%q from %v, want %q from %v", i, got[i], froms[i], data, Addr{Key: nodeKey(peer)})
 		}
 	}
-	if c := p.Counters(); c.UDP4 != 3 || c.UnknownSourceDrops != 0 {
-		t.Errorf("counters=%+v, want 3 UDP datagrams and no lazy drops for blank slots", c)
-	}
-}
-
-// fixturePacketConn supplies full batches through the real receive worker.
-func fixturePacketConn(tb testing.TB, size int) *packetConn {
-	tb.Helper()
-	b := &sizedFixtureBind{fixtureBind{closed: make(chan struct{})}, size}
-	ready := make(chan struct{})
-	ep := fixtureEndpoint{}
-	p := newPacketConn(b, []conn.ReceiveFunc{func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
-		<-ready
-		select {
-		case <-b.closed:
-			return 0, net.ErrClosed
-		default:
-		}
-		for i := range packets {
-			packets[i] = conn.ReceivedPacket{Offset: i * 1200, Size: 1200, Endpoint: ep}
-			slab[i*1200] = byte(i)
-		}
-		return len(packets), nil
-	}}, nil)
-	p.setPeers(map[key.NodePublic]conn.Endpoint{key.NewNode().Public(): ep})
-	close(ready)
-	tb.Cleanup(func() { _ = p.Close() })
-	return p
-}
-
-func TestPacketConnCurrentBatchAllocations(t *testing.T) {
-	p := fixturePacketConn(t, 2)
-	buf := make([]byte, 1200)
-	if _, _, err := p.ReadFrom(buf); err != nil {
-		t.Fatal(err)
-	}
-	var from net.Addr
-	var err error
-	allocs := testing.AllocsPerRun(1000, func() {
-		p.next = 0 // Keep the first batch current throughout the measurement.
-		_, from, err = p.ReadFrom(buf)
-	})
-	if err != nil || from == nil {
-		t.Fatalf("current batch read: from=%v error=%v", from, err)
-	}
-	if allocs != 0 {
-		t.Fatalf("ReadFrom current batch allocations=%g, want 0", allocs)
-	}
-}
-
-func TestPacketConnCurrentBatchCloseAndDeadline(t *testing.T) {
-	for _, action := range []string{"Close", "SetReadDeadline", "SetDeadline"} {
-		t.Run(action, func(t *testing.T) {
-			p := fixturePacketConn(t, 2)
-			buf := make([]byte, 1200)
-			if _, _, err := p.ReadFrom(buf); err != nil {
-				t.Fatal(err)
-			}
-			want := os.ErrDeadlineExceeded
-			switch action {
-			case "Close":
-				_ = p.Close()
-				want = net.ErrClosed
-			case "SetReadDeadline":
-				_ = p.SetReadDeadline(time.Now().Add(-time.Second))
-			case "SetDeadline":
-				_ = p.SetDeadline(time.Now().Add(-time.Second))
-			}
-			if _, _, err := p.ReadFrom(buf); !errors.Is(err, want) {
-				t.Fatalf("ReadFrom after %s error=%v, want %v", action, err, want)
-			}
-		})
+	if counts := p.Counters(); counts.UDP4 != 3 || counts.UnknownSourceDrops != 0 {
+		t.Errorf("counters=%+v, want 3 UDP datagrams and no lazy drops for blank slots", counts)
 	}
 }
 
@@ -360,14 +240,17 @@ func TestPacketConnReceiveBatchCounters(t *testing.T) {
 	}}, nil)
 	defer func() { _ = p.Close() }()
 	p.setPeers(map[key.NodePublic]conn.Endpoint{key.NewNode().Public(): ep})
+	var c collector
+	subscribeTo(t, p, c.deliver, noErr)
 	close(ready)
-	_ = p.SetReadDeadline(time.Now().Add(time.Second))
-	for range 3 {
-		if _, _, err := p.ReadFrom(make([]byte, 1)); err != nil {
-			t.Fatal(err)
-		}
+	select {
+	case <-processed: // The dropped-only call has passed through receive filtering.
+	case <-time.After(5 * time.Second):
+		t.Fatal("receive worker did not reach the last call")
 	}
-	<-processed // The dropped-only call has passed through receive filtering.
+	if got := c.take(); len(got) != 3 {
+		t.Fatalf("delivered %q, want 3 datagrams", got)
+	}
 	_ = p.Close()
 	data, err := json.Marshal(p.Counters())
 	if err != nil {
@@ -386,7 +269,120 @@ func TestPacketConnReceiveBatchCounters(t *testing.T) {
 // position, in the order ReceiveIPv4, ReceiveIPv6, ReceiveDERP. It takes at most
 // three functions. Production code classifies by name (newNamedPacketConn).
 func newPacketConn(b conn.Bind, fns []conn.ReceiveFunc, allow func(protocol.NodeKey) bool) *packetConn {
-	return startPacketConn(b, fns, []receiveKind{receiveUDP4, receiveUDP6, receiveDERP}[:len(fns)], allow)
+	return newPacketConnWithRefusal(b, fns, allow, nil)
+}
+
+// newPacketConnWithRefusal is newPacketConn with a relay-refusal callback.
+func newPacketConnWithRefusal(b conn.Bind, fns []conn.ReceiveFunc, allow func(protocol.NodeKey) bool, onRelayRefusal func(key.NodePublic)) *packetConn {
+	return startPacketConn(b, fns, []receiveKind{receiveUDP4, receiveUDP6, receiveDERP}[:len(fns)], allow, onRelayRefusal)
+}
+
+// feedRelayed starts a packet conn whose relay worker reads one packet from each
+// endpoint of every feed call, as one receive batch, with the bytes "x". feed
+// returns when the worker has taken the batch from the fake socket, not when the
+// batch is delivered.
+func feedRelayed(t *testing.T, allow func(protocol.NodeKey) bool, onRelayRefusal func(key.NodePublic)) (p *packetConn, feed func(eps ...conn.Endpoint)) {
+	t.Helper()
+	b := &sizedFixtureBind{fixtureBind{closed: make(chan struct{})}, 8}
+	batches := make(chan []conn.Endpoint)
+	blocked := func([]byte, []conn.ReceivedPacket) (int, error) { <-b.closed; return 0, net.ErrClosed }
+	relay := func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
+		select {
+		case <-b.closed:
+			return 0, net.ErrClosed
+		case eps := <-batches:
+			for i, ep := range eps {
+				packets[i] = conn.ReceivedPacket{Offset: i, Size: copy(slab[i:], "x"), Endpoint: ep}
+			}
+			return len(eps), nil
+		}
+	}
+	p = newPacketConnWithRefusal(b, []conn.ReceiveFunc{blocked, blocked, relay}, allow, onRelayRefusal)
+	t.Cleanup(func() { _ = p.Close() })
+	return p, func(eps ...conn.Endpoint) { batches <- eps }
+}
+
+func TestPacketConnRelayedCounts(t *testing.T) {
+	ka, kb := key.NewNode().Public(), key.NewNode().Public()
+	epA, epB := taggedEndpoint{id: 1}, taggedEndpoint{id: 2}
+	p, feed := feedRelayed(t, func(protocol.NodeKey) bool { return true }, nil)
+	p.setPeers(map[key.NodePublic]conn.Endpoint{ka: epA})
+	var c collector
+	subscribeTo(t, p, c.deliver, noErr)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	want := func(step string, relayed, relayedSent uint64, a, b [2]uint64) {
+		t.Helper()
+		counts := p.Counters()
+		if counts.Relayed != relayed || counts.RelayedSent != relayedSent {
+			t.Errorf("%s: Relayed=%d RelayedSent=%d, want %d and %d", step, counts.Relayed, counts.RelayedSent, relayed, relayedSent)
+		}
+		if r, s := p.peerRelayedCounts(ka); [2]uint64{r, s} != a {
+			t.Errorf("%s: peer a received,sent=%d,%d, want %v", step, r, s, a)
+		}
+		if r, s := p.peerRelayedCounts(kb); [2]uint64{r, s} != b {
+			t.Errorf("%s: peer b received,sent=%d,%d, want %v", step, r, s, b)
+		}
+	}
+
+	feed(epA, epA)
+	poll(t, ctx, func() bool { return p.Counters().ReceiveBatches == 1 })
+	want("admitted receive", 2, 0, [2]uint64{2, 0}, [2]uint64{})
+
+	p.recordRelayedSent(ka)
+	p.recordRelayedSent(kb) // not a peer: only the totals move
+	want("sends", 4, 2, [2]uint64{2, 1}, [2]uint64{})
+
+	p.setPeers(map[key.NodePublic]conn.Endpoint{ka: epA, kb: epB})
+	want("a peer joins", 4, 2, [2]uint64{2, 1}, [2]uint64{})
+
+	p.setPeers(map[key.NodePublic]conn.Endpoint{kb: epB})
+	p.setPeers(map[key.NodePublic]conn.Endpoint{ka: epA, kb: epB})
+	want("a peer leaves and rejoins", 4, 2, [2]uint64{}, [2]uint64{})
+}
+
+func TestPacketConnRelayRefusalRunsUnlocked(t *testing.T) {
+	ka, kb := key.NewNode().Public(), key.NewNode().Public()
+	epA, epB, stranger := taggedEndpoint{id: 1}, taggedEndpoint{id: 2}, taggedEndpoint{id: 9}
+	var p *packetConn
+	var mu sync.Mutex
+	var refused []key.NodePublic
+	onRefusal := func(k key.NodePublic) {
+		// The callback runs on the receive worker, which must not hold p.mu.
+		if !p.mu.TryLock() {
+			t.Error("onRelayRefusal ran with packetConn.mu held")
+		} else {
+			p.mu.Unlock()
+		}
+		mu.Lock()
+		refused = append(refused, k)
+		mu.Unlock()
+	}
+	p, feed := feedRelayed(t, func(protocol.NodeKey) bool { return false }, onRefusal)
+	p.setPeers(map[key.NodePublic]conn.Endpoint{ka: epA, kb: epB})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	refusals := func() []key.NodePublic {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]key.NodePublic(nil), refused...)
+	}
+
+	// One refusal per peer per batch; a datagram from a source that is no peer
+	// is refused by the gate too but names no peer.
+	feed(epA, epA, epB, stranger)
+	poll(t, ctx, func() bool { return len(refusals()) == 2 })
+	feed(epA)
+	poll(t, ctx, func() bool { return len(refusals()) == 3 })
+	if got, want := refusals(), []key.NodePublic{ka, kb, ka}; !slices.Equal(got, want) {
+		t.Errorf("refused peers=%v, want %v", got, want)
+	}
+	if counts := p.Counters(); counts.RelayedDrops != 5 || counts.ReceiveBatches != 0 || counts.NoEndpointDrops != 0 {
+		t.Errorf("counters=%+v, want 5 relayed drops and no delivered batch", counts)
+	}
+	if r, _ := p.peerRelayedCounts(ka); r != 0 {
+		t.Errorf("refused datagrams counted as received for peer a: %d", r)
+	}
 }
 
 func TestReceiveFunctionsClassifiedByName(t *testing.T) {
@@ -395,12 +391,15 @@ func TestReceiveFunctionsClassifiedByName(t *testing.T) {
 	// receiveAt starts a packet conn over those names, makes the function at
 	// index deliver one packet from a known peer while the relayed-data check
 	// refuses every peer, and returns the conn once its counters show the packet.
-	receiveAt := func(t *testing.T, index int) *packetConn {
+	// It also returns what the subscriber took and the peers named in refusals.
+	receiveAt := func(t *testing.T, index int) (*packetConn, *collector, chan key.NodePublic) {
 		t.Helper()
 		b := &fixtureBind{closed: make(chan struct{})}
 		blocked := func([]byte, []conn.ReceivedPacket) (int, error) { <-b.closed; return 0, net.ErrClosed }
 		ready := make(chan struct{})
 		ep := fixtureEndpoint{}
+		peer := key.NewNode().Public()
+		refused := make(chan key.NodePublic, 4)
 		sent := false
 		fns := []conn.ReceiveFunc{blocked, blocked, blocked}
 		fns[index] = func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
@@ -412,46 +411,57 @@ func TestReceiveFunctionsClassifiedByName(t *testing.T) {
 			packets[0] = conn.ReceivedPacket{Size: copy(slab, "data"), Endpoint: ep}
 			return 1, nil
 		}
-		p, err := newNamedPacketConn(b, fns, names, func(protocol.NodeKey) bool { return false })
+		p, err := newNamedPacketConn(b, fns, names, func(protocol.NodeKey) bool { return false }, func(k key.NodePublic) { refused <- k })
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = p.Close() })
-		p.setPeers(map[key.NodePublic]conn.Endpoint{key.NewNode().Public(): ep})
+		p.setPeers(map[key.NodePublic]conn.Endpoint{peer: ep})
+		var c collector
+		subscribeTo(t, p, c.deliver, noErr)
 		close(ready)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		poll(t, ctx, func() bool { c := p.Counters(); return c.UDP4+c.UDP6+c.Relayed == 1 })
-		return p
+		poll(t, ctx, func() bool { n := p.Counters(); return n.UDP4+n.UDP6+n.Relayed == 1 })
+		return p, &c, refused
 	}
 	for _, tc := range []struct {
 		index int
 		gated bool
 	}{{0, true}, {1, false}, {2, false}} {
 		t.Run(names[tc.index], func(t *testing.T) {
-			p := receiveAt(t, tc.index)
-			c := p.Counters()
+			p, c, refused := receiveAt(t, tc.index)
+			counts := p.Counters()
 			where := fmt.Sprintf("function named %s at index %d", names[tc.index], tc.index)
 			wantDrops := uint64(0)
 			if tc.gated {
 				wantDrops = 1
 			}
-			if c.RelayedDrops != wantDrops {
-				t.Errorf("%s: RelayedDrops=%d, want %d", where, c.RelayedDrops, wantDrops)
+			if counts.RelayedDrops != wantDrops {
+				t.Errorf("%s: RelayedDrops=%d, want %d", where, counts.RelayedDrops, wantDrops)
 			}
-			if gotRelayed := c.Relayed == 1; gotRelayed != tc.gated {
-				t.Errorf("%s: Relayed counter=%d, UDP4=%d, UDP6=%d", where, c.Relayed, c.UDP4, c.UDP6)
+			if gotRelayed := counts.Relayed == 1; gotRelayed != tc.gated {
+				t.Errorf("%s: Relayed counter=%d, UDP4=%d, UDP6=%d", where, counts.Relayed, counts.UDP4, counts.UDP6)
 			}
 			if tc.gated {
-				_ = p.SetReadDeadline(time.Now().Add(-time.Second))
-				if _, _, err := p.ReadFrom(make([]byte, 64)); !errors.Is(err, os.ErrDeadlineExceeded) {
-					t.Errorf("%s: refused datagram was delivered, ReadFrom error=%v", where, err)
+				select {
+				case <-refused:
+				case <-time.After(5 * time.Second):
+					t.Errorf("%s: the refusal was not reported", where)
+				}
+				if got := c.take(); len(got) != 0 {
+					t.Errorf("%s: refused datagram was delivered: %q", where, got)
 				}
 				return
 			}
-			_ = p.SetReadDeadline(time.Now().Add(time.Second))
-			if n, _, err := p.ReadFrom(make([]byte, 64)); err != nil || n != len("data") {
-				t.Errorf("%s: ReadFrom n=%d error=%v, want the datagram", where, n, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			poll(t, ctx, func() bool { return len(c.take()) == 1 })
+			if got := c.take(); got[0] != "data" {
+				t.Errorf("%s: delivered %q, want the datagram", where, got)
+			}
+			if len(refused) != 0 {
+				t.Errorf("%s: a conn that was not relayed reported a refusal", where)
 			}
 		})
 	}
@@ -467,29 +477,12 @@ func TestReceiveFunctionsClassifiedByName(t *testing.T) {
 			for i := range fns {
 				fns[i] = blocked
 			}
-			p, err := newNamedPacketConn(b, fns, got, func(protocol.NodeKey) bool { return true })
+			p, err := newNamedPacketConn(b, fns, got, func(protocol.NodeKey) bool { return true }, nil)
 			if p != nil {
 				_ = p.Close()
 			}
 			if err == nil || p != nil {
 				t.Fatalf("receive names %v: error=%v, conn=%v, want a refusal and no conn", got, err, p != nil)
-			}
-		})
-	}
-}
-
-func BenchmarkPacketConnReadFrom(b *testing.B) {
-	for _, size := range []int{2, 64} {
-		b.Run(fmt.Sprint(size), func(b *testing.B) {
-			p := fixturePacketConn(b, size)
-			buf := make([]byte, 1200)
-			b.ReportAllocs()
-			b.SetBytes(int64(len(buf)))
-			b.ResetTimer()
-			for b.Loop() {
-				if _, _, err := p.ReadFrom(buf); err != nil {
-					b.Fatal(err)
-				}
 			}
 		})
 	}

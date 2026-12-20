@@ -13,7 +13,6 @@ import (
 	"github.com/darthShadow/shunpike/device/internal/policy"
 	"github.com/darthShadow/shunpike/engine"
 	"github.com/darthShadow/shunpike/engine/coordclient"
-	"github.com/darthShadow/shunpike/engine/peerhttp3"
 )
 
 func TestCredentialRequestCarriesTheNodeKeyAndIsFenced(t *testing.T) {
@@ -466,7 +465,7 @@ func TestKnobChangeCallsSetPolicyAndKeepsTheEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.mu.Lock()
-	policies := append([]peerhttp3.Policy(nil), s.policies...)
+	policies := append([]engine.Policy(nil), s.policies...)
 	s.mu.Unlock()
 	if len(policies) != 2 {
 		t.Fatalf("SetPolicy calls = %d, want 2", len(policies))

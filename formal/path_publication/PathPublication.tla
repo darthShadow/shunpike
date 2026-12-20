@@ -77,7 +77,7 @@ Min(a, b) == IF a < b THEN a ELSE b
 \* A published value (magicsock.DirectPath); the zero value means "none".
 ZeroPub == [addr |-> NoAddr, disco |-> NoDisco, until |-> 0, hold |-> FALSE]
 
-\* The engine's record (directPath, engine/engine.go:142-148); pushedAt stands for pushedAt and lastPong,
+\* The engine's record (directPath, engine/engine.go:152-158); pushedAt stands for pushedAt and lastPong,
 \* which a direct push sets to the same instant and a hold never advances. epoch and lg
 \* are ghosts: the rebind count and the lease generation the publication began in.
 NoRec == [on |-> FALSE, addr |-> NoAddr, disco |-> NoDisco, until |-> 0, pushedAt |-> 0, epoch |-> 0, lg |-> 0]
@@ -157,10 +157,10 @@ MarkNone(p) ==
 \* The engine's callback for one published value
 \* ---------------------------------------------------------------------------
 
-\* A direct push (storeDirectPath, engine/magicsock_options.go:119-146): stored only when the peer is
+\* A direct push (storeDirectPath, engine/magicsock_options.go:127-151): stored only when the peer is
 \* leased under Disco, the engine is open and the permit is open.
 DirectOK(p, v) == eDisco[p] # NoDisco /\ eDisco[p] = v.disco /\ ~closed /\ permit
-\* A hold push (holdDirectPath, engine/magicsock_options.go:107-117): never creates a record, never advances
+\* A hold push (holdDirectPath, engine/magicsock_options.go:115-125): never creates a record, never advances
 \* pushedAt; lowers ValidUntil on a live record with the same Addr and Disco.
 HoldPush(p, v) == IF Live(p) /\ rec[p].addr = v.addr /\ rec[p].disco = v.disco THEN [rec[p] EXCEPT !.until = Min(rec[p].until, v.until)] ELSE rec[p]
 
@@ -280,7 +280,7 @@ MsNewEndpoint(p, i, kind) ==
        /\ MutFrame
 
 \* SetPeers' calls into magicsock (peers.go:133-155), each under the Conn lock.
-MsRemovePeer(p) ==    \* RemovePeer -> stopAndReset (magicsock.go:3608-3624, peermap.go:233-237, endpoint.go:2586-2609)
+MsRemovePeer(p) ==    \* RemovePeer -> stopAndReset (magicsock.go:3621-3637, peermap.go:233-237, endpoint.go:2586-2609)
     LET i == cur[p]
         s == inst[p][i]
     IN /\ "remove" \in todo[p] /\ s.alive
@@ -288,7 +288,7 @@ MsRemovePeer(p) ==    \* RemovePeer -> stopAndReset (magicsock.go:3608-3624, pee
        /\ todo' = [todo EXCEPT ![p] = @ \ {"remove"}]
        /\ UNCHANGED <<now, E, setp, reb, epoch, lg, ev, cur, falseNone, vb, due>>
 
-MsSwapDisco(p) ==     \* SetNetworkMap -> updateFromNode -> changedActiveDiscoLocked (endpoint.go:1958-1962, :1992; magicsock.go:3538-3542)
+MsSwapDisco(p) ==     \* SetNetworkMap -> updateFromNode -> changedActiveDiscoLocked (endpoint.go:1958-1962, :1992; magicsock.go:3551-3555)
     LET i == cur[p]
         s == inst[p][i]
         ns == [s EXCEPT !.trust = 0, !.hold = NoAddr, !.holdUntil = 0, !.disco = eDisco[p]]
@@ -363,7 +363,7 @@ SetPeersEnd ==
 
 DropAll == [p \in Peers |-> NoRec]
 
-\* Engine.Rebind (port.go:65-92), under applyMu: drop, unlock e.mu, magic.Rebind(), drop again, ReSTUN.
+\* Engine.Rebind (port.go:64-91), under applyMu: drop, unlock e.mu, magic.Rebind(), drop again, ReSTUN.
 RebindDrop1 ==
     /\ reb = "idle" /\ setp = "idle" /\ ~closed /\ epoch < MaxEpoch /\ ev < MaxEvents
     /\ rec' = DropAll
@@ -374,7 +374,7 @@ RebindDrop1 ==
 RebindReset(s) ==    \* noteConnectivityChange -> revalidateLocked (endpoint.go:2155-2177, :204-219)
     IF s.alive THEN [s EXCEPT !.hold = NoAddr, !.holdUntil = 0, !.trust = now, !.fe = epoch + 1] ELSE s
 
-\* resetEndpointStates walks the peer map (magicsock.go:4247-4253): an unborn or removed instance is not in it.
+\* resetEndpointStates walks the peer map (magicsock.go:4260-4266): an unborn or removed instance is not in it.
 RbPubs(p, i) ==
     IF inst[p][i].alive
     THEN PubsOf("rebindReset", inst[p][i], RebindReset(inst[p][i]))
@@ -383,10 +383,10 @@ RbInst(p, i) ==
     LET s == RebindReset(inst[p][i]) IN
     [s EXCEPT !.pubNZ = IF RbPubs(p, i) = <<>> THEN s.pubNZ ELSE RbPubs(p, i)[Len(RbPubs(p, i))].v.addr # NoAddr]
 
-\* Conn.Rebind resets every endpoint under the Conn lock (resetEndpointStates, magicsock.go:4213-4242).
+\* Conn.Rebind resets every endpoint under the Conn lock (resetEndpointStates, magicsock.go:4226-4255).
 \* Upstream's Conn.Rebind skips the reset when the IPv4 bind fails (it returns first, takes no Conn or
 \* endpoint lock and publishes nothing). With DirectPathRecovery it resets after a failed bind too
-\* (magicsock.go:4216-4228). ok is whether the bind succeeded; the red run for that early return sets
+\* (magicsock.go:4229-4241). ok is whether the bind succeeded; the red run for that early return sets
 \* this to ok.
 ResetsOnRebind(ok) == TRUE
 
@@ -412,8 +412,8 @@ RebindDrop2 ==
     /\ win' = Invalidate
     /\ UNCHANGED <<now, closed, permit, eDisco, ttd, setp, todo, epoch, lg, ev, M, falseNone, vb, due>>
 
-\* Engine.Rebind's last step is ReSTUN (port.go:91, after checkPort :90). It takes
-\* the Conn lock (magicsock.go:3993-3995), so it waits for a Conn-locked mutator that has not
+\* Engine.Rebind's last step is ReSTUN (port.go:90, after checkPort :89). It takes
+\* the Conn lock (magicsock.go:4006-4008), so it waits for a Conn-locked mutator that has not
 \* published yet; Engine.Rebind returns after it. Nothing orders it before the second drop.
 RebindEnd ==
     /\ reb = "second" /\ ConnFree
@@ -426,7 +426,7 @@ PermitClose ==
     /\ win' = Invalidate
     /\ UNCHANGED <<now, closed, eDisco, rec, ttd, setp, todo, reb, epoch, lg, M, falseNone, vb, due>>
 
-\* Close takes applyMu (engine.go:316), so it cannot run inside SetPeers or Rebind.
+\* Close takes applyMu (engine.go:407), so it cannot run inside SetPeers or Rebind.
 EngClose ==
     /\ ~closed /\ ev < MaxEvents /\ setp = "idle" /\ reb = "idle"
     /\ closed' = TRUE /\ ev' = ev + 1
@@ -438,7 +438,7 @@ Tick ==
     /\ win' = Invalidate
     /\ UNCHANGED <<E, G, M, falseNone, vb, due>>
 
-\* Path, Registration and LiveConfirmations read one record under e.mu (engine/path.go:133-177,
+\* Path, Registration and LiveConfirmations read one record under e.mu (engine/path.go:132-176,
 \* engine/registration.go:73-92, engine/observed.go:55-68).
 \* A read that returns a live record changes nothing the model observes, so only a none read
 \* that an open window can see is a step.

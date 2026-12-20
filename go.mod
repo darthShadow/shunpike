@@ -59,8 +59,8 @@ require (
 	k8s.io/klog/v2 v2.140.0 // indirect
 )
 
-replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.3
+replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.6
 
-replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261218153935-59b164f9186a
+replace tailscale.com => github.com/darthShadow/tailscale v1.106.7-shunpike.1
 
 tool github.com/google/go-licenses/v2

@@ -104,15 +104,14 @@ func (e *Engine) liveDirectLocked(k key.NodePublic) (directPath, bool) {
 	return r, r.timely(time.Now(), mono.Now())
 }
 
-// pruneLapsedLocked deletes every record whose time bounds have passed and wakes
-// registration if it deleted one. It is how a lapse reaches registration with no
-// reader; the expiry loop calls it at each record's deadline.
+// pruneLapsedLocked deletes every record whose time bounds have passed, which
+// wakes registration and advances the peer's epoch. It is how a lapse reaches
+// registration with no reader; the expiry loop calls it at each record's deadline.
 func (e *Engine) pruneLapsedLocked() {
 	now, monoNow := time.Now(), mono.Now()
 	for k, r := range e.paths {
 		if !r.timely(now, monoNow) {
-			delete(e.paths, k)
-			e.notifyRegistration()
+			e.writePathLocked(k, pathRemove, directPath{}, causeLapsed)
 		}
 	}
 }
