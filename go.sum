@@ -54,8 +54,8 @@ github.com/creachadair/msync v0.10.1 h1:14jT5Ujob64Zp2D3ZcUidayDMoXikhmYN8xBxEuP
 github.com/creachadair/msync v0.10.1/go.mod h1:dFf4Z0cxE2nibFmAdq5OqTuGn++GgEqA9JuKH+7ceSA=
 github.com/creachadair/taskgroup v0.14.4 h1:ttR8StLWmYA1O6x96YlTpQLXjKyRpO4RBo+OcO6W6C0=
 github.com/creachadair/taskgroup v0.14.4/go.mod h1:uhCtIEsa7zpeMAFixddhCYjbJi7e4JMyU7OXUygkSsg=
-github.com/darthShadow/quic-go v0.66.0-shunpike.6 h1:NVwegj9bTYMhkUm6iBuN+TF19jNXec8by+ca5kvdadY=
-github.com/darthShadow/quic-go v0.66.0-shunpike.6/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
+github.com/darthShadow/quic-go v0.66.0-shunpike.7 h1:sRXb/OMmqpyTZ3LLaZm99Y53bqnA23hzNHKhz9A1z50=
+github.com/darthShadow/quic-go v0.66.0-shunpike.7/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
 github.com/darthShadow/tailscale v1.106.7-shunpike.1 h1:Cp9AlGFOEk/DqJkgdzkXioM97Y7aPeICjVKcris0cF4=
 github.com/darthShadow/tailscale v1.106.7-shunpike.1/go.mod h1:08g+sbSF/Fp0Ax7W+vbaiuGBdoy9U8V+9v3ipvgUodU=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

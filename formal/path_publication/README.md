@@ -86,15 +86,15 @@ Each action cites the code it stands for. `scripts/verify-formal.sh` reads this 
 | `MsSwapDisco` | `tailscale.com/wgengine/magicsock/endpoint.go:1958-1962` (`changedActiveDiscoLocked`), caller `:1992` in `updateFromNode`. The other callers (`endpoint.go:1942`, `magicsock.go:3553`, `:4984`) are a TSMP key change and a new endpoint, neither a swap that `SetPeers` makes on a live endpoint | Conn and endpoint |
 | `MsRemovePeer` | `tailscale.com/wgengine/magicsock/magicsock.go:3621-3637` (`RemovePeer` deletes the endpoint, which calls `stopAndReset`), `tailscale.com/wgengine/magicsock/endpoint.go:2586-2609` (`stopAndReset`, its clear `:2604`) | Conn and endpoint |
 | `MsAddPeer` | `engine/peers.go:144` (`SetNetworkMap` creates the endpoint), `tailscale.com/wgengine/magicsock/magicsock.go:3281-3293,3551-3562`; no publication | Conn |
-| `RebindDrop1` | `engine/port.go:64-74` (`applyMu :65`, drop `:72`, unlock `:73`); the drop removes each record through `writePathLocked` (`engine/port.go:96-104`, `engine/link.go:183-214`) | engine `e.mu` |
+| `RebindDrop1` | `engine/port.go:64-74` (`applyMu :65`, drop `:72`, unlock `:73`); the drop removes each record through `writePathLocked` (`engine/port.go:96-104`, `engine/link.go:218-249`) | engine `e.mu` |
 | `RebindMagic(ok)` | `engine/port.go:75` (`e.magic.Rebind()`), `tailscale.com/wgengine/magicsock/magicsock.go:4226-4255` (`Conn.Rebind`; a failed bind resets too, `:4229-4241`), `:4260-4266` (`resetEndpointStates`), `tailscale.com/wgengine/magicsock/endpoint.go:2155-2177` (`noteConnectivityChange`) | Conn and endpoint (reset) |
 | `RebindDrop2` | `engine/port.go:81-88` (second drop `:83`, `resetRTTLocked :84`) | engine `e.mu` |
 | `RebindEnd` | `engine/port.go:89-90` (`checkPort`, `ReSTUN`), `tailscale.com/wgengine/magicsock/magicsock.go:4006-4008` (`ReSTUN` takes the Conn lock) | Conn |
 | `SetPeersStart`, `SetPeersEnd` | `engine/peers.go:47-76` (`SetPeers`, `applyMu :73`), `:78-132` (`applyPeersLocked`: permit `:79-82`, key-change drop `:103-111`, removal drop `:121-129`, unlock `:132`), `:133-155` (the magicsock calls), `:179-184` (`Expire`), `:194-206` (`expiryLoop`) | engine (`applyMu`, `e.mu`) |
 | `PermitClose` | `engine/permit.go:18-33` | none |
 | `EngClose` | `engine/engine.go:389-444` (`applyMu :407`, `closed = true :409`, `applyMu` released `:416`, handler wait `:418`, endpoint, adapter and socket closes `:422-435`) | engine (`applyMu`, `e.mu`) |
-| `OnPublish` | `engine/magicsock_options.go:37-43` (`DirectPathFunc`), `:85-105` (`directPathPublished`; `ProbeNow` runs only after a store, `:94-97`), `:107-113` (clear), `:115-125` (hold), `:127-151` (store); the record `engine/engine.go:152-158`; every store, hold and removal of the record goes through `engine/link.go:183-214` (`writePathLocked`, the only writer of the record map: its record write is the one the model's step makes, and the epoch, registration wake and watcher mark it adds under the same `e.mu` change no modeled state) | engine `e.mu` |
-| `EngReadAtomic` | `engine/path.go:79-81,96-105` (`timely`, `liveDirectLocked`), `:132-176` (`Path`, `pathLocked`), `engine/link.go:284-315` (`linkLocked`, `readLink`: `Link`'s read takes `pathLocked`'s live-record test, with the same unlocked status read and recheck as `Path`), `engine/registration.go:73-92`, `engine/observed.go:55-68`; the bound `LifeTicks` stands for `engine/confirm.go:17-30` (`confirmationLifetime`, which `timely` and `deadline` read at `engine/path.go:80,85`) | engine `e.mu` |
+| `OnPublish` | `engine/magicsock_options.go:37-43` (`DirectPathFunc`), `:85-105` (`directPathPublished`; `ProbeNow` runs only after a store, `:94-97`), `:107-113` (clear), `:115-125` (hold), `:127-151` (store); the record `engine/engine.go:152-158`; every store, hold and removal of the record goes through `engine/link.go:218-249` (`writePathLocked`, the only writer of the record map: its record write is the one the model's step makes, and the epoch, registration wake and watcher mark it adds under the same `e.mu` change no modeled state) | engine `e.mu` |
+| `EngReadAtomic` | `engine/path.go:79-81,96-105` (`timely`, `liveDirectLocked`), `:132-176` (`Path`, `pathLocked`), `engine/link.go:319-350` (`linkLocked`, `readLink`: `Link`'s read takes `pathLocked`'s live-record test, with the same unlocked status read and recheck as `Path`), `engine/registration.go:73-92`, `engine/observed.go:55-68`; the bound `LifeTicks` stands for `engine/confirm.go:17-30` (`confirmationLifetime`, which `timely` and `deadline` read at `engine/path.go:80,85`) | engine `e.mu` |
 
 ## Red Runs
 
@@ -150,7 +150,7 @@ git log -1 -S'Fingerprint: <recorded fingerprint>' -- ':(top)formal/path_publica
 A resync records only the new fingerprint, in the one commit that changes the covered code and the model.
 
 Fork pin: v1.106.7-shunpike.1 (fork commit 06ce50430)
-Fingerprint: db703df132e7f00a8a980c5960b69c596be3bbc14cf399fb683d095f0b2ce764
+Fingerprint: ddf150e559df890009f0c0ebbab57c89fa284a71b4a3299d45b37bc09e250547
 
 ## Resync
 

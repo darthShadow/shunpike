@@ -90,6 +90,29 @@ type ConnStats struct {
 	BytesLost        uint64        `json:"bytes_lost"`
 	PacketsLost      uint64        `json:"packets_lost"`
 	Datagrams        bool          `json:"datagrams"`
+	SendRate         SendRate      `json:"send_rate"`
+	MTU              uint16        `json:"mtu"`
+}
+
+// SendRate is a connection's delivery-rate estimate on its active path, as the
+// sender's congestion controller reports it. It is the zero value when the
+// connection has no estimate: its sender gives none or it has delivered no data
+// yet.
+//
+// BitsPerSecond saturates at the largest uint64. AppLimited means the sample
+// behind the estimate was taken while the sender was not filling the path, so
+// the path may carry more. SampledAt is when data was last delivered, not when
+// the estimate was read: a connection that sends again after an idle period
+// does not move it.
+//
+// Stale means SampledAt is before the start of the peer's current path epoch
+// (Link.EpochStart), so the estimate may describe another path. It is false
+// for a zero SampledAt.
+type SendRate struct {
+	BitsPerSecond uint64    `json:"bits_per_second"`
+	AppLimited    bool      `json:"app_limited"`
+	SampledAt     time.Time `json:"sampled_at"`
+	Stale         bool      `json:"stale"`
 }
 
 // pathCause is why the engine last removed a peer's direct-path record.
@@ -171,6 +194,18 @@ func (s *linkState) markDirty(k key.NodePublic) {
 		w.dirty[k] = struct{}{}
 		signal(w.wake)
 	}
+}
+
+// epochStart is when k's current path epoch began. It is the zero time before
+// k's first direct path and after k leaves the peer set. It takes e.mu for
+// reading, so no caller may hold e.mu.
+func (e *Engine) epochStart(k key.NodePublic) time.Time {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if pl := e.links.peers[k]; pl != nil {
+		return pl.epochStart
+	}
+	return time.Time{}
 }
 
 // forget drops k's link state when k leaves the peer set, and tells the
@@ -330,7 +365,7 @@ func (e *Engine) Link(peer protocol.NodeKey) Link {
 	// A connection's statistics are read with no engine lock held.
 	l.Conns = make([]ConnStats, 0, len(cs))
 	for _, c := range cs {
-		l.Conns = append(l.Conns, c.Stats())
+		l.Conns = append(l.Conns, c.stats(l.EpochStart))
 	}
 	return l
 }

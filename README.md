@@ -45,6 +45,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 - A receive subscription: a packet connection that opts in hands each datagram to the `Transport` on its own receive goroutine, with no listen goroutine. The engine's endpoint always uses it.
 - `Config.BlockReceiveQueue`, which makes a full connection queue wait instead of dropping, pausing the goroutine that delivered the packet, and every connection it delivers to, meanwhile. The engine sets it only on an engine that does not serve.
 - A `shunpike_research` build tag that compiles tuning controls and diagnostic counters. Default builds exclude them.
+- Each connection's delivery-rate estimate and path MTU in `ConnectionStats`.
 
 ### Tailscale
 
@@ -63,7 +64,7 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 A consumer module must add the same two `replace` lines to its own `go.mod`. Go ignores `replace` directives in a dependency's `go.mod`, so the lines in this repository do not reach the consumer.
 
 ```
-replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.6
+replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.7
 
 replace tailscale.com => github.com/darthShadow/tailscale v1.106.7-shunpike.1
 ```

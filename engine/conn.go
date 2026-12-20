@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -94,8 +95,15 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return b, translateError(err)
 }
 
-// Stats returns the connection's QUIC state.
-func (c *Conn) Stats() ConnStats {
+// Stats returns the connection's QUIC state. It takes the engine's lock for
+// reading to learn when the peer's path epoch began, so call it with no
+// engine lock held.
+func (c *Conn) Stats() ConnStats { return c.stats(c.e.epochStart(c.peerKey)) }
+
+// stats is Stats judged against epochStart, the start of the peer's current path
+// epoch. Engine.Link passes the EpochStart it returns, so each connection's
+// SendRate.Stale agrees with it. stats takes no engine lock.
+func (c *Conn) stats(epochStart time.Time) ConnStats {
 	s := c.raw.ConnectionStats()
 	return ConnStats{
 		ID: c.id, Protocol: c.proto.Name, Dialed: c.dialed, Opened: c.opened, Handshake: c.handshake,
@@ -105,6 +113,25 @@ func (c *Conn) Stats() ConnStats {
 		PacketsSent: s.PacketsSent, PacketsReceived: s.PacketsReceived,
 		BytesLost: s.BytesLost, PacketsLost: s.PacketsLost,
 		Datagrams: c.datagrams,
+		SendRate:  newSendRate(s, epochStart),
+		MTU:       s.MTU,
+	}
+}
+
+// newSendRate converts quic-go's delivery-rate fields, which it reads from one
+// snapshot, into a SendRate judged against the start of the peer's path epoch.
+// Both times carry Go monotonic clock readings, so Before compares them on the
+// monotonic clock.
+func newSendRate(s quic.ConnectionStats, epochStart time.Time) SendRate {
+	bps := uint64(math.MaxUint64)
+	if s.DeliveryRate <= math.MaxUint64/8 {
+		bps = s.DeliveryRate * 8
+	}
+	return SendRate{
+		BitsPerSecond: bps,
+		AppLimited:    s.DeliveryRateAppLimited,
+		SampledAt:     s.DeliveryRateTime,
+		Stale:         !s.DeliveryRateTime.IsZero() && s.DeliveryRateTime.Before(epochStart),
 	}
 }
 

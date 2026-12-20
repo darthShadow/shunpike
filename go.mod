@@ -59,7 +59,7 @@ require (
 	k8s.io/klog/v2 v2.140.0 // indirect
 )
 
-replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.6
+replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.7
 
 replace tailscale.com => github.com/darthShadow/tailscale v1.106.7-shunpike.1
 

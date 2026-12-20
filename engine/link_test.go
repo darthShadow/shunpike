@@ -2,11 +2,14 @@ package engine
 
 import (
 	"context"
+	"math"
 	"net/netip"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
@@ -492,5 +495,139 @@ func TestEpochSequenceOnRealEngine(t *testing.T) {
 	poll(t, ctx, direct)
 	if back := d.Link(hostKey); back.Epoch == 0 || seen[back.Epoch] {
 		t.Fatalf("epoch %d after rejoining, want a value the engine never issued (seen %v)", back.Epoch, seen)
+	}
+}
+
+// A SendRate carries quic-go's three delivery-rate fields in bits per second
+// and is stale only when its sample is from before the epoch: a connection with
+// no estimate is never stale, and a rate too large for a uint64 saturates.
+func TestNewSendRate(t *testing.T) {
+	epochStart := time.Now()
+	before, after := epochStart.Add(-time.Second), epochStart.Add(time.Second)
+	for _, tc := range []struct {
+		name string
+		in   quic.ConnectionStats
+		want SendRate
+	}{
+		{"no estimate", quic.ConnectionStats{}, SendRate{}},
+		{"sampled this epoch", quic.ConnectionStats{DeliveryRate: 1_000, DeliveryRateAppLimited: true, DeliveryRateTime: after}, SendRate{BitsPerSecond: 8_000, AppLimited: true, SampledAt: after}},
+		{"sampled before the epoch", quic.ConnectionStats{DeliveryRate: 1_000, DeliveryRateTime: before}, SendRate{BitsPerSecond: 8_000, SampledAt: before, Stale: true}},
+		{"sampled when the epoch began", quic.ConnectionStats{DeliveryRate: 1_000, DeliveryRateTime: epochStart}, SendRate{BitsPerSecond: 8_000, SampledAt: epochStart}},
+		{"largest rate that fits", quic.ConnectionStats{DeliveryRate: math.MaxUint64 / 8, DeliveryRateTime: after}, SendRate{BitsPerSecond: math.MaxUint64 &^ 7, SampledAt: after}},
+		{"rate too large saturates", quic.ConnectionStats{DeliveryRate: math.MaxUint64/8 + 1, DeliveryRateTime: after}, SendRate{BitsPerSecond: math.MaxUint64, SampledAt: after}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := newSendRate(tc.in, epochStart); got != tc.want {
+				t.Errorf("newSendRate(%+v) = %+v, want %+v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// dialedWithSendRate dials the rig's host, echoes 256 KiB and returns the
+// connection once it reports a send rate, which waits for the transfer's ACKs.
+func dialedWithSendRate(t *testing.T, ctx context.Context, rig *routerRig) *Conn {
+	t.Helper()
+	mustHandle(t, rig.host, echoProto, echoHandler)
+	c := rig.mustDial(t, ctx, echoProto)
+	if err := echoStream(ctx, c, strings.Repeat("x", 256<<10)); err != nil {
+		t.Fatal(err)
+	}
+	rateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for c.Stats().SendRate.BitsPerSecond == 0 {
+		select {
+		case <-rateCtx.Done():
+			t.Fatalf("no send rate 5 s after a 256 KiB echo: %+v", c.Stats())
+		case <-tick.C:
+		}
+	}
+	return c
+}
+
+// After a transfer over a direct connection, the connection reports a send rate
+// and an MTU at least the QUIC minimum, from Conn.Stats and from Link.Conns
+// alike, and the rate is not stale. A new epoch that begins after the sample
+// makes the rate stale in both.
+func TestSendRateOnLink(t *testing.T) {
+	rig := newRig(t, rigOpts{})
+	ctx := routerCtx(t)
+	c := dialedWithSendRate(t, ctx, rig)
+
+	hostKey := rig.host.PublicKey()
+	fromLink := func() ConnStats {
+		t.Helper()
+		l := rig.dialer.Link(hostKey)
+		if len(l.Conns) != 1 || l.Conns[0].ID != c.ID() {
+			t.Fatalf("Link conns %+v, want the one dialed connection", l.Conns)
+		}
+		return l.Conns[0]
+	}
+	for name, got := range map[string]ConnStats{"Conn.Stats": c.Stats(), "Link.Conns": fromLink()} {
+		if got.SendRate.BitsPerSecond == 0 || got.SendRate.SampledAt.IsZero() || got.SendRate.Stale || got.MTU < 1200 {
+			t.Errorf("%s send rate %+v, MTU %d; want a rate, a sample time, not stale, and an MTU of at least 1200", name, got.SendRate, got.MTU)
+		}
+	}
+
+	// An epoch that began after any sample the connection can still take.
+	k := nodePublic(hostKey)
+	rig.dialer.mu.Lock()
+	rig.dialer.links.advance(k)
+	rig.dialer.links.peers[k].epochStart = time.Now().Add(time.Hour)
+	rig.dialer.mu.Unlock()
+	for name, got := range map[string]ConnStats{"Conn.Stats": c.Stats(), "Link.Conns": fromLink()} {
+		if !got.SendRate.Stale || got.SendRate.BitsPerSecond == 0 {
+			t.Errorf("%s send rate %+v after a new epoch, want the same rate marked stale", name, got.SendRate)
+		}
+	}
+}
+
+// Link judges each connection's rate against the EpochStart it returns, even
+// while the peer's epoch changes under it: a reader that took the epoch twice
+// would mark a rate stale or fresh against an epoch it did not return. The
+// epoch start flips between the zero time and an hour ahead as fast as the
+// engine lock allows, so no connection is stale at the one and every sampled
+// connection at the other.
+func TestLinkStaleMatchesItsEpochStart(t *testing.T) {
+	rig := newRig(t, rigOpts{})
+	ctx := routerCtx(t)
+	c := dialedWithSendRate(t, ctx, rig)
+	hostKey := rig.host.PublicKey()
+	k := nodePublic(hostKey)
+	d := rig.dialer
+
+	ahead := time.Now().Add(time.Hour)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			at := ahead
+			if i%2 == 0 {
+				at = time.Time{}
+			}
+			d.mu.Lock()
+			d.links.peer(k).epochStart = at
+			d.mu.Unlock()
+		}
+	}()
+	defer func() { close(stop); <-done }()
+
+	for i := range 2000 {
+		l := d.Link(hostKey)
+		if len(l.Conns) != 1 || l.Conns[0].ID != c.ID() {
+			t.Fatalf("Link conns %+v, want the one dialed connection", l.Conns)
+		}
+		sr := l.Conns[0].SendRate
+		if want := !sr.SampledAt.IsZero() && sr.SampledAt.Before(l.EpochStart); sr.Stale != want {
+			t.Fatalf("Link call %d: Stale = %v for a sample at %v and EpochStart %v, want %v", i, sr.Stale, sr.SampledAt, l.EpochStart, want)
+		}
 	}
 }
