@@ -395,3 +395,56 @@ func TestSetPolicyAppliesAtTheNextDial(t *testing.T) {
 		t.Error("the QUIC transport was replaced, want one for the Transport's life")
 	}
 }
+
+// trackedBody records whether the request body was closed.
+type trackedBody struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (b *trackedBody) Close() error { b.closed.Store(true); return nil }
+
+// http.RoundTripper requires RoundTrip to close the request body even when it
+// returns an error, and an upload that hands its body over and gets an early
+// error back would otherwise leak whatever the body holds open.
+func TestTransportClosesRequestBodyOnEarlyErrors(t *testing.T) {
+	pin := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
+	resolved := func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{1}, pin, true }
+	for _, row := range []struct {
+		name string
+		url  string
+		tr   func() *Transport
+	}{
+		{"not https", "http://peer.invalid/up", func() *Transport { return &Transport{Policy: DefaultClientPolicy(), Resolve: resolved} }},
+		{"invalid policy", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: Policy{Loss: "bogus"}, Resolve: resolved} }},
+		{"no resolver", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: DefaultClientPolicy()} }},
+		{"unresolved host", "https://peer.invalid/up", func() *Transport {
+			return &Transport{Policy: DefaultClientPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{}, "", false }}
+		}},
+		{"invalid pin", "https://peer.invalid/up", func() *Transport {
+			return &Transport{Policy: DefaultClientPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{1}, "bogus", true }}
+		}},
+		{"no engine", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: DefaultClientPolicy(), Resolve: resolved} }},
+		{"closed", "https://peer.invalid/up", func() *Transport {
+			tr := &Transport{Engine: &engine.Engine{}, Policy: DefaultClientPolicy(), Resolve: resolved}
+			if err := tr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return tr
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			body := &trackedBody{Reader: strings.NewReader("upload")}
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodPut, row.url, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res, err := row.tr().RoundTrip(r); err == nil || res != nil {
+				t.Fatalf("RoundTrip = %v, %v, want an error", res, err)
+			}
+			if !body.closed.Load() {
+				t.Fatal("the request body stayed open after the error")
+			}
+		})
+	}
+}

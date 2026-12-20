@@ -75,23 +75,31 @@ func (t *Transport) policy() Policy {
 // within the handshake timeout. That includes the re-dial that follows a cached
 // connection found dead. A request that fails on an established connection
 // returns its error at once. Other requests are never replayed by this transport.
+//
+// Like every http.RoundTripper, it closes the request body on every path,
+// including the errors that return before a connection is tried.
 func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r == nil || r.URL == nil || r.URL.Scheme != "https" || r.URL.Host == "" || r.URL.User != nil {
+		closeRequestBody(r)
 		return nil, errors.New("HTTPS peer origin required")
 	}
 	policy := t.policy()
 	if err := policy.Validate(); err != nil {
+		closeRequestBody(r)
 		return nil, err
 	}
 	if t.Resolve == nil {
+		closeRequestBody(r)
 		return nil, errors.New("peer resolver required")
 	}
 	host := r.URL.Hostname()
 	k, pin, ok := t.Resolve(host)
 	if !ok || k.IsZero() {
+		closeRequestBody(r)
 		return nil, fmt.Errorf("unresolved peer host %q", host)
 	}
 	if !validPin(pin) {
+		closeRequestBody(r)
 		return nil, errors.New("invalid TLS pin")
 	}
 	res, err := t.roundTrip(r, host, k, pin)
@@ -136,14 +144,26 @@ func validPin(pin string) bool {
 	return err == nil && len(digest) == sha256.Size
 }
 
+// closeRequestBody closes r's body for a return that does not hand the request
+// to the HTTP/3 transport, which closes it itself. The retry that follows a
+// failed dial runs only for a request without a body, so a second close finds
+// none.
+func closeRequestBody(r *http.Request) {
+	if r != nil && r.Body != nil {
+		_ = r.Body.Close()
+	}
+}
+
 func (t *Transport) roundTrip(r *http.Request, host string, k protocol.NodeKey, pin string) (*http.Response, error) {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
+		closeRequestBody(r)
 		return nil, net.ErrClosed
 	}
 	if t.Engine == nil {
 		t.mu.Unlock()
+		closeRequestBody(r)
 		return nil, errors.New("engine required")
 	}
 	if t.udp == nil {

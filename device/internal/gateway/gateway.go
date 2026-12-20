@@ -773,6 +773,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Host = rt.host
 	resp, err := tr.RoundTrip(req)
+	// Upstream has answered; what the gateway waits on from here is the player.
+	rq.waitingSince.Store(0)
 	if err != nil {
 		if ctx.Err() == nil {
 			g.logUpstreamError(rt.id, err, r, inject)
@@ -791,14 +793,108 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.cfg.Hooks.Misdirected(rt.ref())
 	}
 	copyEndToEnd(w.Header(), resp.Header)
+	trailers := announceTrailers(w.Header(), resp)
+	if len(trailers) > 0 && r.Method != http.MethodHead && statusHasBody(resp.StatusCode) {
+		// The server writes trailers only to a chunked response, and a length
+		// turns chunking off.
+		w.Header().Del("Content-Length")
+	}
 	if resp.StatusCode == http.StatusNotModified {
 		w.Header().Del("Location")
 	}
 	w.WriteHeader(resp.StatusCode)
+	// The server has the headers now, and it writes each announced name's value
+	// in the header map as a trailer too. A field that upstream sent as a header
+	// and as a trailer, or as a header only, would repeat its header value there.
+	for _, name := range trailers {
+		w.Header().Del(name)
+	}
 	if r.Method == http.MethodHead {
 		return
 	}
-	g.stream(ctx, w, resp.Body, rt, rq)
+	rc := http.NewResponseController(w)
+	defer interruptWrites(ctx, rc)()
+	// A response that has no length, or that is an event stream, gives the player
+	// its headers before the first body byte, which may be far off. A response
+	// with a length keeps its headers until the first chunk.
+	if resp.ContentLength < 0 || isEventStream(resp.Header) {
+		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return
+		}
+	}
+	g.stream(ctx, w, rc, resp, rt, rq)
+}
+
+// isEventStream reports whether h declares a server-sent event stream.
+func isEventStream(h http.Header) bool {
+	mt, _, _ := strings.Cut(h.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(mt), "text/event-stream")
+}
+
+// interruptWrites makes a Write or Flush to the player that a cancel of ctx finds
+// blocked fail at once, by setting the connection's write deadline to now: a
+// player that stopped reading would otherwise hold the handler, and the route's
+// close or cancel with it, until the player read again or the connection broke.
+// The returned function ends the guard and must run before the handler returns,
+// because rc is not valid after that.
+func interruptWrites(ctx context.Context, rc *http.ResponseController) (end func()) {
+	ran := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(ran)
+		// A writer without deadlines has nothing to interrupt.
+		_ = rc.SetWriteDeadline(time.Now())
+	})
+	return func() {
+		if !stop() {
+			<-ran
+		}
+	}
+}
+
+// announceTrailers sets dst's Trailer field to the trailer fields that upstream
+// announced: the keys of resp.Trailer for a transport that fills them with the
+// headers, and the tokens of the response's own Trailer field for one that fills
+// resp.Trailer only when the body ends. A player gets the names before the body
+// and the values after it. A blank name is skipped. It returns the names it
+// announced, sorted and without repeats.
+func announceTrailers(dst http.Header, resp *http.Response) []string {
+	var names []string
+	add := func(name string) {
+		if name = strings.TrimSpace(name); name != "" {
+			names = append(names, http.CanonicalHeaderKey(name))
+		}
+	}
+	for k := range resp.Trailer {
+		add(k)
+	}
+	for _, v := range resp.Header.Values("Trailer") {
+		for f := range strings.SplitSeq(v, ",") {
+			add(f)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
+	dst.Set("Trailer", strings.Join(names, ", "))
+	return names
+}
+
+// statusHasBody reports whether a response with the status code carries a body.
+func statusHasBody(code int) bool {
+	return (code < 100 || code >= 200) && code != http.StatusNoContent && code != http.StatusNotModified
+}
+
+// copyTrailers sets the trailers that upstream sent after the body on dst, for the
+// server to write after the last chunk. The prefix marks a trailer that the
+// response header did not announce as well as one that it did.
+func copyTrailers(dst http.Header, trailer http.Header) {
+	end := http.Header{}
+	copyEndToEnd(end, trailer)
+	for k, vs := range end {
+		dst[http.TrailerPrefix+k] = vs
+	}
 }
 
 // failed reports an upstream failure of rt to the hook.
@@ -808,15 +904,16 @@ func (g *Gateway) failed(rt *route) {
 	}
 }
 
-// stream copies body to w through one bounded buffer and meters the upstream
-// read time into the route's meter, which spans every request of the route. An
-// upstream read failure aborts the player's connection, so the player sees a
-// failure and not a truncated success.
-func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, body io.Reader, rt *route, rq *request) {
+// stream copies resp's body to w through one bounded buffer and meters the
+// upstream read time into the route's meter, which spans every request of the
+// route. A failed write or flush ends the copy. An upstream read failure aborts
+// the player's connection, so the player sees a failure and not a truncated
+// success. When the body ends, the trailers upstream sent follow it.
+func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, rc *http.ResponseController, resp *http.Response, rt *route, rq *request) {
 	bp := g.pool.Get().(*[]byte)
 	defer g.pool.Put(bp)
 	buf := *bp
-	rc := http.NewResponseController(w)
+	body := resp.Body
 	for {
 		start := g.now()
 		rq.waitingSince.Store(start.UnixNano())
@@ -834,9 +931,13 @@ func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, body io.Rea
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return
 			}
-			_ = rc.Flush()
+			if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
+				return
+			}
 		}
 		if rerr == io.EOF {
+			// The transport has filled resp.Trailer by now.
+			copyTrailers(w.Header(), resp.Trailer)
 			return
 		}
 		if rerr != nil {
