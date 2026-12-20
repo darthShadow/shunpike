@@ -1,4 +1,6 @@
 // Command peerhttp3 runs a server or a timed client over a static peer graph.
+// A throughput run downloads through the peer services of engine/peersvc; a
+// range run requests a file over HTTP/3.
 package main
 
 import (
@@ -19,11 +21,9 @@ import (
 	"math/big"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,7 +31,29 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/engine"
 	"github.com/darthShadow/shunpike/engine/peerhttp3"
+	"github.com/darthShadow/shunpike/engine/peersvc"
 )
+
+// The server's test budget. The command runs between two peers that lease
+// each other, so a client may ask for any transfer a run needs. The limits only
+// keep a request in range, and run checks the client's flags against them.
+const (
+	maxTestBytes = 1 << 50
+	maxTestTime  = time.Hour
+	// busySettle is how long a measured download after a path-changed warm-up
+	// retries a busy refusal, and busyRetry the pause between tries. The
+	// responder frees the slot within its one second of write grace.
+	busySettle = 3 * time.Second
+	busyRetry  = 50 * time.Millisecond
+)
+
+var testBudget = peersvc.Budget{
+	Bytes:         1 << 60,
+	Window:        24 * time.Hour,
+	MaxBytes:      maxTestBytes,
+	MaxTime:       maxTestTime,
+	MaxConcurrent: 1024,
+}
 
 type identity struct {
 	protocol.Registration
@@ -87,6 +109,9 @@ func run(ctx context.Context, o options) error {
 	if (o.role != "server" && o.role != "client") || (o.mode != "throughput" && o.mode != "range") || o.port > 65535 || o.timeout <= 0 || o.duration < 0 || o.warmup < 0 || o.waitDirect < 0 || o.bytes <= 0 || o.warmupBytes < 0 {
 		return errors.New("invalid role, mode, port, duration or byte count")
 	}
+	if o.mode == "throughput" && (o.bytes > maxTestBytes || o.warmupBytes > maxTestBytes || o.duration > maxTestTime || o.warmup > maxTestTime) {
+		return fmt.Errorf("a throughput transfer takes at most %d bytes and %v", int64(maxTestBytes), maxTestTime)
+	}
 	p := engine.DefaultDialPolicy()
 	if o.role == "server" {
 		p = engine.DefaultAcceptPolicy()
@@ -134,17 +159,22 @@ func run(ctx context.Context, o options) error {
 				return err
 			}
 		}
-		h, err := handlers(o.media)
-		if err != nil {
-			return err
-		}
-		// The protocol is registered before the peer's lease exists, so no
-		// admitted connection can find it missing.
-		s, err := peerhttp3.NewServer(e, peerhttp3.H3(), h)
+		// Both protocols are registered before the peer's lease exists, so no
+		// admitted connection can find one missing.
+		s, err := peerhttp3.NewServer(e, peerhttp3.H3(), mediaHandler(o.media))
 		if err != nil {
 			return err
 		}
 		defer func() { _ = s.Close() }()
+		responder, err := peersvc.NewResponder(e, peersvc.Options{Budget: testBudget})
+		if err != nil {
+			return err
+		}
+		svc, err := responder.Serve()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = svc.Close() }()
 	}
 	ep := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), e.LocalPort())
 	if o.advertise != "" {
@@ -202,23 +232,46 @@ func run(ctx context.Context, o options) error {
 		return errors.New("trusted peer pin required")
 	}
 	if o.waitDirect > 0 {
-		wait, stop := context.WithTimeout(setup, o.waitDirect)
-		defer stop()
-		tick := time.NewTicker(10 * time.Millisecond)
-		defer tick.Stop()
-		for e.Path(peer.NodeKey).Class != engine.PathDirect {
-			select {
-			case <-wait.Done():
-				return wait.Err()
-			case <-tick.C:
+		if err := waitDirect(setup, e, peer.NodeKey, o.waitDirect); err != nil {
+			return err
+		}
+	}
+	if o.mode == "range" {
+		tr := &peerhttp3.Transport{Engine: e, Policy: p, Resolve: func(host string) (protocol.NodeKey, string, bool) {
+			return peer.NodeKey, peer.Pin, host == "peer.invalid"
+		}}
+		defer func() { _ = tr.Close() }()
+		return rangeTransfer(setup, o, e, peer.NodeKey, tr)
+	}
+	c, err := peersvc.Dial(e, peer.NodeKey, peer.Pin, p)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	return throughput(setup, o, e, peer.NodeKey, c)
+}
+
+// waitDirect returns when the peer's path is direct, or the context or d ends
+// first. The watch starts before the first read, so a path that turns direct
+// between the two is not missed.
+func waitDirect(ctx context.Context, e *engine.Engine, k protocol.NodeKey, d time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	events := e.WatchLinks(ctx)
+	for e.Path(k).Class != engine.PathDirect {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case _, ok := <-events:
+			if !ok {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return errors.New("engine closed while waiting for a direct path")
 			}
 		}
 	}
-	tr := &peerhttp3.Transport{Engine: e, Policy: p, Resolve: func(host string) (protocol.NodeKey, string, bool) {
-		return peer.NodeKey, peer.Pin, host == "peer.invalid"
-	}}
-	defer func() { _ = tr.Close() }()
-	return transfer(setup, o, e, peer.NodeKey, tr)
+	return nil
 }
 
 func readPeer(ctx context.Context, o options) (identity, error) {
@@ -278,58 +331,9 @@ func serverIdentity() (*tls.Config, string, error) {
 	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: k}}}, base64.StdEncoding.EncodeToString(sum[:]), nil
 }
 
-type randomContent struct {
-	data         []byte
-	size, offset int64
-}
-
-func (r *randomContent) Read(p []byte) (int, error) {
-	if r.offset >= r.size {
-		return 0, io.EOF
-	}
-	n := int(min(int64(len(p)), r.size-r.offset))
-	for filled := 0; filled < n; {
-		copied := copy(p[filled:n], r.data[r.offset%int64(len(r.data)):])
-		filled += copied
-		r.offset += int64(copied)
-	}
-	return n, nil
-}
-
-func (r *randomContent) Seek(offset int64, whence int) (int64, error) {
-	var base int64
-	switch whence {
-	case io.SeekStart:
-	case io.SeekCurrent:
-		base = r.offset
-	case io.SeekEnd:
-		base = r.size
-	default:
-		return 0, errors.New("invalid seek origin")
-	}
-	if offset < -base || offset > r.size-base {
-		return 0, errors.New("seek outside content")
-	}
-	r.offset = base + offset
-	return r.offset, nil
-}
-
-func handlers(media string) (http.Handler, error) {
-	payload := make([]byte, 64<<10)
-	if _, err := rand.Read(payload); err != nil {
-		return nil, err
-	}
+// mediaHandler serves the file at path with range support at /media.
+func mediaHandler(media string) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /random", func(w http.ResponseWriter, r *http.Request) {
-		n, err := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
-		if err != nil || n < 0 {
-			http.Error(w, "bytes must be a nonnegative int64", http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Cache-Control", "no-store")
-		http.ServeContent(w, r, "random", time.Time{}, &randomContent{data: payload, size: n})
-	})
 	mux.HandleFunc("GET /media", func(w http.ResponseWriter, r *http.Request) {
 		if media == "" {
 			http.NotFound(w, r)
@@ -348,84 +352,90 @@ func handlers(media string) (http.Handler, error) {
 		}
 		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 	})
-	return mux, nil
+	return mux
 }
 
-func transfer(ctx context.Context, o options, e *engine.Engine, k protocol.NodeKey, tr http.RoundTripper) error {
-	request := func(path string) (*http.Response, error) {
-		r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid"+path, nil)
-		if err != nil {
-			return nil, err
-		}
-		if o.mode == "range" {
-			r.Header.Set("Range", "bytes=10-15")
-		}
-		res, err := tr.RoundTrip(r)
-		if err == nil && res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
-			_ = res.Body.Close()
-			return nil, fmt.Errorf("HTTP status %d", res.StatusCode)
-		}
-		return res, err
+// throughput downloads through the peer services on one connection and reports
+// what the client counted. An exact transfer of o.bytes follows an unmeasured
+// download of o.warmupBytes; a timed one of o.duration follows an unmeasured
+// one of o.warmup. The measured download fails if the peer's path changes during
+// it, since its bytes no longer belong to one path. A path change during the
+// warm-up only shortens the warm-up.
+func throughput(ctx context.Context, o options, e *engine.Engine, k protocol.NodeKey, c *peersvc.Client) error {
+	timed := o.duration > 0
+	warm := peersvc.TestRequest{Bytes: o.warmupBytes, Time: maxTestTime}
+	measured := peersvc.TestRequest{Bytes: o.bytes, Time: maxTestTime}
+	if timed {
+		warm = peersvc.TestRequest{Bytes: maxTestBytes, Time: o.warmup}
+		measured = peersvc.TestRequest{Bytes: maxTestBytes, Time: o.duration}
 	}
-	if o.duration == 0 && o.mode != "range" && o.warmupBytes > 0 {
-		res, err := request("/random?bytes=" + strconv.FormatInt(o.warmupBytes, 10))
-		if err != nil {
-			return err
-		}
-		_, readErr := io.Copy(io.Discard, res.Body)
-		if err := errors.Join(readErr, res.Body.Close()); err != nil {
-			return err
+	var settling bool
+	if (timed && o.warmup > 0) || (!timed && o.warmupBytes > 0) {
+		_, err := c.Download(ctx, warm)
+		settling = errors.Is(err, peersvc.ErrPathChanged)
+		if err != nil && !settling {
+			return fmt.Errorf("warm-up: %w", err)
 		}
 	}
-	path := o.path
-	if o.mode == "throughput" {
-		count := o.bytes
-		if o.duration > 0 {
-			count = 1 << 60
+	res, err := c.Download(ctx, measured)
+	// A warm-up that stopped on a path change leaves the responder's test
+	// running until the responder sees the cancel, and it runs one test at a
+	// time for this client. The measured test then meets ErrBusy for a moment,
+	// so it waits for the slot instead of failing the run.
+	for end := time.Now().Add(busySettle); settling && errors.Is(err, peersvc.ErrBusy) && time.Now().Before(end); {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(busyRetry):
 		}
-		path = "/random?bytes=" + url.QueryEscape(strconv.FormatInt(count, 10))
+		res, err = c.Download(ctx, measured)
 	}
-	res, err := request(path)
+	if err != nil {
+		return err
+	}
+	if !timed && res.Bytes != o.bytes {
+		return fmt.Errorf("received %d bytes, want %d", res.Bytes, o.bytes)
+	}
+	return summarize(e, k, res.Bytes, res.Elapsed)
+}
+
+// rangeTransfer requests o.path with a byte range over HTTP/3 and reports what
+// the client counted.
+func rangeTransfer(ctx context.Context, o options, e *engine.Engine, k protocol.NodeKey, tr http.RoundTripper) error {
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid"+o.path, nil)
+	if err != nil {
+		return err
+	}
+	r.Header.Set("Range", "bytes=10-15")
+	res, err := tr.RoundTrip(r)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = res.Body.Close() }()
-	start := time.Now()
-	var count int64
-	if o.duration > 0 && o.mode == "throughput" {
-		buffer := make([]byte, 64<<10)
-		warm := true
-		for {
-			n, readErr := res.Body.Read(buffer)
-			now := time.Now()
-			if warm && now.Sub(start) >= o.warmup {
-				start = now
-				warm = false
-			} else if !warm {
-				count += int64(n)
-			}
-			if !warm && now.Sub(start) >= o.duration {
-				break
-			}
-			if readErr != nil {
-				return fmt.Errorf("timed transfer ended early: %w", readErr)
-			}
-		}
-	} else {
-		count, err = io.Copy(io.Discard, res.Body)
-		if err != nil {
-			return err
-		}
-		if o.mode == "throughput" && count != o.bytes {
-			return fmt.Errorf("received %d bytes, want %d", count, o.bytes)
-		}
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
+		return fmt.Errorf("HTTP status %d", res.StatusCode)
 	}
-	elapsed := time.Since(start).Seconds()
+	start := time.Now()
+	count, err := io.Copy(io.Discard, res.Body)
+	if err != nil {
+		return err
+	}
+	return summarize(e, k, count, time.Since(start))
+}
+
+// summarize writes the run's JSON summary. A transfer that took no measurable
+// time has goodput 0, since JSON has no infinity.
+func summarize(e *engine.Engine, k protocol.NodeKey, count int64, elapsed time.Duration) error {
+	seconds := elapsed.Seconds()
+	var goodput float64
+	if seconds > 0 {
+		goodput = float64(count) * 8 / seconds / 1e6
+	}
 	return json.NewEncoder(os.Stdout).Encode(struct {
 		Bytes    int64             `json:"bytes"`
 		Seconds  float64           `json:"seconds"`
 		Goodput  float64           `json:"goodput_mbps"`
 		Path     engine.PathStatus `json:"path"`
 		Counters engine.Counters   `json:"counters"`
-	}{count, elapsed, float64(count) * 8 / elapsed / 1e6, e.Path(k), e.Counters()})
+	}{count, seconds, goodput, e.Path(k), e.Counters()})
 }
