@@ -122,7 +122,7 @@ func (f *regionFixture) addDevice(t *testing.T, k key.NodePrivate, dk protocol.D
 func (f *regionFixture) addDeviceUntil(t *testing.T, k key.NodePrivate, dk protocol.DiscoKey, name string, expires time.Time) server.Principal {
 	t.Helper()
 	p := server.Principal{Ref: server.DeviceRef{Account: "account", Device: server.DeviceID(name)}, NodeKey: regionNode(k), Expires: expires}
-	_, err := f.s.Enroll(f.ctx, p.Ref, p.NodeKey, nil, p.Expires)
+	_, err := f.s.Enroll(f.ctx, p.Ref, p.NodeKey, nil, nil, p.Expires)
 	requireNoError(t, err)
 	requireNoError(t, f.s.Register(f.ctx, p, protocol.Registration{NodeKey: p.NodeKey, DiscoKey: dk}))
 	f.warm(t, p.NodeKey)
@@ -498,6 +498,15 @@ func TestRegionClosesAtExpiry(t *testing.T) {
 }
 
 func TestRegionDisconnect(t *testing.T) {
+	t.Run("keeps_the_host_stream", func(t *testing.T) {
+		f := newRegionFixture(t)
+		_, hostReader := f.local(t)
+		device, _ := f.client(t, f.device, f.p, nil)
+		f.r.Disconnect(regionNode(f.host))
+		toHost := regionPacket(f.disco)
+		requireNoError(t, device.Send(f.host.Public(), toHost))
+		hostReader.packet(t, f.ctx, f.p.NodeKey, toHost)
+	})
 	for _, tc := range []string{"admitted_withdrawn", "before_client_info"} {
 		t.Run(tc, func(t *testing.T) {
 			f := newRegionFixture(t)
@@ -530,7 +539,9 @@ func TestRegionDisconnect(t *testing.T) {
 				}
 				return
 			}
-			requireNoError(t, f.s.Withdraw(f.ctx, f.p.Ref))
+			if _, err := f.s.Withdraw(f.ctx, f.p.Ref); err != nil {
+				t.Fatal(err)
+			}
 			f.r.Disconnect(f.p.NodeKey)
 			rd.waitClosed(t, f.ctx)
 			nc, done := f.pipe(t, f.p, nil)
@@ -718,7 +729,9 @@ func TestRegionAdmission(t *testing.T) {
 						t.Fatalf("admission returned before withdrawal: %v", err)
 					default:
 					}
-					requireNoError(t, f.s.Withdraw(f.ctx, f.p.Ref))
+					if _, err := f.s.Withdraw(f.ctx, f.p.Ref); err != nil {
+						t.Fatal(err)
+					}
 					close(gate)
 					if err := <-result; err == nil {
 						t.Error("withdrawn device admitted after wait")

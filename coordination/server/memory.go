@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"strings"
@@ -45,6 +46,16 @@ func cloneDevice(d Device, now time.Time) Device {
 	return d
 }
 func cloneHost(h HostEntry) HostEntry { h.Endpoints = slices.Clone(h.Endpoints); return h }
+
+// hostHolds reports whether a live host holds k. The caller holds mu.
+func (m *memoryStore) hostHolds(k protocol.NodeKey, now time.Time) bool {
+	for _, h := range m.hosts {
+		if h.NodeKey == k && now.Before(h.PresenceExpires) {
+			return true
+		}
+	}
+	return false
+}
 func (m *memoryStore) deleteDevice(ref DeviceRef) {
 	if d, ok := m.devices[ref]; ok {
 		if m.byNode[d.NodeKey] == ref {
@@ -58,15 +69,18 @@ func (m *memoryStore) deleteDevice(ref DeviceRef) {
 		delete(m.accounts, ref.Account)
 	}
 }
-func (m *memoryStore) PutDevice(ctx context.Context, d Device, maxPerAccount int, now time.Time) (bool, error) {
+func (m *memoryStore) PutDeviceReplacing(ctx context.Context, d Device, replacing []byte, maxPerAccount int, now time.Time) (protocol.NodeKey, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return protocol.NodeKey{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.hostHolds(d.NodeKey, now) {
+		return protocol.NodeKey{}, ErrNodeKeyConflict
+	}
 	if ref, ok := m.byNode[d.NodeKey]; ok && ref != d.Ref {
 		if held, exists := m.devices[ref]; exists && now.Before(held.LeaseExpires) {
-			return false, ErrNodeKeyConflict
+			return protocol.NodeKey{}, ErrNodeKeyConflict
 		}
 		m.deleteDevice(ref)
 	}
@@ -78,10 +92,14 @@ func (m *memoryStore) PutDevice(ctx context.Context, d Device, maxPerAccount int
 	}
 	old, exists := m.devices[d.Ref]
 	if !exists && len(m.accounts[d.Ref.Account]) >= maxPerAccount {
-		return false, ErrDeviceLimit
+		return protocol.NodeKey{}, ErrDeviceLimit
 	}
-	replaced := exists && old.NodeKey != d.NodeKey
-	if replaced {
+	var displaced protocol.NodeKey
+	if exists && old.NodeKey != d.NodeKey {
+		displaced = old.NodeKey
+		if len(replacing) > 0 {
+			d.Policy = replacing
+		}
 		m.deleteDevice(d.Ref)
 	} else if exists {
 		d.Registration = old.Registration
@@ -94,7 +112,7 @@ func (m *memoryStore) PutDevice(ctx context.Context, d Device, maxPerAccount int
 	m.devices[d.Ref] = d
 	m.byNode[d.NodeKey] = d.Ref
 	m.accounts[d.Ref.Account][d.Ref] = struct{}{}
-	return replaced, nil
+	return displaced, nil
 }
 func (m *memoryStore) Device(ctx context.Context, ref DeviceRef, now time.Time) (Device, error) {
 	if err := ctx.Err(); err != nil {
@@ -140,14 +158,18 @@ func (m *memoryStore) ListDevices(ctx context.Context, account AccountID, now ti
 	slices.SortFunc(result, func(a, b Device) int { return strings.Compare(string(a.Ref.Device), string(b.Ref.Device)) })
 	return result, nil
 }
-func (m *memoryStore) DeleteDevice(ctx context.Context, ref DeviceRef) error {
+func (m *memoryStore) DeleteDeviceIf(ctx context.Context, ref DeviceRef, nodeKey protocol.NodeKey, policy []byte, now time.Time) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	d, ok := m.devices[ref]
+	if !ok || !now.Before(d.LeaseExpires) || d.NodeKey != nodeKey || !bytes.Equal(d.Policy, policy) {
+		return false, nil
+	}
 	m.deleteDevice(ref)
-	return nil
+	return true, nil
 }
 func (m *memoryStore) PutRegistration(ctx context.Context, ref DeviceRef, reg protocol.Registration, presenceExpires, now time.Time) error {
 	if err := ctx.Err(); err != nil {
@@ -173,9 +195,17 @@ func (m *memoryStore) PutHost(ctx context.Context, h HostEntry, now time.Time) e
 	defer m.mu.Unlock()
 	if !now.Before(h.PresenceExpires) {
 		delete(m.hosts, h.Label)
-	} else {
-		m.hosts[h.Label] = cloneHost(h)
+		return nil
 	}
+	if ref, ok := m.byNode[h.NodeKey]; ok {
+		m.deleteDevice(ref)
+	}
+	for label, old := range m.hosts {
+		if label != h.Label && old.NodeKey == h.NodeKey {
+			m.deleteHost(label)
+		}
+	}
+	m.hosts[h.Label] = cloneHost(h)
 	return nil
 }
 func (m *memoryStore) DeleteHost(ctx context.Context, label string) error {
@@ -184,11 +214,16 @@ func (m *memoryStore) DeleteHost(ctx context.Context, label string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.deleteHost(label)
+	return nil
+}
+
+// deleteHost removes label's entry and confirmations. m.mu is held.
+func (m *memoryStore) deleteHost(label string) {
 	delete(m.hosts, label)
 	for _, cs := range m.confirmations {
 		delete(cs, label)
 	}
-	return nil
 }
 func (m *memoryStore) Hosts(ctx context.Context, now time.Time) ([]HostEntry, error) {
 	if err := ctx.Err(); err != nil {

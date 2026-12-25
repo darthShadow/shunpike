@@ -26,7 +26,9 @@ discovery state. Netmap returns the hosts that device may contact. A netmap may
 be held until its content changes or the hold expires. Signaling uses a WebSocket
 with subprotocol `derp`; the application supplies all credential headers.
 Enrollment and withdrawal are application-authorized operations. Withdrawal
-removes the device's presence and closes its signaling connection.
+removes the device's presence and closes its signaling connection. A replica that
+withdraws a device does not show the removed enrollment again until a later
+enrollment. Other replicas follow when they next refresh their directory.
 
 The HTTP wrapper supplies routes and authentication. Clients append
 `registration`, `netmap` and `signal` to their configured base URL. These wire
@@ -70,16 +72,20 @@ Field names match case-insensitively, as Go's `encoding/json` does.
 
 A registration requires node and discovery keys that are neither zero nor
 low-order. Endpoints have a nonzero port and a valid address that is neither
-unspecified nor multicast. IPv4 and IPv6 are valid, including private and
-loopback unicast addresses. Confirmations have peer and discovery keys that are
-neither zero nor low-order and a valid UDP endpoint; their peer is unique within
-a registration and differs from the registering node. An empty endpoint or
-confirmation list is valid.
+unspecified nor multicast, and is not `127.3.3.40` or `127.3.3.41`, which the
+engine reserves and compares as written (the same address in IPv4-mapped IPv6
+form is valid). IPv4 and IPv6 are valid, including private and loopback unicast
+addresses other than those two. Confirmations have peer and discovery keys that
+are neither zero nor low-order and a valid UDP endpoint; their peer is unique
+within a registration and differs from the registering node. An empty endpoint
+or confirmation list is valid.
 
 Each host has a valid label and a node key and discovery key that are neither
-zero nor low-order. Labels and node keys are unique in a netmap. Region
-identifiers are unique and
-their URLs use HTTPS. Each host's `home_region` references a listed region. With
+zero nor low-order. Labels and node keys are unique in a netmap: a server's
+store keeps one label for a live host key, and the last host write wins. Region
+identifiers are unique and their URLs use HTTPS. A server also refuses, at start,
+a negative region identifier and a URL with user information or a fragment, which
+an engine refuses. Each host's `home_region` references a listed region. With
 no regions, the client uses one region at `BaseURL + "/signal"` and every
 `home_region` is 0. Empty and omitted `regions` have the same meaning.
 
@@ -107,7 +113,7 @@ keys; neither is repeated in the netmap.
 | Confirmations per registration | 64 |
 | Hosts per netmap | 256 |
 | Host label | 1-64 bytes of `[a-z0-9._:-]` |
-| `lease_seconds` | 10-600; default 90 |
+| `lease_seconds` | 10-600; default 90; a server also requires more than twice its netmap hold plus 1 s |
 | `refresh_seconds` | 1 to `lease_seconds`/3, using integer division; default 30 |
 | Server netmap hold | Default 25 s; below `NetmapRequestTimeout` |
 | Server presence | Default 90 s |

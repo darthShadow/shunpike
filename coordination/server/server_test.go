@@ -1,11 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -39,7 +43,7 @@ func newTestServer(t *testing.T, st Store, o Options) *Server {
 func enroll(t *testing.T, s *Server, account string, n byte, expiry time.Time) Principal {
 	t.Helper()
 	p := Principal{Ref: DeviceRef{Account: AccountID(account), Device: DeviceID(fmt.Sprint(n))}, NodeKey: node(n), Expires: expiry}
-	_, err := s.Enroll(context.Background(), p.Ref, p.NodeKey, []byte("direct_only"), expiry)
+	_, err := s.Enroll(context.Background(), p.Ref, p.NodeKey, []byte("direct_only"), nil, expiry)
 	requireNoError(t, err)
 	return p
 }
@@ -101,11 +105,11 @@ func TestEnrollDeviceLimit(t *testing.T) {
 			enroll(t, s, "a", i, expiry)
 		}
 		ref := DeviceRef{"a", "33"}
-		if _, err := s.Enroll(t.Context(), ref, node(33), nil, now.Add(time.Hour)); !errors.Is(err, ErrDeviceLimit) {
+		if _, err := s.Enroll(t.Context(), ref, node(33), nil, nil, now.Add(time.Hour)); !errors.Is(err, ErrDeviceLimit) {
 			t.Fatalf("33rd enrollment: %v", err)
 		}
 		advance(time.Second)
-		_, err := s.Enroll(t.Context(), ref, node(33), nil, now.Add(time.Hour))
+		_, err := s.Enroll(t.Context(), ref, node(33), nil, nil, now.Add(time.Hour))
 		requireNoError(t, err)
 	})
 }
@@ -113,7 +117,7 @@ func TestEnrollNodeKeyConflict(t *testing.T) {
 	st := NewMemoryStore()
 	s := newTestServer(t, st, Options{})
 	p := enroll(t, s, "a", 1, time.Now().Add(time.Hour))
-	if _, err := s.Enroll(t.Context(), DeviceRef{"b", "other"}, p.NodeKey, nil, p.Expires); !errors.Is(err, ErrNodeKeyConflict) {
+	if _, err := s.Enroll(t.Context(), DeviceRef{"b", "other"}, p.NodeKey, nil, nil, p.Expires); !errors.Is(err, ErrNodeKeyConflict) {
 		t.Fatalf("cross-account enrollment: %v", err)
 	}
 }
@@ -431,11 +435,219 @@ func TestWithdrawRefusesFurtherRequests(t *testing.T) {
 	s := newTestServer(t, st, Options{})
 	p := enroll(t, s, "a", 1, time.Now().Add(time.Hour))
 	requireNoError(t, s.Register(t.Context(), p, registration(1)))
-	requireNoError(t, s.Withdraw(t.Context(), p.Ref))
+	_, err := s.Withdraw(t.Context(), p.Ref)
+	requireNoError(t, err)
 	if _, err := s.Authorize(t.Context(), p); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("withdrawn authorization: %v", err)
 	}
 	if err := s.Register(t.Context(), p, registration(1)); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("withdrawn registration: %v", err)
+	}
+}
+
+func TestEnrollReturnsDisplacedKey(t *testing.T) {
+	st := NewMemoryStore()
+	s := newTestServer(t, st, Options{})
+	ref := DeviceRef{"a", "one"}
+	expiry := time.Now().Add(time.Hour)
+	for _, tc := range []struct {
+		name   string
+		key    protocol.NodeKey
+		policy string
+		want   protocol.NodeKey
+	}{
+		{"new entry", node(1), "first", protocol.NodeKey{}},
+		{"renewal", node(1), "renewed", protocol.NodeKey{}},
+		{"new key", node(2), "second", node(1)},
+	} {
+		displaced, err := s.Enroll(t.Context(), ref, tc.key, []byte(tc.policy), []byte("fallback"), expiry)
+		requireNoError(t, err)
+		if displaced != tc.want {
+			t.Fatalf("%s: displaced %v, want %v", tc.name, displaced, tc.want)
+		}
+	}
+	d, err := st.Device(t.Context(), ref, time.Now())
+	requireNoError(t, err)
+	if d.NodeKey != node(2) || string(d.Policy) != "fallback" {
+		t.Fatalf("entry = key %v policy %q; want %v and the replacing policy", d.NodeKey, d.Policy, node(2))
+	}
+}
+
+// changingStore runs change before each DeleteDeviceIf, so a writer lands between
+// Withdraw's read and its delete.
+type changingStore struct {
+	Store
+	change func(call int)
+	calls  int
+}
+
+func (s *changingStore) DeleteDeviceIf(ctx context.Context, ref DeviceRef, k protocol.NodeKey, policy []byte, now time.Time) (bool, error) {
+	s.calls++
+	s.change(s.calls)
+	return s.Store.DeleteDeviceIf(ctx, ref, k, policy, now)
+}
+func TestWithdrawReadsAgainWhenTheEntryChanged(t *testing.T) {
+	inner := NewMemoryStore()
+	ref := DeviceRef{"a", "one"}
+	expiry := time.Now().Add(time.Hour)
+	st := &changingStore{Store: inner}
+	st.change = func(call int) {
+		if call == 1 {
+			_, err := inner.PutDeviceReplacing(t.Context(), Device{Ref: ref, NodeKey: node(2), Policy: []byte("two"), LeaseExpires: expiry}, nil, 32, time.Now())
+			requireNoError(t, err)
+		}
+	}
+	s := newTestServer(t, st, Options{})
+	_, err := s.Enroll(t.Context(), ref, node(1), []byte("one"), nil, expiry)
+	requireNoError(t, err)
+	keys, err := s.Withdraw(t.Context(), ref)
+	requireNoError(t, err)
+	if !slices.Equal(keys, []protocol.NodeKey{node(1), node(2)}) || st.calls != 2 {
+		t.Fatalf("Withdraw = %v after %d deletes; want both keys it read after 2", keys, st.calls)
+	}
+	for _, k := range []protocol.NodeKey{node(1), node(2)} {
+		if _, err := inner.DeviceByNodeKey(t.Context(), k, time.Now()); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("key %v still enrolled: %v", k, err)
+		}
+	}
+}
+func TestWithdrawGivesUpWhenTheEntryKeepsChanging(t *testing.T) {
+	inner := NewMemoryStore()
+	ref := DeviceRef{"a", "one"}
+	expiry := time.Now().Add(time.Hour)
+	st := &changingStore{Store: inner}
+	st.change = func(call int) {
+		_, err := inner.PutDeviceReplacing(t.Context(), Device{Ref: ref, NodeKey: node(1), Policy: []byte(fmt.Sprint("policy ", call)), LeaseExpires: expiry}, nil, 32, time.Now())
+		requireNoError(t, err)
+	}
+	s := newTestServer(t, st, Options{})
+	_, err := s.Enroll(t.Context(), ref, node(1), []byte("one"), nil, expiry)
+	requireNoError(t, err)
+	keys, err := s.Withdraw(t.Context(), ref)
+	if !errors.Is(err, ErrUnavailable) || st.calls != 3 || !slices.Equal(keys, []protocol.NodeKey{node(1)}) {
+		t.Fatalf("Withdraw = %v, %v after %d deletes; want key 1 and ErrUnavailable after 3", keys, err, st.calls)
+	}
+	if _, err := inner.Device(t.Context(), ref, time.Now()); err != nil {
+		t.Fatalf("an entry that kept changing was deleted: %v", err)
+	}
+}
+func TestWithdrawMissingEntry(t *testing.T) {
+	st := &changingStore{Store: NewMemoryStore(), change: func(int) {}}
+	s := newTestServer(t, st, Options{})
+	keys, err := s.Withdraw(t.Context(), DeviceRef{"a", "none"})
+	if err != nil || len(keys) != 0 || st.calls != 0 {
+		t.Fatalf("Withdraw of a missing entry = %v, %v after %d deletes; want no keys, no error, no delete", keys, err, st.calls)
+	}
+}
+func TestWithdrawWakesHeldNetmapOnRemoval(t *testing.T) {
+	removals := map[string]func(s *Server, p Principal) error{
+		"Withdraw": func(s *Server, p Principal) error { _, err := s.Withdraw(context.Background(), p.Ref); return err },
+		"WithdrawIf": func(s *Server, p Principal) error {
+			removed, err := s.WithdrawIf(context.Background(), p.Ref, p.NodeKey, []byte("direct_only"))
+			if err == nil && !removed {
+				return errors.New("WithdrawIf with the enrolled bytes removed nothing")
+			}
+			return err
+		},
+	}
+	for name, remove := range removals {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newTestServer(t, NewMemoryStore(), Options{Clock: time.Now})
+				p := enroll(t, s, "a", 1, time.Now().Add(time.Hour))
+				requireNoError(t, s.Register(t.Context(), p, registration(1)))
+				held := holdNetmap(s, t.Context(), p, snapshot(t, s, p).Version)
+				assertHeld(t, held)
+				requireNoError(t, remove(s, p))
+				synctest.Wait()
+				select {
+				case r := <-held:
+					if !errors.Is(r.err, ErrUnauthorized) {
+						t.Fatalf("woken netmap = %v; want ErrUnauthorized", r.err)
+					}
+				default:
+					t.Fatal("removal did not wake the held netmap")
+				}
+			})
+		})
+	}
+}
+func TestWithdrawIfRefusesAChangedEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := NewMemoryStore()
+		s := newTestServer(t, st, Options{Clock: time.Now})
+		p := enroll(t, s, "a", 1, time.Now().Add(time.Hour))
+		requireNoError(t, s.Register(t.Context(), p, registration(1)))
+		held := holdNetmap(s, t.Context(), p, snapshot(t, s, p).Version)
+		assertHeld(t, held)
+		for name, args := range map[string]struct {
+			k      protocol.NodeKey
+			policy string
+		}{"changed policy": {p.NodeKey, "other"}, "changed key": {node(9), "direct_only"}} {
+			removed, err := s.WithdrawIf(t.Context(), p.Ref, args.k, []byte(args.policy))
+			if err != nil || removed {
+				t.Fatalf("%s: WithdrawIf = %v, %v; want nothing removed", name, removed, err)
+			}
+		}
+		assertHeld(t, held)
+		if _, err := s.Authorize(t.Context(), p); err != nil {
+			t.Fatalf("a refused WithdrawIf withdrew the entry: %v", err)
+		}
+	})
+}
+
+type hungHostStore struct {
+	Store
+	hung atomic.Bool // Hosts waits for its context to end
+}
+
+func (s *hungHostStore) Hosts(ctx context.Context, now time.Time) ([]HostEntry, error) {
+	if s.hung.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.Store.Hosts(ctx, now)
+}
+
+func TestRunHungHostReadDoesNotStopLaterReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &hungHostStore{Store: NewMemoryStore()}
+		s := newTestServer(t, st, Options{Clock: time.Now})
+		p := enroll(t, s, "a", 1, time.Now().Add(time.Hour))
+		requireNoError(t, s.Register(t.Context(), p, registration(1)))
+		st.hung.Store(true)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+		defer func() { cancel(); requireNoError(t, <-done) }()
+		// Run's first read hangs from 0 s to 2 s. Its ticker starts then, so the
+		// read at 7 s hangs too, and the one at 12 s answers.
+		advance(8 * time.Second)
+		st.hung.Store(false)
+		advance(5 * time.Second)
+		m := snapshot(t, s, p)
+		held := holdNetmap(s, ctx, p, m.Version)
+		assertHeld(t, held)
+		addHost(t, st, 100, time.Now().Add(time.Hour), time.Now()) // another replica's write wakes nothing here
+		advance(5 * time.Second)                                   // the read at 17 s sees it, long before the hold ends
+		if got := awaitNetmap(t, held); len(got.Hosts) != 1 {
+			t.Fatalf("hosts=%+v", got.Hosts)
+		}
+	})
+}
+
+func TestNetmapDecodesAfterTwoLabelsClaimOneKey(t *testing.T) {
+	s := newTestServer(t, NewMemoryStore(), Options{})
+	p := enroll(t, s, "a", 1, time.Now().Add(time.Hour))
+	requireNoError(t, s.Register(t.Context(), p, registration(1)))
+	for _, label := range []string{"old", "new"} {
+		requireNoError(t, s.PutHost(t.Context(), HostEntry{Label: label, NodeKey: node(100), DiscoKey: disco(100), Endpoints: []netip.AddrPort{endpoint(100)}}))
+	}
+	body, err := json.Marshal(snapshot(t, s, p))
+	requireNoError(t, err)
+	m, err := protocol.DecodeNetmap(bytes.NewReader(body))
+	requireNoError(t, err)
+	if len(m.Hosts) != 1 || m.Hosts[0].Label != "new" {
+		t.Fatalf("hosts=%+v, want only the last label", m.Hosts)
 	}
 }

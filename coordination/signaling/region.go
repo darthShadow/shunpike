@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -87,7 +88,10 @@ type regionPairBudget struct {
 }
 
 // Region serves discovery-only DERP streams with enrollment, host admission,
-// identity binding and a shared envelope on local and forwarded traffic.
+// identity binding and a shared envelope on local and forwarded traffic. Serve
+// takes a connection its caller has accepted. ServeWebSocket takes an HTTP
+// request and upgrades it only for an authorized device. Both end in the same
+// stream handling.
 type Region struct {
 	o              RegionOptions
 	openClientInfo func(key.NodePublic, []byte) ([]byte, bool)
@@ -197,16 +201,23 @@ type regionConn struct {
 // or credential expiry. ClientInfo must prove p.NodeKey. It owns and closes conn;
 // authorization and envelope failures are returned to the caller. The directory
 // read for admission waits at most 2 seconds, independently of cache lifetimes.
+// Serve authorizes p before it reads a byte, but the caller has already accepted
+// conn; a server that must refuse an unauthorized client before any upgrade
+// uses ServeWebSocket.
 func (r *Region) Serve(ctx context.Context, conn net.Conn, p server.Principal) error {
-	return r.serve(ctx, conn, p, false)
+	return r.serve(ctx, conn, p, false, false)
 }
 
-func (r *Region) serve(ctx context.Context, conn net.Conn, p server.Principal, local bool) error {
+// serve is the stream body behind Serve, DialLocal and ServeWebSocket. A device
+// stream (local false) is authorized here unless authorized is true, which
+// ServeWebSocket sets after it authorized p before it accepted the upgrade;
+// ClientInfo authorizes again in admit either way.
+func (r *Region) serve(ctx context.Context, conn net.Conn, p server.Principal, local, authorized bool) error {
 	defer func() { _ = conn.Close() }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !local {
+	if !local && !authorized {
 		if _, err := r.o.Server.Authorize(ctx, p); err != nil {
 			return err
 		}
@@ -252,7 +263,7 @@ func (r *Region) DialLocal(ctx context.Context) (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 	a, b := memnet.NewConn("region-local", localPipeBuffer)
-	go func() { _ = r.serve(ctx, b, server.Principal{}, true) }()
+	go func() { _ = r.serve(ctx, b, server.Principal{}, true, false) }()
 	return a, nil
 }
 
@@ -433,20 +444,41 @@ func (c *regionConn) Read(p []byte) (int, error) {
 }
 
 // Disconnect closes admitted and pending device connections for k outside
-// internal locks. Withdraw enrollment separately to refuse future Serve.
+// internal locks. A DialLocal stream stays open, even when its host holds k.
+// Withdraw enrollment separately to refuse future Serve.
 func (r *Region) Disconnect(k protocol.NodeKey) {
 	r.mu.Lock()
 	var conns []*regionConn
 	for c := range r.all {
-		if c == r.connections[k] || !c.local && c.p.NodeKey == k {
+		if !c.local && c.p.NodeKey == k {
 			conns = append(conns, c)
 		}
 	}
-	delete(r.connections, k)
+	if c := r.connections[k]; c != nil && !c.local {
+		delete(r.connections, k)
+	}
 	r.mu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
 	}
+}
+
+// StreamKeys returns the node keys of the device streams the region holds, in
+// ascending byte order with each key once. A stream counts from the moment Serve
+// or ServeWebSocket registers it, before its ClientInfo, so a device that is
+// still connecting is listed. These are the streams Disconnect can close; the
+// host stream DialLocal returns is not listed. The slice is the caller's.
+func (r *Region) StreamKeys() []protocol.NodeKey {
+	r.mu.Lock()
+	keys := make([]protocol.NodeKey, 0, len(r.all))
+	for c := range r.all {
+		if !c.local {
+			keys = append(keys, c.p.NodeKey)
+		}
+	}
+	r.mu.Unlock()
+	slices.SortFunc(keys, func(a, b protocol.NodeKey) int { return bytes.Compare(a[:], b[:]) })
+	return slices.Compact(keys)
 }
 
 type regionForwarderAdapter struct{ Forwarder }

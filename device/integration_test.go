@@ -197,7 +197,7 @@ func TestKnobChangeKeepsOneEngineAndBothReadsFinish(t *testing.T) {
 	}
 	ref := server.DeviceRef{Account: "account", Device: "phone"}
 	expires := time.Now().Add(time.Hour)
-	if _, err := srv.Enroll(ctx, ref, devKey, nil, expires); err != nil {
+	if _, err := srv.Enroll(ctx, ref, devKey, nil, nil, expires); err != nil {
 		t.Fatal(err)
 	}
 	hdr := http.Header{testcoord.Header: {testcoord.Sign(secret, server.Principal{Ref: ref, NodeKey: devKey, Expires: expires})}}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"slices"
 	"sync"
 	"time"
@@ -26,7 +27,9 @@ const (
 // Options configures storage, regions and independent lease/presence deadlines.
 // Zero durations select the documented defaults; Clock nil uses time.Now.
 // Logger nil discards logs. MaxDevicesPerAccount zero selects 32.
-// HoldTimeout must stay below protocol.NetmapRequestTimeout.
+// HoldTimeout must stay below protocol.NetmapRequestTimeout, and LeaseDuration,
+// in the whole seconds a netmap carries, must be more than twice HoldTimeout plus
+// one second.
 type Options struct {
 	Store                Store
 	Regions              []protocol.Region
@@ -55,7 +58,9 @@ type Server struct {
 }
 
 // New validates options without reading the store. Missing storage, invalid
-// durations, invalid regions and holds reaching the client timeout are refused.
+// durations, holds reaching the client timeout, leases of twice the hold plus one
+// second or less and regions an engine refuses are refused: a negative ID, and a
+// URL that is not HTTPS or carries user information or a fragment.
 func New(o Options) (*Server, error) {
 	if o.Store == nil {
 		return nil, fmt.Errorf("%w: missing store", protocol.ErrInvalid)
@@ -91,32 +96,88 @@ func New(o Options) (*Server, error) {
 	if err := (protocol.Netmap{LeaseSeconds: int(o.LeaseDuration / time.Second), RefreshSeconds: int(o.RefreshInterval / time.Second), Regions: o.Regions}).Validate(); err != nil {
 		return nil, err
 	}
+	// A lease runs from the start of the netmap request whose answer renews it. When
+	// nothing changes, that answer takes a hold, the client waits one second before
+	// it asks again, and the next answer, which renews the lease, takes another.
+	if o.LeaseDuration.Truncate(time.Second) <= 2*o.HoldTimeout+time.Second {
+		return nil, fmt.Errorf("%w: lease %s is not more than twice the hold %s plus 1s", protocol.ErrInvalid, o.LeaseDuration.Truncate(time.Second), o.HoldTimeout)
+	}
+	// The wire check accepts these; an engine does not.
+	for _, r := range o.Regions {
+		u, err := url.Parse(r.URL)
+		if err != nil || r.ID < 0 || u.User != nil || u.Fragment != "" {
+			return nil, fmt.Errorf("%w: region %d needs a nonnegative ID and a URL without user information or fragment", protocol.ErrInvalid, r.ID)
+		}
+	}
 	return &Server{o: o, waiters: make(map[DeviceRef]*netmapWaiters)}, nil
 }
 
-// Enroll atomically reserves a live device lease and opaque policy. It returns
-// whether a live enrollment's node key was replaced, or a store admission error.
-func (s *Server) Enroll(ctx context.Context, ref DeviceRef, k protocol.NodeKey, policy []byte, leaseExpires time.Time) (bool, error) {
+// Enroll atomically reserves a live device lease and opaque policy, storing
+// replacing instead when the write displaces another key. It returns the
+// displaced key, or the zero key, and wakes ref's held netmaps. A store admission
+// error returns the zero key; a k that another enrollment or a live host holds is
+// ErrNodeKeyConflict. Callers separately disconnect the displaced key's
+// region connections and remove it from their engine.
+func (s *Server) Enroll(ctx context.Context, ref DeviceRef, k protocol.NodeKey, policy, replacing []byte, leaseExpires time.Time) (protocol.NodeKey, error) {
 	now := s.o.Clock()
 	if ref.Account == "" || ref.Device == "" || k.IsZero() || !now.Before(leaseExpires) {
-		return false, fmt.Errorf("%w: enrollment identity or deadline", protocol.ErrInvalid)
+		return protocol.NodeKey{}, fmt.Errorf("%w: enrollment identity or deadline", protocol.ErrInvalid)
 	}
-	replaced, err := s.o.Store.PutDevice(ctx, Device{Ref: ref, NodeKey: k, Policy: policy, LeaseExpires: leaseExpires}, s.o.MaxDevicesPerAccount, now)
+	displaced, err := s.o.Store.PutDeviceReplacing(ctx, Device{Ref: ref, NodeKey: k, Policy: policy, LeaseExpires: leaseExpires}, replacing, s.o.MaxDevicesPerAccount, now)
 	if err != nil {
-		return false, fmt.Errorf("enroll device: %w", err)
+		return protocol.NodeKey{}, fmt.Errorf("enroll device: %w", err)
 	}
 	s.Wake(ref)
-	return replaced, nil
+	return displaced, nil
 }
 
-// Withdraw deletes the enrollment and wakes its held netmaps. Callers separately
-// disconnect region connections and remove the device from their engine.
-func (s *Server) Withdraw(ctx context.Context, ref DeviceRef) error {
-	if err := s.o.Store.DeleteDevice(ctx, ref); err != nil {
-		return fmt.Errorf("withdraw device: %w", err)
+// maxWithdrawAttempts bounds Withdraw's read-then-delete loop under concurrent writers.
+const maxWithdrawAttempts = 3
+
+// Withdraw removes ref's entry whatever it holds. It reads the entry and deletes
+// it only while unchanged, reading again when a concurrent write changed it, up
+// to 3 attempts. It returns every distinct node key it read, so the caller can
+// evict each; a missing entry returns none. On an error it still returns the
+// keys read so far. An entry that keeps changing returns an error wrapping
+// ErrUnavailable. It wakes ref's held netmaps when it removed an entry. Callers
+// separately disconnect region connections and remove the keys from their engine.
+func (s *Server) Withdraw(ctx context.Context, ref DeviceRef) ([]protocol.NodeKey, error) {
+	var read []protocol.NodeKey
+	for range maxWithdrawAttempts {
+		now := s.o.Clock()
+		d, err := s.o.Store.Device(ctx, ref, now)
+		if errors.Is(err, ErrNotFound) {
+			return read, nil
+		}
+		if err != nil {
+			return read, fmt.Errorf("withdraw device: %w", err)
+		}
+		if !slices.Contains(read, d.NodeKey) {
+			read = append(read, d.NodeKey)
+		}
+		removed, err := s.o.Store.DeleteDeviceIf(ctx, ref, d.NodeKey, d.Policy, now)
+		if err != nil {
+			return read, fmt.Errorf("withdraw device: %w", err)
+		}
+		if removed {
+			s.Wake(ref)
+			return read, nil
+		}
 	}
-	s.Wake(ref)
-	return nil
+	return read, fmt.Errorf("withdraw device: entry changed during %d attempts: %w", maxWithdrawAttempts, ErrUnavailable)
+}
+
+// WithdrawIf removes ref's entry only while it holds k and policy, and wakes
+// ref's held netmaps when it removed one.
+func (s *Server) WithdrawIf(ctx context.Context, ref DeviceRef, k protocol.NodeKey, policy []byte) (bool, error) {
+	removed, err := s.o.Store.DeleteDeviceIf(ctx, ref, k, policy, s.o.Clock())
+	if err != nil {
+		return false, fmt.Errorf("withdraw device: %w", err)
+	}
+	if removed {
+		s.Wake(ref)
+	}
+	return removed, nil
 }
 
 // Authorize requires a live credential and matching live enrollment. Missing
@@ -238,8 +299,21 @@ func (s *Server) Netmap(ctx context.Context, p Principal, sinceVersion string) (
 
 // PutHost validates and renews a host's presence for PresenceTTL. It wakes all held
 // netmaps only when the stored host is new or its node key, disco key, endpoints
-// or origin differ; an unchanged entry renews presence without a wake. The
-// caller publishes the host again on change and refresh.
+// or origin differ, or another label holds its node key; an unchanged entry renews
+// presence without a wake. The caller publishes the host again on change and
+// refresh.
+//
+// A live host key has one label: the write removes another label's entry for
+// h.NodeKey ([Store]). A warning is logged when the read before the write shows
+// that label. A replaced host that still runs takes the key back at its next
+// write.
+//
+// The write removes a device enrolled under h.NodeKey ([Store]). Register and
+// Netmap then return ErrUnauthorized for it, and it cannot enroll the key again
+// while the host is live. A caller with its own Directory and signaling region
+// applies the write to both: [Directory.InvalidateNonHost], then a disconnect of
+// the key's region connections. A Directory refresh drops the cached device
+// later, but closes no stream.
 func (s *Server) PutHost(ctx context.Context, h HostEntry) error {
 	home := 0
 	if len(s.o.Regions) > 0 {
@@ -257,6 +331,10 @@ func (s *Server) PutHost(ctx context.Context, h HostEntry) error {
 	unchanged := slices.ContainsFunc(hosts, func(old HostEntry) bool {
 		return old.Label == h.Label && old.NodeKey == h.NodeKey && old.DiscoKey == h.DiscoKey && old.Origin == h.Origin && slices.Equal(old.Endpoints, h.Endpoints)
 	})
+	if i := slices.IndexFunc(hosts, func(old HostEntry) bool { return old.Label != h.Label && old.NodeKey == h.NodeKey }); i >= 0 {
+		s.o.Logger.WarnContext(ctx, "host key moves to another label", slog.String("label", h.Label), slog.String("replaced", hosts[i].Label))
+		unchanged = false
+	}
 	h.PresenceExpires = now.Add(s.o.PresenceTTL)
 	if err := s.o.Store.PutHost(ctx, h, now); err != nil {
 		return fmt.Errorf("put host: %w", err)
@@ -342,6 +420,8 @@ func (s *Server) WakeAll() {
 }
 
 func (s *Server) hostVersion(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, storeReadTimeout)
+	defer cancel()
 	hosts, err := s.o.Store.Hosts(ctx, s.o.Clock())
 	if err != nil {
 		return "", err
@@ -354,7 +434,9 @@ func (s *Server) hostVersion(ctx context.Context) (string, error) {
 }
 
 // Run rereads the host view every ReconcileInterval and wakes held netmaps on changes.
-// Store outages retain the last version for comparison. Cancellation returns nil.
+// Each read has a 2-second timeout, so one that hangs does not stop later reads
+// when the store honors its context. Store outages retain the last version for
+// comparison. Cancellation returns nil.
 func (s *Server) Run(ctx context.Context) error {
 	version, err := s.hostVersion(ctx)
 	if err != nil {

@@ -13,7 +13,8 @@ import (
 )
 
 const (
-	directoryReadTimeout = 2 * time.Second
+	// storeReadTimeout bounds each store read of a directory and of Server.Run.
+	storeReadTimeout = 2 * time.Second
 
 	// The defaults of DirectoryOptions.
 	defaultMaxEntries               = 4096
@@ -48,9 +49,16 @@ type cacheEntry struct {
 	peer      *PeerEntry
 	missUntil time.Time
 }
+
+// directoryRead is the one read of a key in flight. Whatever passes it marks it
+// to read again, so its answer is never older than one already shown or written.
 type directoryRead struct {
 	key  protocol.NodeKey
-	done chan struct{}
+	done chan struct{} // closed once the read has landed or given up
+	// again marks a read whose key was invalidated, reloaded or refreshed.
+	again bool
+	// recheck names the devices whose answer from this read may predate a write.
+	recheck []DeviceRef
 }
 
 // Directory keeps a bounded LRU and coalesces asynchronous misses per node key.
@@ -134,11 +142,11 @@ func (d *Directory) put(k protocol.NodeKey, p *PeerEntry, now time.Time) {
 	}
 	if e := d.entries[k]; e != nil {
 		old := e.Value.(*cacheEntry)
-		if old.peer != nil && c.peer != nil && peerEqual(*old.peer, *c.peer) {
-			return
-		}
+		// An equal answer replaces the value too, so a refresh pass that began
+		// before it leaves the entry alone.
 		e.Value = c
-		if old.peer != nil || c.peer != nil {
+		same := old.peer == nil && c.peer == nil || old.peer != nil && c.peer != nil && peerEqual(*old.peer, *c.peer)
+		if !same {
 			d.notify()
 		}
 		return
@@ -178,16 +186,23 @@ func (d *Directory) Lookup(ctx context.Context, k protocol.NodeKey) (PeerEntry, 
 		return PeerEntry{}, false
 	}
 	if d.pending[k] == nil && ctx.Err() == nil {
-		r := &directoryRead{key: k}
-		d.pending[k] = r
-		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), directoryReadTimeout)
-		go func() {
-			defer cancel()
-			d.load(readCtx, r)
-		}()
+		d.start(ctx, k)
 	}
 	d.mu.Unlock()
 	return PeerEntry{}, false
+}
+
+// start begins the read of k. It keeps ctx's values and has one timeout of its
+// own for every time it reads. d.mu is held and no read of k is in flight.
+func (d *Directory) start(ctx context.Context, k protocol.NodeKey) *directoryRead {
+	r := &directoryRead{key: k, done: make(chan struct{})}
+	d.pending[k] = r
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeReadTimeout)
+	go func() {
+		defer cancel()
+		d.load(readCtx, r)
+	}()
+	return r
 }
 
 // LookupWait returns the entry for k after waiting for the one coalesced read
@@ -201,15 +216,11 @@ func (d *Directory) LookupWait(ctx context.Context, k protocol.NodeKey) (PeerEnt
 	}
 	d.mu.Lock()
 	if read := d.pending[k]; read != nil {
-		if read.done == nil {
-			read.done = make(chan struct{})
-		}
-		done := read.done
 		d.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return PeerEntry{}, ctx.Err()
-		case <-done:
+		case <-read.done:
 		}
 		d.mu.Lock()
 	}
@@ -256,20 +267,29 @@ func (d *Directory) read(ctx context.Context, k protocol.NodeKey, now time.Time)
 	return PeerEntry{}, false, nil
 }
 func (d *Directory) load(ctx context.Context, r *directoryRead) {
-	p, ok, err := d.read(ctx, r.key, d.o.Clock())
+	for {
+		p, ok, err := d.read(ctx, r.key, d.o.Clock())
+		if d.land(ctx, r, p, ok, err) {
+			return
+		}
+	}
+}
+
+// land ends r with one answer of the store. It returns false when the answer was
+// passed in flight and r has time to read again. A passed or failed answer
+// leaves the cache as it is.
+func (d *Directory) land(ctx context.Context, r *directoryRead, p PeerEntry, ok bool, err error) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	defer func() {
-		if r.done != nil {
-			close(r.done)
-		}
-	}()
-	if d.pending[r.key] != r {
-		return
+	stale := r.again || err == nil && ok && !p.IsHost && slices.Contains(r.recheck, p.Ref)
+	if stale && ctx.Err() == nil {
+		r.again, r.recheck = false, nil
+		return false
 	}
 	delete(d.pending, r.key)
-	if err != nil {
-		return
+	defer close(r.done)
+	if stale || err != nil {
+		return true
 	}
 	now := d.o.Clock()
 	if ok && now.Before(p.Expires) {
@@ -277,31 +297,84 @@ func (d *Directory) load(ctx context.Context, r *directoryRead) {
 	} else {
 		d.put(r.key, nil, now)
 	}
+	return true
 }
 
-// Invalidate removes a cached key and rejects completion of its old in-flight
-// read. The next Lookup starts a new read. Removing a peer fires Changed.
+// Invalidate removes a cached key. A read of k in flight reads again within its
+// own timeout, so what it returned before this call reaches neither the cache
+// nor a waiting LookupWait. Removing a peer fires Changed.
 func (d *Directory) Invalidate(k protocol.NodeKey) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	delete(d.pending, k)
+	if r := d.pending[k]; r != nil {
+		r.again = true
+	}
 	if e := d.entries[k]; e != nil {
 		d.remove(e)
 	}
 }
 
+// InvalidateNonHost is for a caller that has just written a live host under k,
+// which removes any device from that key ([Store]). It drops a cached device or
+// miss and keeps a cached host. A read of k in flight reads again within its own
+// timeout, so what it returned before the write reaches neither the cache nor a
+// waiting LookupWait. The method reads no store itself. It reports whether it
+// dropped an entry or found a read in flight. Removing a peer fires Changed.
+func (d *Directory) InvalidateNonHost(k protocol.NodeKey) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	acted := false
+	if r := d.pending[k]; r != nil {
+		r.again = true
+		acted = true
+	}
+	if e := d.entries[k]; e != nil {
+		if c := e.Value.(*cacheEntry); c.peer == nil || !c.peer.IsHost {
+			d.remove(e)
+			acted = true
+		}
+	}
+	return acted
+}
+
+// Recheck is for a caller that has just changed ref in the store. Each read in
+// flight that returns a device of ref reads again, and a refresh pass that is
+// already running leaves the entries held for ref as they are; the next pass
+// checks them. Recheck drops no entry and reads no store. A caller that must
+// remove what is held at once then reads Devices and calls Invalidate for each
+// key of ref that must go.
+func (d *Directory) Recheck(ref DeviceRef) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, r := range d.pending {
+		r.recheck = append(r.recheck, ref)
+	}
+	for _, e := range d.entries {
+		if c := e.Value.(*cacheEntry); c.peer != nil && !c.peer.IsHost && c.peer.Ref == ref {
+			held := *c
+			e.Value = &held // a running refresh pass skips a replaced value
+		}
+	}
+}
+
 // Reload reads k from the store and replaces its cached entry in place. The old
 // entry stays visible until the read lands, and Changed fires only when the new
-// entry differs. A failed read keeps the old entry. The call rejects completion
-// of any earlier in-flight read for k. Use Invalidate to drop a key.
+// entry differs. A failed read keeps the old entry. A read of k already in
+// flight is joined and reads again. The read has its own 2-second timeout;
+// Reload returns when it lands or when ctx ends. Use Invalidate to drop a key.
 func (d *Directory) Reload(ctx context.Context, k protocol.NodeKey) {
-	r := &directoryRead{key: k}
 	d.mu.Lock()
-	d.pending[k] = r
+	r := d.pending[k]
+	if r != nil {
+		r.again = true
+	} else {
+		r = d.start(ctx, k)
+	}
 	d.mu.Unlock()
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), directoryReadTimeout)
-	defer cancel()
-	d.load(readCtx, r)
+	select {
+	case <-ctx.Done():
+	case <-r.done:
+	}
 }
 
 // Devices returns copies of held live device entries, sorted by node key.
@@ -348,7 +421,9 @@ func (d *Directory) refresh(ctx context.Context) {
 	now := d.o.Clock()
 	// One account read refreshes all held devices belonging to that account.
 	for account := range accounts {
-		ds, err := d.st.ListDevices(ctx, account, now)
+		readCtx, cancel := context.WithTimeout(ctx, storeReadTimeout)
+		ds, err := d.st.ListDevices(readCtx, account, now)
+		cancel()
 		batch := accountBatch{devices: make(map[protocol.NodeKey]Device, len(ds)), err: err}
 		for _, device := range ds {
 			batch.devices[device.NodeKey] = device
@@ -358,7 +433,9 @@ func (d *Directory) refresh(ctx context.Context) {
 	var hosts []HostEntry
 	var hostsErr error
 	if needHosts {
-		hosts, hostsErr = d.st.Hosts(ctx, now)
+		readCtx, cancel := context.WithTimeout(ctx, storeReadTimeout)
+		hosts, hostsErr = d.st.Hosts(readCtx, now)
+		cancel()
 	}
 	byHost := make(map[protocol.NodeKey]HostEntry, len(hosts))
 	for _, h := range hosts {
@@ -390,6 +467,10 @@ func (d *Directory) refresh(ctx context.Context) {
 		if err != nil {
 			continue
 		}
+		// A read of k that began before this answer may hold an older one.
+		if r := d.pending[k]; r != nil {
+			r.again = true
+		}
 		if ok {
 			d.put(k, &p, now)
 		} else if old.peer != nil {
@@ -400,7 +481,9 @@ func (d *Directory) refresh(ctx context.Context) {
 }
 
 // Run refreshes held devices in one batch per account and held hosts in one
-// scan every RefreshInterval. Failed reads retain entries only until their own expiry.
+// scan every RefreshInterval. Each store read has a 2-second timeout, so one
+// that hangs does not stop later refreshes when the store honors its context.
+// Failed reads retain entries only until their own expiry.
 // Cancellation returns nil; it does not clear the cache or close Changed.
 func (d *Directory) Run(ctx context.Context) error {
 	ticker := time.NewTicker(d.o.RefreshInterval)

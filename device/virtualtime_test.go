@@ -842,7 +842,7 @@ func TestVirtualTimeDeviceFetch(t *testing.T) {
 			t.Fatal(err)
 		}
 		expires := time.Now().Add(time.Hour)
-		if _, err := vc.srv.Enroll(vc.ctx, ref, devKey, nil, expires); err != nil {
+		if _, err := vc.srv.Enroll(vc.ctx, ref, devKey, nil, nil, expires); err != nil {
 			t.Fatal(err)
 		}
 		hdr := http.Header{testcoord.Header: {testcoord.Sign(vc.secret, server.Principal{Ref: ref, NodeKey: devKey, Expires: expires})}}

@@ -439,7 +439,7 @@ func (l *lab) newCredential(t *testing.T, name string) (engine.NodePrivate, *cre
 
 func (l *lab) enroll(t *testing.T, c *credential, lease time.Duration) {
 	t.Helper()
-	if _, err := l.cur.Load().srv.Enroll(l.ctx, c.ref, c.node, nil, time.Now().Add(lease)); err != nil {
+	if _, err := l.cur.Load().srv.Enroll(l.ctx, c.ref, c.node, nil, nil, time.Now().Add(lease)); err != nil {
 		t.Fatal(err)
 	}
 }

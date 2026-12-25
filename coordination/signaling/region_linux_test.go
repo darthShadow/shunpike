@@ -151,8 +151,19 @@ func TestRegionOverWebSocket(t *testing.T) {
 		peer := pair[1]
 		requireNoError(t, pair[0].SetPeers([]engine.Peer{{NodeKey: peer.PublicKey(), DiscoKey: peer.DiscoKey(), HomeRegion: 0, Expires: time.Now().Add(time.Minute)}}))
 	}
+	// The peers have no endpoints, so nothing probes them unasked. Ready asks for
+	// each one, which pings it over the relay until readyCtx ends.
+	readyCtx, stopReady := context.WithCancel(ctx)
+	var ready sync.WaitGroup
+	defer ready.Wait()
+	defer stopReady()
+	for _, pair := range [][2]*engine.Engine{{host, device}, {device, host}} {
+		from, to := pair[0], pair[1]
+		ready.Go(func() { _ = from.Ready(readyCtx, to.PublicKey()) })
+	}
 	awaitRegionDisco(t, ctx, hostReceipts, device.PublicKey(), device.DiscoKey())
 	awaitRegionDisco(t, ctx, deviceReceipts, host.PublicKey(), host.DiscoKey())
+	stopReady()
 	for _, pair := range [][2]*engine.Engine{{host, device}, {device, host}} {
 		peer := pair[1]
 		requireNoError(t, pair[0].SetPeers([]engine.Peer{{NodeKey: peer.PublicKey(), DiscoKey: peer.DiscoKey(), HomeRegion: 0, Endpoints: []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), peer.LocalPort())}, Expires: time.Now().Add(time.Minute)}}))

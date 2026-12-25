@@ -67,7 +67,7 @@ func (m Netmap) Validate() error {
 	labels := make(map[string]bool, len(m.Hosts))
 	keys := make(map[NodeKey]bool, len(m.Hosts))
 	for _, host := range m.Hosts {
-		if !validLabel(host.Label) || host.NodeKey.IsZero() || host.DiscoKey.IsZero() {
+		if !ValidLabel(host.Label) || host.NodeKey.IsZero() || host.DiscoKey.IsZero() {
 			return fmt.Errorf("%w: host label or identity", ErrInvalid)
 		}
 		if err := rejectLowOrder(host.NodeKey, host.DiscoKey); err != nil {
@@ -95,7 +95,9 @@ func (m Netmap) Validate() error {
 	return nil
 }
 
-func validLabel(label string) bool {
+// ValidLabel reports whether label is a valid host label: 1 to 64 bytes of
+// lowercase letters, digits and the characters . _ : and -.
+func ValidLabel(label string) bool {
 	if len(label) == 0 || len(label) > maxLabelBytes {
 		return false
 	}
@@ -121,11 +123,23 @@ func validateEndpoints(endpoints []netip.AddrPort) error {
 	return nil
 }
 
+// The two loopback addresses the engine reserves. It refuses either as a peer's
+// direct address, and refuses a whole peer set that holds one, so the wire rule
+// refuses them too: one registration naming either would otherwise stop the
+// engine from installing every other device's peer entry.
+var (
+	reservedRelayAddr = netip.AddrFrom4([4]byte{127, 3, 3, 40})
+	reservedAddr      = netip.AddrFrom4([4]byte{127, 3, 3, 41})
+)
+
 // ValidEndpoint applies the wire rule for an endpoint: valid, a nonzero port,
-// and after unmapping neither unspecified nor multicast.
+// after unmapping neither unspecified nor multicast, and neither 127.3.3.40 nor
+// 127.3.3.41. The two reserved addresses are compared as written, as the engine
+// compares them, so the same address in IPv4-mapped IPv6 form passes both.
 func ValidEndpoint(endpoint netip.AddrPort) bool {
 	addr := endpoint.Addr().Unmap()
-	return endpoint.IsValid() && endpoint.Port() != 0 && !addr.IsUnspecified() && !addr.IsMulticast()
+	return endpoint.IsValid() && endpoint.Port() != 0 && !addr.IsUnspecified() && !addr.IsMulticast() &&
+		endpoint.Addr() != reservedRelayAddr && endpoint.Addr() != reservedAddr
 }
 
 // Validate returns an error wrapping ErrInvalid for zero or low-order peer or
