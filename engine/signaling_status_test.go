@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -48,5 +50,27 @@ func refuseUpgrade(t *testing.T, code int, retryAfter string, want time.Duration
 	}
 	if _, err := WebSocketDialer(tlsConfig, nil)(t.Context(), srv.URL); err == nil {
 		t.Fatalf("status %d: WebSocketDialer against a server that refuses the upgrade succeeded", code)
+	}
+}
+
+// A redirected upgrade is not followed: the credential headers would reach
+// another place.
+func TestWebSocketDialerFollowsNoRedirect(t *testing.T) {
+	var reached atomic.Int32
+	elsewhere := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Add(1) }))
+	defer elsewhere.Close()
+	redirecting := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redirecting.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(redirecting.Certificate()) // the test servers share one certificate
+	headers := func(context.Context) (http.Header, error) { return http.Header{"X-Credential": {"token-1"}}, nil }
+	dial := WebSocketDialer(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, headers)
+	if _, err := dial(t.Context(), redirecting.URL); err == nil {
+		t.Fatal("a redirected dial succeeded")
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("%d requests followed the redirect", n)
 	}
 }

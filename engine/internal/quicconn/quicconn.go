@@ -2,7 +2,9 @@
 // build on it inside this module, such as engine/peerhttp3. It gives them the
 // raw QUIC connection, a dial that takes a QUIC configuration adjustment, the
 // engine's drain channel and its error translation, none of which package
-// engine exports, because the engine's API holds no quic-go type.
+// engine exports, because the engine's API holds no quic-go type. It also gives
+// them the lease check of a connection's peer and the signals that connections
+// opened before may be dead.
 //
 // Go's internal rule limits importers to engine/..., and this package imports
 // no engine package: engine registers its functions in init, so there is no
@@ -12,7 +14,6 @@ package quicconn
 
 import (
 	"context"
-	"time"
 
 	"github.com/quic-go/quic-go"
 
@@ -29,8 +30,14 @@ type Hooks struct {
 	Dial func(ctx context.Context, eng any, peer protocol.NodeKey, protoName string, closeCode uint64, pin string, policy any, adjust func(*quic.Config)) (any, error)
 	// Draining returns the channel Engine.Shutdown closes.
 	Draining func(eng any) <-chan struct{}
-	// HandshakeTimeout returns how long a dial under the policy waits.
-	HandshakeTimeout func(policy any) time.Duration
+	// Network returns a context that ends when the TCP connections of the
+	// *engine.Engine's clients may be dead.
+	Network func(eng any) context.Context
+	// Rebound returns a context that ends at the *engine.Engine's next Rebind.
+	Rebound func(eng any) context.Context
+	// LeaseHeld reports whether the peer of a *engine.Conn still holds a lease
+	// on its engine.
+	LeaseHeld func(conn any) bool
 	// TranslateError converts a quic-go error into an engine error.
 	TranslateError func(err error) error
 }
@@ -52,8 +59,19 @@ func Dial(ctx context.Context, eng any, peer protocol.NodeKey, protoName string,
 // Draining returns the channel eng closes when its Shutdown starts.
 func Draining(eng any) <-chan struct{} { return hooks.Draining(eng) }
 
-// HandshakeTimeout returns how long a dial under policy waits for the handshake.
-func HandshakeTimeout(policy any) time.Duration { return hooks.HandshakeTimeout(policy) }
+// Network returns a context that ends when a TCP connection opened on eng's
+// network may be dead with nothing to say so: at eng's next Rebind, and at a
+// network change that asks for new sockets but keeps the UDP ones.
+func Network(eng any) context.Context { return hooks.Network(eng) }
+
+// Rebound returns a context that ends when eng next rebinds its sockets. A QUIC
+// connection over them that was idle or waiting then may be dead with nothing to
+// say so.
+func Rebound(eng any) context.Context { return hooks.Rebound(eng) }
+
+// LeaseHeld reports whether the peer of conn, a *engine.Conn, still holds a
+// lease.
+func LeaseHeld(conn any) bool { return hooks.LeaseHeld(conn) }
 
 // TranslateError returns err as an engine error, so that no quic-go or
 // Tailscale type remains in its unwrap chain.

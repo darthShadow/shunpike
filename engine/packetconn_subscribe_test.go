@@ -306,7 +306,7 @@ func TestSubscribeFilterAndCounters(t *testing.T) {
 		return 1, nil
 	}
 	// The relayed-data check refuses every peer, so the DERP datagram is dropped.
-	p, err := newNamedPacketConn(b, []conn.ReceiveFunc{udp4, blocked, derp}, []string{"ReceiveIPv4", "ReceiveIPv6", "ReceiveDERP"}, func(protocol.NodeKey) bool { return false }, nil)
+	p, err := newNamedPacketConn(b, []conn.ReceiveFunc{udp4, blocked, derp}, []string{"ReceiveIPv4", "ReceiveIPv6", "ReceiveDERP"}, func(protocol.NodeKey) bool { return false }, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

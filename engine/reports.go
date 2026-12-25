@@ -30,6 +30,8 @@ type BufferReport struct {
 
 // CapabilityReport describes local facilities without sending network traffic.
 // Platform is runtime.GOOS.
+// GSO reports what the kernel accepts; an engine leaves kernel GSO off on Linux
+// releases that can corrupt grouped sends.
 // ReceiveBuffer and SendBuffer describe the IPv4 socket; feature support covers
 // IPv4 and IPv6 when IPv6 is available. BBRSender names the sender a BBRv3 configuration selects.
 type CapabilityReport struct {

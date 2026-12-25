@@ -224,10 +224,12 @@ type DialConfig struct {
 // permit has ended, ErrProtocolRefused when the peer does not serve
 // d.Protocol.Name or refuses the connection, ErrHandshakeTimeout when the
 // handshake does not finish, and ErrShutdown once Shutdown has started. A
-// dial that this engine refuses because the peer already holds as many
-// connections as the engine allows returns an error wrapping ErrTransport. A
-// protocol name that is not 1 to 255 bytes, a pin that is not a base64 SHA-256
-// digest and a close code of 1<<62 or more return an error before any packet.
+// peer whose certificate does not match d.Pin returns an error matching
+// ErrPinMismatch and ErrTransport. A dial that this engine refuses because the
+// peer already holds as many connections as the engine allows returns an error
+// wrapping ErrTransport. A protocol name that is not 1 to 255 bytes, a pin that
+// is not a base64 SHA-256 digest and a close code of 1<<62 or more return an
+// error before any packet.
 func (e *Engine) Dial(ctx context.Context, peer protocol.NodeKey, d DialConfig) (*Conn, error) {
 	return e.dial(ctx, peer, d.Protocol, d.Pin, d.Policy, nil)
 }
@@ -322,11 +324,11 @@ func pinVerifier(pin string) (func(tls.ConnectionState) error, error) {
 	}
 	return func(cs tls.ConnectionState) error {
 		if len(cs.PeerCertificates) == 0 {
-			return errors.New("engine: peer sent no certificate")
+			return fmt.Errorf("%w: peer sent no certificate", ErrPinMismatch)
 		}
 		got := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
 		if subtle.ConstantTimeCompare(got[:], want) != 1 {
-			return errors.New("engine: TLS SPKI pin mismatch")
+			return ErrPinMismatch
 		}
 		return nil
 	}, nil

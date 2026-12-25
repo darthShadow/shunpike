@@ -34,6 +34,7 @@ import (
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
+	"tailscale.com/net/stun/stuntest"
 	"tailscale.com/net/wsconn"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
@@ -449,6 +450,31 @@ func TestSignalingRegionSynthesized(t *testing.T) {
 	}
 }
 
+// A signaling region answers no STUN. Probed with fewer than three STUN
+// servers, it would hold the first network report for netcheck's 3 s timeout.
+// The test needs a non-loopback IPv4 interface for that probe to be planned.
+func TestSignalingRegionDoesNotDelayNetworkReport(t *testing.T) {
+	for _, servers := range []int{0, 2} {
+		t.Run(fmt.Sprintf("%d STUN servers", servers), func(t *testing.T) {
+			var stun []string
+			for range servers {
+				addr, closeSTUN := stuntest.Serve(t)
+				t.Cleanup(closeSTUN)
+				stun = append(stun, addr.String())
+			}
+			srv, dial := signalingFixture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			e := testEngine(t, Config{STUNServers: stun, Signaling: &Signaling{Dial: dial}})
+			poll(t, ctx, func() bool { return e.magic.GetLastNetcheckReport(ctx) != nil })
+			if report := e.magic.GetLastNetcheckReport(ctx); report.UDP != (servers > 0) {
+				t.Fatalf("report.UDP = %v with %d STUN servers", report.UDP, servers)
+			}
+			poll(t, ctx, func() bool { return srv.IsClientConnectedForTest(nodePublic(e.PublicKey())) })
+		})
+	}
+}
+
 func TestRelayedDataGatePerPeer(t *testing.T) {
 	srv, dial := signalingFixture(t)
 	allowedKey := NodePrivateFromBytes(key.NewNode().Raw32())
@@ -640,6 +666,100 @@ func TestWebSocketDialerSendsHeadersEveryConnect(t *testing.T) {
 
 // Retain a concrete disco message reference in the relay fixture's package.
 var _ disco.Message = (*disco.Ping)(nil)
+
+// The progress lookup reads every open connection to a peer, and drops those
+// whose pair is not past the floor before it picks the newest receipt. A closed
+// connection, a removed peer and a closed engine have no pair.
+func TestDirectPathProgressReadsLiveConnections(t *testing.T) {
+	// The host acknowledges every second packet at once throughout, and a lone
+	// one after its ACK delay. The dialer sends no keep-alive, so only this
+	// test's datagrams draw acknowledgments once the connections settle.
+	rig := newRig(t, rigOpts{host: func(c *Config) { c.Serve.Policy.ACKDecimation = false }})
+	proto := Protocol{Name: "test", CloseCode: 0x201}
+	mustHandle(t, rig.host, proto, holdHandler)
+	ctx := routerCtx(t)
+	dial := routerDial(rig.pin, proto)
+	dial.Policy.KeepAlive = 0
+	var conns [2]*Conn
+	for i := range conns {
+		c, err := rig.dialer.Dial(ctx, rig.host.PublicKey(), dial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns[i] = c
+	}
+	x, y := conns[0], conns[1]
+	peer := nodePublic(rig.host.PublicKey())
+	type ackPair struct {
+		sent, recv time.Time
+		ok         bool
+	}
+	read := func(c *Conn) ackPair {
+		st := c.raw.ConnectionStats()
+		return ackPair{st.LastAcked1RTTSentAt, st.LastAcked1RTTRecvAt, !st.LastAcked1RTTSentAt.IsZero()}
+	}
+	lookup := func(floor time.Time) ackPair {
+		sent, recv, ok := rig.dialer.directPathProgress(peer, floor)
+		return ackPair{sent, recv, ok}
+	}
+	send := func(c *Conn, size int) {
+		if err := c.SendDatagram(make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One small datagram is one packet, which the host acknowledges late. Two
+	// large ones are two packets, which it acknowledges at once. So x sends first
+	// and hears back last. A round in which the acknowledgments came in another
+	// order, or one landed during the lookups, is run again.
+	var older, newer, newest, floored ackPair
+	for {
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("no round left the older send with the newer receipt: x=%+v y=%+v", older, newer)
+		}
+		x0, y0 := read(x), read(y)
+		send(x, 1)
+		send(y, 1000)
+		send(y, 1000)
+		poll(t, ctx, func() bool { return read(x).sent.After(x0.sent) && read(y).sent.After(y0.sent) })
+		older, newer = read(x), read(y)
+		if !older.sent.Before(newer.sent) || !older.recv.After(newer.recv) {
+			continue
+		}
+		newest, floored = lookup(time.Time{}), lookup(older.sent)
+		if read(x) == older && read(y) == newer {
+			break
+		}
+	}
+	if newest != older {
+		t.Fatalf("no floor: got %+v, want the newest receipt %+v", newest, older)
+	}
+	if floored != newer {
+		t.Fatalf("floor at the older send: got %+v, want the eligible connection's %+v", floored, newer)
+	}
+	if got := lookup(time.Now()); got.ok {
+		t.Fatalf("floor past every send: got %+v, want none", got)
+	}
+
+	if err := x.Close(0x201, "done"); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookup(time.Time{}); !got.ok || !got.sent.After(older.sent) {
+		t.Fatalf("after the close: got %+v, want the open connection's pair, not %+v", got, older)
+	}
+	if err := rig.dialer.SetPeers(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookup(time.Time{}); got.ok {
+		t.Fatalf("after the peer's removal: got %+v, want none", got)
+	}
+	// magicsock can ask after Close has returned.
+	if err := rig.dialer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookup(time.Time{}); got.ok {
+		t.Fatalf("after Close: got %+v, want none", got)
+	}
+}
 
 // A removed peer's client must receive the application close, not wait for its
 // idle timeout.

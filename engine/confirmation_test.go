@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -38,23 +37,37 @@ func (d *confirmationDisco) UpdateStatus(sb *ipnstate.StatusBuilder) {
 	}
 }
 
-// trustWindow is how long magicsock trusts a direct address after a pong
-// (trustUDPAddrDuration in the fork): the ValidUntil the helpers below push.
-const trustWindow = 6500 * time.Millisecond
+const (
+	// trustWindow is how long magicsock trusts a direct address after a pong
+	// (trustUDPAddrDuration in the fork). Tests that need a record that will not
+	// lapse while they run use it as an explicit ValidUntil.
+	trustWindow = 6500 * time.Millisecond
+	// silenceWindow is how long magicsock keeps a direct path published after a
+	// direct pong (directPathSilenceWindow in the fork): the ValidUntil a pong
+	// carries when nothing else bounds it.
+	silenceWindow = 2500 * time.Millisecond
+)
 
 // pushDirect is magicsock publishing a trusted direct pong from endpoint for k,
-// under the disco key the engine holds for it. It returns the number of
-// connections the engine probed.
+// under the disco key the engine holds for it, valid for the silence window. It
+// returns the number of connections the engine probed.
 func pushDirect(e *Engine, k key.NodePublic, endpoint string) int {
+	return pushDirectRTT(e, k, endpoint, 0)
+}
+
+// pushDirectRTT is pushDirect for a pong whose round trip was rtt. Zero reports
+// none.
+func pushDirectRTT(e *Engine, k key.NodePublic, endpoint string, rtt time.Duration) int {
 	return e.directPathPublished(k, magicsock.DirectPath{
 		Addr:       netip.MustParseAddrPort(endpoint),
 		Disco:      e.peer(k).DiscoKey(),
-		ValidUntil: mono.Now().Add(trustWindow),
+		ValidUntil: mono.Now().Add(silenceWindow),
+		Latency:    rtt,
 		Changed:    true,
 	})
 }
 
-// answerDirect is magicsock answering a probe with a direct pong: the pong handler
+// answerDirect is magicsock answering a ping with a direct pong: the pong handler
 // publishes the path first, then runs the ping callback.
 func answerDirect(e *Engine, k key.NodePublic, endpoint string, cb func(*ipnstate.PingResult)) {
 	pushDirect(e, k, endpoint)
@@ -73,48 +86,6 @@ func confirmationEngine(count int) (*Engine, []key.NodePublic) {
 		keys = append(keys, n.Key)
 	}
 	return e, keys
-}
-
-func TestSlowPeerDoesNotDelayConfirmation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		e, keys := confirmationEngine(2)
-		e.disco.(*confirmationDisco).ping = func(n tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
-			if n.Key() == keys[1] {
-				answerDirect(e, keys[1], "192.0.2.1:41641", cb)
-			}
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan struct{})
-		go func() { defer close(done); e.probePeers(ctx, keys) }()
-		defer func() { cancel(); <-done }()
-		synctest.Wait()
-		if confirmationStatus(e, keys[1]).Pong == nil {
-			t.Fatal("responsive peer has no confirmation while the first peer waits")
-		}
-	})
-}
-
-func TestConfirmationProbeConcurrencyIsBounded(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		e, keys := confirmationEngine(80)
-		started := make(chan key.NodePublic, len(keys))
-		e.disco.(*confirmationDisco).ping = func(n tailcfg.NodeView, _ *ipnstate.PingResult, _ int, _ func(*ipnstate.PingResult)) {
-			started <- n.Key()
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan struct{})
-		go func() { defer close(done); e.probePeers(ctx, keys) }()
-		defer func() { cancel(); <-done }()
-		synctest.Wait()
-		if got := len(started); got != 32 {
-			t.Fatalf("in-flight probes=%d, want bounded pool of 32", got)
-		}
-		cancel()
-		<-done
-		if got := len(started); got != 32 {
-			t.Fatalf("probes after cancellation=%d, want 32", got)
-		}
-	})
 }
 
 func TestLiveConfirmationsKeepEveryPeerAndItsPongTime(t *testing.T) {
@@ -141,9 +112,9 @@ func TestLiveConfirmationsKeepEveryPeerAndItsPongTime(t *testing.T) {
 			}
 			delete(pongAt, c.Peer)
 		}
-		time.Sleep(time.Until(last.Add(confirmationLifetime)))
+		time.Sleep(time.Until(last.Add(silenceWindow)))
 		if got := e.LiveConfirmations(); len(got) != 0 {
-			t.Fatalf("LiveConfirmations() holds %d entries %v after the last pong, want none", len(got), confirmationLifetime)
+			t.Fatalf("LiveConfirmations() holds %d entries %v after the last pong, want none", len(got), silenceWindow)
 		}
 	})
 }
@@ -165,10 +136,12 @@ func TestConfirmationSurvivesSingleTimeout(t *testing.T) {
 	})
 }
 
-// A confirmation lapses at the earlier of its two bounds with no reader, and the
-// expiry loop wakes registration at that instant. Here the lifetime is earlier.
-func TestConfirmationExpiresByAge(t *testing.T) {
-	for _, observer := range []string{"path", "registration"} {
+// A confirmation lapses at its ValidUntil with no reader: the expiry loop prunes
+// the record there, records the lapse as the cause, advances the peer's epoch
+// once and wakes registration at that instant. A later pong moves that instant
+// without waking the loop, which finds the new one when its timer fires.
+func TestConfirmationExpiresAtValidUntil(t *testing.T) {
+	for _, observer := range []string{"path", "registration", "extended"} {
 		t.Run(observer, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e, keys := confirmationEngine(1)
@@ -179,17 +152,22 @@ func TestConfirmationExpiresByAge(t *testing.T) {
 				go func() { defer close(done); e.expiryLoop() }()
 				defer func() { cancel(); <-done }()
 				pushDirect(e, k, "192.0.2.1:41641")
-				time.Sleep(confirmationLifetime - time.Millisecond)
+				pushed := e.Link(nodeKey(k)).Epoch
+				if observer == "extended" {
+					time.Sleep(time.Second)
+					pushDirect(e, k, "192.0.2.1:41641")
+				}
+				time.Sleep(silenceWindow - time.Millisecond)
 				synctest.Wait()
 				if confirmationStatus(e, k).Pong == nil {
-					t.Fatalf("confirmation expired before its %v lifetime", confirmationLifetime)
+					t.Fatalf("confirmation expired before its %v ValidUntil", silenceWindow)
 				}
 				<-e.endpointChanged // the push's own wake
 				time.Sleep(time.Millisecond)
 				synctest.Wait()
 				if observer == "path" {
 					if confirmationStatus(e, k).Pong != nil {
-						t.Fatal("aged confirmation still appears in path status")
+						t.Fatal("lapsed confirmation still appears in path status")
 					}
 				} else {
 					r, err := e.Registration()
@@ -197,7 +175,7 @@ func TestConfirmationExpiresByAge(t *testing.T) {
 						t.Fatal(err)
 					}
 					if slices.ContainsFunc(r.Confirmations, func(c protocol.Confirmation) bool { return c.Peer == nodeKey(k) }) {
-						t.Fatal("aged confirmation still published to the peer")
+						t.Fatal("lapsed confirmation still published to the peer")
 					}
 				}
 				select {
@@ -205,230 +183,101 @@ func TestConfirmationExpiresByAge(t *testing.T) {
 				default:
 					t.Fatal("expiration did not wake registration")
 				}
-			})
-		})
-	}
-}
-
-func TestConfirmationRetriesAndKeepsLiveness(t *testing.T) {
-	e, keys := confirmationEngine(1)
-	calls := 0
-	e.disco.(*confirmationDisco).ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
-		calls++
-		if calls == 1 {
-			cb(&ipnstate.PingResult{Endpoint: "192.0.2.1:41641", DERPRegionID: 1})
-			return
-		}
-		answerDirect(e, keys[0], "192.0.2.1:41641", cb)
-	}
-	e.probePeers(t.Context(), keys)
-	if confirmationStatus(e, keys[0]).Pong != nil {
-		t.Fatal("non-direct reply confirmed a direct path")
-	}
-	e.probePeers(t.Context(), keys)
-	if confirmationStatus(e, keys[0]).Pong == nil {
-		t.Fatal("retry failed to confirm direct path")
-	}
-	e.probePeers(t.Context(), keys)
-	if calls != 3 {
-		t.Fatalf("probes=%d, want 3 including liveness after confirmation", calls)
-	}
-}
-
-func TestConfirmationKeepsHealthyPathDirect(t *testing.T) {
-	for _, role := range []string{"client", "server"} {
-		t.Run(role, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				e, keys := confirmationEngine(1)
-				// The same confirmation rule applies to either role.
-				k := keys[0]
-				d := e.disco.(*confirmationDisco)
-				d.ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
-					answerDirect(e, k, "192.0.2.20:41641", cb)
+				e.mu.RLock()
+				cause := e.links.peers[k].cause
+				e.mu.RUnlock()
+				if cause != causeLapsed {
+					t.Fatalf("removal cause=%d, want causeLapsed (%d)", cause, causeLapsed)
 				}
-				e.probePeers(t.Context(), keys)
-				for sample := 0; sample <= 120; sample++ {
-					if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
-						t.Fatalf("healthy %s path at %s=%q, want direct", role, time.Duration(sample)*25*time.Millisecond, got)
-					}
-					if sample%20 == 0 {
-						e.probePeers(t.Context(), keys)
-					}
-					time.Sleep(25 * time.Millisecond)
+				if got := e.Link(nodeKey(k)).Epoch; got != pushed+1 {
+					t.Fatalf("epoch after the lapse=%d, want one advance from %d", got, pushed)
 				}
 			})
 		})
 	}
 }
 
-func TestConfirmationRevokesLostReplies(t *testing.T) {
-	for _, role := range []string{"client", "server"} {
-		t.Run(role, func(t *testing.T) {
+// A direct path stays direct for any gap between pongs under the silence window
+// and keeps its epoch, however long the gap runs past the old 1.5 s bound. A
+// pong after the gap renews the same record without advancing the epoch.
+func TestDirectPathSurvivesSilenceUnderTheWindow(t *testing.T) {
+	for _, gap := range []time.Duration{1310 * time.Millisecond, 2 * time.Second, silenceWindow - time.Millisecond} {
+		t.Run(gap.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e, keys := confirmationEngine(1)
-				// The same confirmation rule applies to either role.
 				k := keys[0]
-				d := e.disco.(*confirmationDisco)
-				d.ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
-					answerDirect(e, k, "192.0.2.20:41641", cb)
-				}
-				e.probePeers(t.Context(), keys)
+				pushDirect(e, k, "192.0.2.1:41641")
+				epoch := e.Link(nodeKey(k)).Epoch
+				time.Sleep(gap)
 				if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
-					t.Fatalf("initial path=%q, want direct", got)
+					t.Fatalf("path %v after the last pong=%q, want direct", gap, got)
 				}
-				d.ping = func(tailcfg.NodeView, *ipnstate.PingResult, int, func(*ipnstate.PingResult)) {}
-				time.Sleep(500 * time.Millisecond)
-				e.probePeers(t.Context(), keys)
-				time.Sleep(500 * time.Millisecond)
-				e.probePeers(t.Context(), keys)
-				if got := confirmationStatus(e, k).ObservedPath(); got != "none" {
-					t.Fatalf("%s path after lost replies=%q, want unknown within 2 seconds", role, got)
+				pushDirect(e, k, "192.0.2.1:41641")
+				if got := e.Link(nodeKey(k)).Epoch; got != epoch {
+					t.Fatalf("epoch after a renewing pong=%d, want %d: the path never lapsed", got, epoch)
 				}
 			})
 		})
 	}
 }
 
-// scriptedProbes runs the engine's real probe loop against one peer on the
-// direct path. Ping n, counted from 0, is answered after rtt(n); a negative
-// round trip loses the ping or its pong. It returns the time of the latest
-// pong and a stop function.
-func scriptedProbes(t *testing.T, e *Engine, k key.NodePublic, rtt func(n int) time.Duration) (lastPong func() time.Time, stop func()) {
-	t.Helper()
-	const endpoint = "192.0.2.20:41641"
-	var mu sync.Mutex
-	var pings int
-	var last time.Time
-	d := e.disco.(*confirmationDisco)
-	d.ping = func(_ tailcfg.NodeView, _ *ipnstate.PingResult, _ int, cb func(*ipnstate.PingResult)) {
-		mu.Lock()
-		n := pings
-		pings++
-		mu.Unlock()
-		r := rtt(n)
-		if r < 0 {
-			return
-		}
-		time.AfterFunc(r, func() {
-			mu.Lock()
-			last = time.Now()
-			mu.Unlock()
-			answerDirect(e, k, endpoint, cb)
-		})
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() { defer close(done); e.probeLoop(ctx) }()
-	lastPong = func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return last
-	}
-	stop = func() {
-		cancel()
-		<-done
-	}
-	return lastPong, stop
-}
-
-// One lost probe must not clear a direct confirmation, even when the pong
-// after the loss takes longer than the last good one. The loop probes every
-// probePeriod, so a lost probe leaves 2*probePeriod between two pongs plus
-// the change in round trip; the sampler reads the path every 20 ms.
-func TestConfirmationSurvivesOneLostProbeWithRoundTrip(t *testing.T) {
+// A push that FromProgress marks extends a path on acknowledged data. It is no
+// pong: the confirmation keeps its last pong's time and round trip, and the epoch
+// stays. A pong with no measured round trip, as on loopback, still moves
+// LastPong.
+func TestProgressPushKeepsLastPong(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e, keys := confirmationEngine(1)
 		k := keys[0]
-		_, stop := scriptedProbes(t, e, k, func(n int) time.Duration {
-			switch n {
-			case 4:
-				return -1
-			case 5:
-				return 60 * time.Millisecond
-			}
-			return 10 * time.Millisecond
-		})
-		defer stop()
-		time.Sleep(probePeriod + 100*time.Millisecond)
-		const sample = 20 * time.Millisecond
-		for at := time.Duration(0); at < 6*time.Second; at += sample {
-			if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
-				t.Fatalf("path=%q at %v after sampling began, want direct across one lost probe", got, at)
-			}
-			time.Sleep(sample)
+		push := func(rtt time.Duration, progress bool) {
+			e.directPathPublished(k, magicsock.DirectPath{Addr: netip.MustParseAddrPort("192.0.2.1:41641"), Disco: e.peer(k).DiscoKey(), ValidUntil: mono.Now().Add(silenceWindow), Latency: rtt, FromProgress: progress})
 		}
+		wantPong := func(when string, pong time.Time) {
+			t.Helper()
+			if got := e.LiveConfirmations(); len(got) != 1 || !got[0].LastPong.Equal(pong) {
+				t.Fatalf("%s: LiveConfirmations()=%v, want one with LastPong %v", when, got, pong)
+			}
+		}
+		push(20*time.Millisecond, false)
+		pong, epoch := time.Now(), e.Link(nodeKey(k)).Epoch
+		time.Sleep(2 * time.Second)
+		push(time.Millisecond, true)
+		// Past the pong's own window, so only the progress push holds the path.
+		time.Sleep(2 * time.Second)
+		wantPong("after a progress push", pong)
+		if got := e.Path(nodeKey(k)); got.Class != PathDirect || got.MinRTT != 20*time.Millisecond {
+			t.Fatalf("after a progress push: Path=%+v, want direct with MinRTT 20ms", got)
+		}
+		if got := e.Link(nodeKey(k)).Epoch; got != epoch {
+			t.Fatalf("after a progress push: epoch=%d, want %d", got, epoch)
+		}
+		push(0, false)
+		wantPong("after a pong with no round trip", time.Now())
 	})
 }
 
-// Real loss of every reply still clears the confirmation: no earlier than its
-// lifetime and within the 2 seconds TestConfirmationRevokesLostReplies states.
-func TestConfirmationClearsWhenRepliesStop(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		e, keys := confirmationEngine(1)
-		k := keys[0]
-		lastPong, stop := scriptedProbes(t, e, k, func(n int) time.Duration {
-			if n < 4 {
-				return 10 * time.Millisecond
-			}
-			return -1
-		})
-		defer stop()
-		time.Sleep(probePeriod + 100*time.Millisecond)
-		const sample = 20 * time.Millisecond
-		for at := time.Duration(0); at < 5*time.Second; at += sample {
-			if confirmationStatus(e, k).ObservedPath() != "direct" {
-				lapse := time.Since(lastPong())
-				if lapse < confirmationLifetime || lapse > 2*time.Second {
-					t.Fatalf("path cleared %v after the last pong, want within [%v, 2s]", lapse, confirmationLifetime)
-				}
-				return
-			}
-			time.Sleep(sample)
-		}
-		t.Fatal("path stayed direct for 5 s after every reply stopped")
-	})
-}
-
-// magicsock sends one probe over DERP and UDP together and reports the first
-// answer, so a DERP reply that beats the direct reply says nothing against the
-// direct path. Such a reply, which a burst on the UDP path makes likely right
-// after the peer registers a new address, must not clear the confirmation.
-// When direct replies never return, the confirmation still ends at its
-// lifetime, and DERP replies do not extend it.
-func TestConfirmationSurvivesDERPReply(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		e, keys := confirmationEngine(1)
-		k := keys[0]
-		disco := e.peer(k).DiscoKey()
-		derp := &ipnstate.PingResult{DERPRegionID: 1}
-		pushDirect(e, k, "192.0.2.20:41641")
-		e.recordPong(k, disco, derp, 0)
-		if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
-			t.Fatalf("path after a DERP reply=%q, want direct", got)
-		}
-		time.Sleep(confirmationLifetime - time.Millisecond)
-		e.recordPong(k, disco, derp, 0)
-		if got := confirmationStatus(e, k).ObservedPath(); got != "direct" {
-			t.Fatalf("path just inside the lifetime=%q, want direct", got)
-		}
-		time.Sleep(time.Millisecond)
-		if got := confirmationStatus(e, k).ObservedPath(); got != "none" {
-			t.Fatalf("path at the lifetime with only DERP replies=%q, want none", got)
-		}
-	})
-}
-
-// A direct pong answered to the ping callback is no path truth: only the push
-// is. recordPong keeps the round trip and nothing else.
-func TestRecordPongAloneConfirmsNoPath(t *testing.T) {
+func TestDirectPushWakesExpiryOnlyForAnEarlierDeadline(t *testing.T) {
 	e, keys := confirmationEngine(1)
 	k := keys[0]
-	e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641", LatencySeconds: 0.01}, 0)
-	if got := confirmationStatus(e, k); got.Pong != nil || got.class != string(PathNone) {
-		t.Fatalf("after a pong with no push: pong=%v class=%q, want none", got.Pong, got.class)
-	}
-	if len(e.paths) != 0 || e.discovery[k].minRTT != 10*time.Millisecond {
-		t.Fatalf("after a pong with no push: %d records, minRTT=%s, want 0 and 10ms", len(e.paths), e.discovery[k].minRTT)
+	for _, step := range []struct {
+		name  string
+		valid time.Duration
+		want  bool
+	}{
+		{"a new record", silenceWindow, true},
+		{"a later ValidUntil", trustWindow, false},
+		{"an earlier ValidUntil", time.Second, true},
+	} {
+		e.directPathPublished(k, magicsock.DirectPath{Addr: netip.MustParseAddrPort("192.0.2.1:41641"), Disco: e.peer(k).DiscoKey(), ValidUntil: mono.Now().Add(step.valid)})
+		woke := false
+		select {
+		case <-e.leaseChanged:
+			woke = true
+		default:
+		}
+		if woke != step.want {
+			t.Errorf("%s: expiry loop woken=%t, want %t", step.name, woke, step.want)
+		}
 	}
 }
 

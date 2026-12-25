@@ -8,12 +8,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/coder/websocket"
 	"tailscale.com/net/wsconn"
+
+	"github.com/darthShadow/shunpike/engine/internal/retryafter"
 )
 
 // ErrNoCredential lets a caller refuse a dial when no current credential exists.
@@ -63,7 +63,7 @@ func WebSocketDialerWithStatus(tlsConfig *tls.Config, headers func(context.Conte
 		if err != nil {
 			if resp != nil {
 				if status != nil && resp.StatusCode != http.StatusSwitchingProtocols {
-					status(resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()))
+					status(resp.StatusCode, retryafter.Parse(resp.Header.Get("Retry-After"), time.Now()))
 				}
 				if resp.Body != nil {
 					_ = resp.Body.Close()
@@ -77,22 +77,4 @@ func WebSocketDialerWithStatus(tlsConfig *tls.Config, headers func(context.Conte
 		}
 		return wsconn.NetConn(context.Background(), c, websocket.MessageBinary, url), nil
 	}
-}
-
-// parseRetryAfter reads a Retry-After value in seconds or as an HTTP date. It
-// returns zero for an absent, malformed or past value. The coordination client
-// reads the header the same way; it cannot share this function because that
-// package imports this one.
-func parseRetryAfter(v string, now time.Time) time.Duration {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return 0
-	}
-	if secs, err := strconv.ParseUint(v, 10, 32); err == nil {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(v); err == nil && t.After(now) {
-		return t.Sub(now)
-	}
-	return 0
 }

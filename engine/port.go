@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -60,7 +61,10 @@ func endpointsEqual(a, b []tailcfg.Endpoint) bool {
 	return true
 }
 
-// Rebind resets mappings and the direct paths, then signals port drift.
+// Rebind resets mappings and the direct paths, then signals port drift. A
+// coordination client built on the engine then opens new connections and sends
+// again a request it had in flight. An HTTP/3 transport built on the engine
+// leaves the connections it opened before at its next request.
 func (e *Engine) Rebind() {
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
@@ -70,11 +74,15 @@ func (e *Engine) Rebind() {
 		return
 	}
 	e.dropConfirmationsLocked()
+	// Before the registration signal, so a registration it wakes is sent over a
+	// new connection.
+	e.renewNetworkLocked()
+	e.endRebound()
+	e.rebound, e.endRebound = context.WithCancel(context.Background())
 	e.mu.Unlock()
 	e.notifyRegistration()
 	e.magic.Rebind()
-	// After the socket rebinds, so a probe sent while it rebound still carries
-	// the old generation and reports no round trip, and so a path that
+	// Again after the socket rebinds, so a path, and its round trip, that
 	// magicsock published on the old socket after the first drop is dropped too.
 	// A path published after the rebind is dropped as well, and the next push
 	// brings it back.
@@ -90,6 +98,13 @@ func (e *Engine) Rebind() {
 	e.magic.ReSTUN("engine-explicit-rebind")
 }
 
+// renewNetworkLocked ends the network context and starts the next one. The
+// caller holds e.mu.
+func (e *Engine) renewNetworkLocked() {
+	e.endNetwork()
+	e.network, e.endNetwork = context.WithCancel(context.Background())
+}
+
 // dropConfirmationsLocked forgets every direct path the engine holds, which
 // advances the epoch of each peer that had one, and the peers' leased
 // confirmations.
@@ -103,11 +118,9 @@ func (e *Engine) dropConfirmationsLocked() {
 	}
 }
 
-// resetRTTLocked forgets every peer's minimum round trip and ignores the round
-// trip of any probe sent before now: the socket changed, so the old minimum
-// describes a path that is gone.
+// resetRTTLocked forgets every peer's minimum round trip: the socket changed, so
+// the old minimum describes a path that is gone.
 func (e *Engine) resetRTTLocked() {
-	e.rttGen++
 	for k, d := range e.discovery {
 		d.minRTT, d.rttAt = 0, netip.AddrPort{}
 		e.discovery[k] = d

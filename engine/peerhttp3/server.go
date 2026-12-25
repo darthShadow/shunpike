@@ -3,6 +3,7 @@ package peerhttp3
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"sync"
 
@@ -23,9 +24,11 @@ func H3() engine.Protocol {
 type connKey struct{}
 
 // ConnFromContext returns the admitted connection that carries the request
-// whose context is ctx. Contexts that did not come from a Server return false;
-// callers still check current authority. HTTP/3 owns the connection's streams:
-// a handler must not open or accept streams on it.
+// whose context is ctx. Contexts that did not come from a Server return false.
+// An admitted connection and a live lease do not prove the caller holds
+// Conn.Peer() on a direct path, so a handler must check an application
+// credential before serving protected requests. HTTP/3 owns the connection's
+// streams: a handler must not open or accept streams on it.
 func ConnFromContext(ctx context.Context) (*engine.Conn, bool) {
 	c, ok := ctx.Value(connKey{}).(*engine.Conn)
 	return c, ok
@@ -66,6 +69,15 @@ type Server struct {
 // already registered, or a shutdown that has started). Each request checks the
 // peer's lease again and gets 403 after it is revoked.
 //
+// The ResponseWriter and request Body that h receives report QUIC failures as
+// engine errors, never as quic-go types: an idle timeout is
+// engine.ErrIdleTimeout, a stream reset is an *engine.StreamError, a closed
+// connection is an *engine.CloseError, and a deadline set through
+// http.ResponseController is os.ErrDeadlineExceeded. The ResponseWriter
+// implements http.Flusher, io.ReaderFrom and Unwrap, so
+// http.ResponseController reaches the stream's SetReadDeadline and
+// SetWriteDeadline. Body.Close returns nil, as it does without the wrapper.
+//
 // h must return once r.Context() ends, and must not call Close, Shutdown,
 // e.Close or e.Shutdown synchronously: each waits for handlers.
 func NewServer(e *engine.Engine, p engine.Protocol, h http.Handler) (*Server, error) {
@@ -83,7 +95,10 @@ func NewServer(e *engine.Engine, p engine.Protocol, h http.Handler) (*Server, er
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
-			h.ServeHTTP(w, r)
+			if r.Body != nil && r.Body != http.NoBody {
+				r.Body = errorBody{r.Body}
+			}
+			h.ServeHTTP(errorWriter{w}, r)
 		}),
 	}
 	// serve takes s.mu first, so a connection admitted at once waits for
@@ -96,6 +111,49 @@ func NewServer(e *engine.Engine, p engine.Protocol, h http.Handler) (*Server, er
 	}
 	s.unregister = unregister
 	return s, nil
+}
+
+// errorWriter is the ResponseWriter a handler gets. It passes the HTTP/3
+// writer's errors through quicconn.TranslateError, so no quic-go type reaches
+// the handler.
+type errorWriter struct{ http.ResponseWriter }
+
+// Unwrap lets http.ResponseController reach the HTTP/3 writer's deadlines.
+func (w errorWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w errorWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	return n, quicconn.TranslateError(err)
+}
+
+// ReadFrom keeps the HTTP/3 writer's bulk copy when it has one.
+func (w errorWriter) ReadFrom(src io.Reader) (int64, error) {
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(src)
+		return n, quicconn.TranslateError(err)
+	}
+	return io.Copy(struct{ io.Writer }{w}, src)
+}
+
+// Flush has no error to translate and keeps the HTTP/3 writer's own handling.
+func (w errorWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// FlushError is the method http.ResponseController.Flush calls first.
+func (w errorWriter) FlushError() error {
+	return quicconn.TranslateError(http.NewResponseController(w.ResponseWriter).Flush())
+}
+
+// errorBody is the request body a handler gets. Close is the HTTP/3 body's,
+// which always returns nil.
+type errorBody struct{ io.ReadCloser }
+
+func (b errorBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	return n, quicconn.TranslateError(err)
 }
 
 // connContext is the HTTP/3 server's ConnContext. The server calls it after it

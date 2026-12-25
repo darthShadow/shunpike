@@ -35,6 +35,7 @@ func (e *Engine) configurePolicy(o *magicsock.Options) {
 	}
 	o.QUICDontFragment = dontFragmentControl
 	o.DirectPathRecovery = true
+	o.DirectPathProgress = e.directPathProgress
 	o.DirectPathFunc = func(k key.NodePublic, p magicsock.DirectPath) {
 		n := e.directPathPublished(k, p)
 		if p.Changed {
@@ -67,13 +68,16 @@ func (e *Engine) configurePolicy(o *magicsock.Options) {
 //
 //   - A clear (a zero Addr, or one that usableEndpoint refuses) deletes the peer's
 //     record.
-//   - A hold (Hold set) never creates a record and never advances pushedAt,
-//     lastPong or TimeToDirect. On a live record with the same Addr and Disco it
-//     lowers ValidUntil to the held value; otherwise it changes nothing. So a hold
-//     cannot revive a path the engine let lapse: magicsock trusts an address for
-//     6.5 s (trustUDPAddrDuration) and the engine for confirmationLifetime.
+//   - A hold (Hold set) never creates a record and never advances lastPong or
+//     TimeToDirect. On a live record with the same Addr and Disco it lowers
+//     ValidUntil to the held value; otherwise it changes nothing. So a hold cannot
+//     revive a path that has lapsed. The engine always sets DirectPathRecovery,
+//     and under it magicsock never holds and ValidUntil is the end of its 2.5 s
+//     silence window; this branch is defensive.
 //   - A direct push stores the record when the peer is leased under Disco, the
-//     engine is open and the packet permit is open.
+//     engine is open and the packet permit is open. One that FromProgress marks
+//     extends the path on acknowledged QUIC data: it keeps the record's lastPong
+//     and adds no round trip.
 //
 // Lock order: e.applyMu, magicsock's Conn lock, its endpoint lock, then e.mu. So no
 // code may hold e.mu while it calls into magicsock (a Conn method, Ping, or a
@@ -94,7 +98,8 @@ func (e *Engine) directPathPublished(k key.NodePublic, p magicsock.DirectPath) i
 	if !e.storeDirectPath(k, p) || !p.Changed {
 		return 0
 	}
-	// A new or switched direct path: probe at once instead of at the next tick.
+	// A new or switched direct path: probe each connection to the peer at once
+	// instead of waiting out its backoff.
 	e.mu.RLock()
 	cs := e.peerConnsLocked(k)
 	e.mu.RUnlock()
@@ -102,6 +107,34 @@ func (e *Engine) directPathPublished(k key.NodePublic, p magicsock.DirectPath) i
 		c.probeNow()
 	}
 	return len(cs)
+}
+
+// directPathProgress is magicsock's DirectPathProgress. Among k's connections
+// whose newest acknowledged packet left after sentAfter (zero means no floor), it
+// returns the send and receipt times of the one whose acknowledgment arrived
+// last. The floor filters before that pick, so a late acknowledgment of an older
+// packet on one connection does not hide an eligible pair on another.
+//
+// magicsock calls it from a peer's probe timer with none of its locks held, and
+// may still call it after the peer is removed or the engine is closed. Both take
+// k's connections out of the registry, which is all this reads. It takes only
+// e.mu, for reading, which no holder keeps across a wait, so it does not block.
+func (e *Engine) directPathProgress(k key.NodePublic, sentAfter time.Time) (sentAt, recvAt time.Time, ok bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, c := range e.peerConns[k] {
+		st := c.raw.ConnectionStats()
+		sent, recv := st.LastAcked1RTTSentAt, st.LastAcked1RTTRecvAt
+		// Both times are zero until an acknowledgment arrives, and a zero time is
+		// after no floor, so this also skips a connection with no pair.
+		if !sent.After(sentAfter) {
+			continue
+		}
+		if !ok || recv.After(recvAt) || recv.Equal(recvAt) && sent.After(sentAt) {
+			sentAt, recvAt, ok = sent, recv, true
+		}
+	}
+	return sentAt, recvAt, ok
 }
 
 func (e *Engine) clearDirectPath(k key.NodePublic) {
@@ -140,12 +173,36 @@ func (e *Engine) storeDirectPath(k key.NodePublic, p magicsock.DirectPath) bool 
 	// The write advances the epoch, and wakes registration, when the record is
 	// new, differs from the live one, or revives one that lapsed: a lapse already
 	// told registration it was gone.
-	e.writePathLocked(k, pathStore, directPath{addr: p.Addr, disco: p.Disco, validUntil: p.ValidUntil, pushedAt: now, lastPong: now}, causeNone)
-	// Stamp at the first direct push, independently of Path readers.
-	if d := e.discovery[k]; d.direct.IsZero() && !d.first.IsZero() {
-		d.direct = now
-		e.discovery[k] = d
+	prev, hadPrev := e.paths[k]
+	// A push on acknowledged data is no pong, so the record keeps the time of its
+	// last one. With no record of this path to keep it from, because Rebind or a
+	// prune has just removed it, lastPong is the time of this push.
+	lastPong := now
+	if p.FromProgress && hadPrev && prev.addr == p.Addr && prev.disco == p.Disco && !prev.lastPong.IsZero() {
+		lastPong = prev.lastPong
 	}
-	signal(e.leaseChanged) // the expiry loop's next deadline moved
+	e.writePathLocked(k, pathStore, directPath{addr: p.Addr, disco: p.Disco, validUntil: p.ValidUntil, lastPong: lastPong}, causeNone)
+	d := e.discovery[k]
+	// Stamp at the first direct push, independently of Path readers.
+	if d.direct.IsZero() && !d.first.IsZero() {
+		d.direct = now
+	}
+	// The minimum restarts on a new endpoint and never on a lapse: on a throttled
+	// link pongs queue behind data, and one late pong after a lapse would
+	// otherwise read as the path's floor.
+	if !p.FromProgress && p.Latency > 0 {
+		if d.minRTT == 0 || d.rttAt != p.Addr {
+			d.minRTT, d.rttAt = p.Latency, p.Addr
+		} else {
+			d.minRTT = min(d.minRTT, p.Latency)
+		}
+	}
+	e.discovery[k] = d
+	// The expiry loop is armed for the earliest deadline it saw. A new record or
+	// an earlier ValidUntil moves that; a later one it reads when the timer
+	// fires, so a pong that only extends the path wakes nothing.
+	if !hadPrev || p.ValidUntil.Before(prev.validUntil) {
+		signal(e.leaseChanged)
+	}
 	return true
 }

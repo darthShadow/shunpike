@@ -21,6 +21,10 @@ var (
 	ErrNoDatagrams     = errors.New("engine: datagrams not negotiated")
 	ErrNotServing      = errors.New("engine: no Serve configuration")
 	ErrShutdown        = errors.New("engine: shutting down")
+	// ErrPinMismatch reports that the peer's certificate public key does not
+	// match the configured pin. The handshake fails, and the error also matches
+	// ErrTransport.
+	ErrPinMismatch = errors.New("engine: peer key does not match the pin")
 	// ErrTransport wraps every other QUIC failure, keeping its message.
 	ErrTransport = errors.New("engine: QUIC transport error")
 )
@@ -152,11 +156,11 @@ func (e *transportError) Error() string { return ErrTransport.Error() + ": " + e
 
 func (e *transportError) Unwrap() []error { return append([]error{ErrTransport}, e.kept...) }
 
-// carriedErrors lists the standard-library errors that err's unwrap tree
-// matches and that translation keeps matchable.
+// carriedErrors lists the errors that err's unwrap tree matches and that
+// translation keeps matchable.
 func carriedErrors(err error) []error {
 	var kept []error
-	for _, k := range []error{io.EOF, net.ErrClosed} {
+	for _, k := range []error{io.EOF, net.ErrClosed, ErrPinMismatch} {
 		if errors.Is(err, k) {
 			kept = append(kept, k)
 		}

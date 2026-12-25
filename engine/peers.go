@@ -88,7 +88,6 @@ func (e *Engine) applyPeersLocked(next map[key.NodePublic]Peer, now time.Time) e
 	old := e.peers
 	peers := make(map[key.NodePublic]tailcfg.NodeView, len(next))
 	views := make([]tailcfg.NodeView, 0, len(next))
-	needsProbe := false
 	changed := false
 	for k, p := range next {
 		n := syntheticNode(k)
@@ -99,23 +98,19 @@ func (e *Engine) applyPeersLocked(next map[key.NodePublic]Peer, now time.Time) e
 		v := n.View()
 		peers[k] = v
 		views = append(views, v)
-		prev, ok := old[k]
-		if !ok || prev.DiscoKey() != v.DiscoKey() {
-			// A new peer or a new disco identity starts over: the old path was
-			// published under the old key and proves nothing about it.
+		// Only a new peer or a new disco identity starts over: the old path was
+		// published under the old key and proves nothing about it. An
+		// endpoint-only update keeps the record. The advertised list does not
+		// decide the path: the record stays live only until its ValidUntil, and
+		// magicsock publishes a clear if the update ends the path. Dropping it here
+		// would leave Path at none until the next push, so a request arriving in
+		// that gap would be refused.
+		if prev, ok := old[k]; !ok || prev.DiscoKey() != v.DiscoKey() {
 			e.discovery[k] = directDiscovery{first: now}
 			if e.writePathLocked(k, pathRemove, directPath{}, causeDiscoChanged) {
 				changed = true
 			}
 			e.links.markDirty(k)
-			needsProbe = true
-		} else if !slices.Equal(prev.Endpoints().AsSlice(), n.Endpoints) {
-			// An endpoint-only update keeps the record. The advertised list does
-			// not decide the path: the record stays live only until its ValidUntil
-			// and confirmationLifetime, and magicsock publishes a clear if the
-			// update ends the path. Dropping it here left Path at none until the
-			// next push, so a request arriving in that gap was refused.
-			needsProbe = true
 		}
 	}
 	for k := range old {
@@ -163,9 +158,6 @@ func (e *Engine) applyPeersLocked(next map[key.NodePublic]Peer, now time.Time) e
 	if changed {
 		e.notifyRegistration()
 	}
-	if needsProbe {
-		signal(e.probeChanged)
-	}
 	signal(e.leaseChanged)
 	return nil
 }
@@ -191,6 +183,10 @@ func (e *Engine) IsPeer(k protocol.NodeKey) bool {
 	return ok && !e.closed && time.Now().Before(p.Expires) && e.packetPermitOpen()
 }
 
+// permitRecheckInterval bounds how long the engine holds peers after
+// Config.PacketPermitDeadline ends earlier than the instant it last returned.
+const permitRecheckInterval = 500 * time.Millisecond
+
 func (e *Engine) expiryLoop() {
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
@@ -204,9 +200,9 @@ func (e *Engine) expiryLoop() {
 			<-e.ctx.Done()
 			return
 		}
-		// Each record's effective deadline is the earlier of its ValidUntil and
-		// pushedAt + confirmationLifetime, so registration hears a lapse at the
-		// instant it happens with no reader. Records already lapsed go first.
+		// Each record's deadline is its ValidUntil, so registration hears a lapse
+		// at the instant it happens with no reader. Records already lapsed go
+		// first.
 		e.mu.Lock()
 		e.pruneLapsedLocked()
 		at, monoNow := time.Now(), mono.Now()
@@ -219,6 +215,14 @@ func (e *Engine) expiryLoop() {
 				if d := r.deadline(at, monoNow); d.Before(deadline) {
 					deadline = d
 				}
+			}
+		}
+		// magicsock pings and answers a held peer without reading the permit, and
+		// a silent peer's traffic reads it never, so only this wake finds an
+		// early end.
+		if e.config.PacketPermitDeadline != nil && len(e.peerConfig) > 0 {
+			if d := at.Add(permitRecheckInterval); d.Before(deadline) {
+				deadline = d
 			}
 		}
 		e.mu.Unlock()

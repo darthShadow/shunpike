@@ -81,7 +81,43 @@ func TestPacketPermitEndRemovesPeersAtItsInstant(t *testing.T) {
 	})
 }
 
-// Once the permission has ended the engine sends no probe, records and publishes no
+// A permission that ends earlier than the instant it last returned is found
+// within permitRecheckInterval. No peer state reads the permission by itself
+// here: not a live path, a lapsed one, or a peer magicsock never reached.
+func TestShortenedPacketPermitRemovesPeersWithinTheRecheck(t *testing.T) {
+	for _, state := range []string{"live", "silent", "unestablished"} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e, keys := confirmationEngine(1)
+				k := keys[0]
+				ctx, cancel := context.WithCancel(t.Context())
+				e.ctx = ctx
+				w := &permitAt{end: time.Now().Add(time.Hour)}
+				e.config.PacketPermitDeadline = w.until
+				if state != "unestablished" {
+					pushDirect(e, k, "192.0.2.1:41641")
+				}
+				done := make(chan struct{})
+				go func() { defer close(done); e.expiryLoop() }()
+				defer func() { cancel(); <-done }()
+				elapsed := 100 * time.Millisecond
+				if state == "silent" {
+					elapsed += silenceWindow // the path has lapsed
+				}
+				time.Sleep(elapsed)
+				synctest.Wait()
+				w.set(time.Time{})
+				time.Sleep(permitRecheckInterval)
+				synctest.Wait()
+				if e.peer(k).Valid() {
+					t.Fatalf("a %s peer is still held %v after the permission ended", state, permitRecheckInterval)
+				}
+			})
+		})
+	}
+}
+
+// Once the permission has ended the engine sends no ping, records and publishes no
 // confirmation, reports no lease and installs no peer, and a later instant does
 // not reopen it.
 func TestEndedPacketPermitRefusesDiscovery(t *testing.T) {
@@ -137,8 +173,8 @@ func TestEndedPacketPermitStopsAnsweringPings(t *testing.T) {
 	w.set(time.Time{})
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	// The probe loop's next ping finds the permission ended and the expiry loop
-	// then removes the peer.
+	// The expiry loop's next recheck finds the permission ended and removes the
+	// peer.
 	poll(t, ctx, func() bool { return !a.peer(nodePublic(b.PublicKey())).Valid() })
 	pingCtx, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()

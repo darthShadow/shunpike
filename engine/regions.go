@@ -74,6 +74,11 @@ func (e *Engine) SetRegions(rs []protocol.Region) error {
 			all = append(all, protocol.Region{ID: s.RegionID, Code: "signaling"})
 		}
 	}
+	// With Signaling the engine forces its home region below, so netcheck has
+	// nothing to measure in a signaling region. Left in the probe plan a region
+	// answers no STUN, and with fewer than three STUN servers every network
+	// report then waits out netcheck's whole timeout.
+	forcedHome := e.config.Signaling != nil
 	for _, r := range all {
 		id := e.regionIDLocked(r.ID)
 		host := "signaling.invalid"
@@ -90,7 +95,7 @@ func (e *Engine) SetRegions(rs []protocol.Region) error {
 		n := &tailcfg.DERPNode{Name: strconv.Itoa(int(id)) + "a", RegionID: id, HostName: host, DERPPort: port, STUNPort: -1}
 		// Include the full URL in the definition so a path-only replacement
 		// also reconnects the region; the dial hook supplies the exact URL.
-		dm.Regions[id] = &tailcfg.DERPRegion{RegionID: id, RegionCode: r.Code, RegionName: r.URL + path, Nodes: []*tailcfg.DERPNode{n}}
+		dm.Regions[id] = &tailcfg.DERPRegion{RegionID: id, RegionCode: r.Code, RegionName: r.URL + path, Nodes: []*tailcfg.DERPNode{n}, NoMeasureNoHome: forcedHome}
 	}
 	var home tailcfg.DERPRegionID
 	if s := e.config.Signaling; s != nil {

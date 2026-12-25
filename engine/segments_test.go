@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"os"
 	"syscall"
 	"testing"
 
@@ -128,7 +129,12 @@ func TestSegmentedWriteHandsTheTrainToABindThatTakesOne(t *testing.T) {
 	}
 }
 
-func TestSegmentedWriteErrorsFromATrain(t *testing.T) {
+// failingBind is a trainBind whose plain sends fail too.
+type failingBind struct{ trainBind }
+
+func (b *failingBind) Send([][]byte, conn.Endpoint, int) error { return b.err }
+
+func TestWriteErrorsFromTheBind(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		err     error
@@ -138,24 +144,34 @@ func TestSegmentedWriteErrorsFromATrain(t *testing.T) {
 		{"no path is a lost packet", errors.New("no UDP or DERP addr"), false},
 		{"network unreachable is a lost packet", &net.OpError{Op: "write", Err: syscall.ENETUNREACH}, false},
 		{"host unreachable is a lost packet", &net.OpError{Op: "write", Err: syscall.EHOSTUNREACH}, false},
+		{"interface down is a lost packet", &net.OpError{Op: "write", Err: syscall.ENETDOWN}, false},
+		{"source address gone is a lost packet", &net.OpError{Op: "write", Err: syscall.EADDRNOTAVAIL}, false},
+		{"full send buffer is a lost packet", &net.OpError{Op: "write", Err: os.NewSyscallError("sendmmsg", syscall.ENOBUFS)}, false},
+		{"firewall refusal is a lost packet", &net.OpError{Op: "write", Err: os.NewSyscallError("sendmmsg", syscall.EPERM)}, false},
+		{"message too long is returned", &net.OpError{Op: "write", Err: syscall.EMSGSIZE}, true},
+		{"a closed socket is returned", &net.OpError{Op: "write", Err: net.ErrClosed}, true},
 		{"any other error is returned", errors.New("boom"), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			b := &trainBind{segmentBind: segmentBind{fixtureBind: fixtureBind{closed: make(chan struct{})}}, err: tt.err}
+			b := &failingBind{trainBind{segmentBind: segmentBind{fixtureBind: fixtureBind{closed: make(chan struct{})}}, err: tt.err}}
 			p := newPacketConn(b, nil, nil)
 			defer func() { _ = p.Close() }()
 			k := key.NewNode().Public()
 			p.setPeers(map[key.NodePublic]conn.Endpoint{k: fixtureEndpoint{}})
 			payload := []byte("abcdefghij")
-			n, err := p.WriteSegments(payload, Addr{Key: nodeKey(k)}, 4)
-			if tt.wantErr {
-				if !errors.Is(err, tt.err) || n != 0 {
-					t.Fatalf("n=%d err=%v, want 0 and %v", n, err, tt.err)
+			addr := Addr{Key: nodeKey(k)}
+			for name, write := range map[string]func() (int, error){
+				"train":    func() (int, error) { return p.WriteSegments(payload, addr, 4) },
+				"datagram": func() (int, error) { return p.WriteTo(payload, addr) },
+			} {
+				n, err := write()
+				if tt.wantErr {
+					if !errors.Is(err, tt.err) || n != 0 {
+						t.Errorf("%s: n=%d err=%v, want 0 and %v", name, n, err, tt.err)
+					}
+				} else if err != nil || n != len(payload) {
+					t.Errorf("%s: n=%d err=%v, want %d and nil", name, n, err, len(payload))
 				}
-				return
-			}
-			if err != nil || n != len(payload) {
-				t.Fatalf("n=%d err=%v, want %d and nil", n, err, len(payload))
 			}
 		})
 	}

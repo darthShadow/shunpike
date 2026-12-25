@@ -6,7 +6,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
 	"tailscale.com/wgengine/magicsock"
 )
@@ -28,11 +27,9 @@ func newRTTFixture(t *testing.T) *rttFixture {
 	return f
 }
 
-// pong delivers a direct pong from endpoint with round trip rtt, to a probe sent
-// at generation gen.
-func (f *rttFixture) pong(endpoint string, rtt time.Duration, gen uint64) {
-	pushDirect(f.e, f.k, endpoint)
-	f.e.recordPong(f.k, f.e.peer(f.k).DiscoKey(), &ipnstate.PingResult{Endpoint: endpoint, LatencySeconds: rtt.Seconds()}, gen)
+// pong publishes a direct pong from endpoint with round trip rtt.
+func (f *rttFixture) pong(endpoint string, rtt time.Duration) {
+	pushDirectRTT(f.e, f.k, endpoint, rtt)
 }
 
 func (f *rttFixture) minRTT(want time.Duration) {
@@ -48,9 +45,10 @@ func (f *rttFixture) reset() {
 	f.e.mu.Unlock()
 }
 
-// MinRTT is the lowest direct round trip on the peer's current endpoint. It
-// ignores non-direct pongs, survives a confirmation lapse, restarts on a new
-// endpoint, a rebind and a new disco key, and is not reported off a direct path.
+// MinRTT is the lowest direct round trip on the peer's current endpoint. A push
+// with no round trip leaves it, it survives a confirmation lapse, restarts on a
+// new endpoint, a rebind and a new disco key, and is not reported off a direct
+// path.
 func TestMinRTTLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newRTTFixture(t)
@@ -58,39 +56,35 @@ func TestMinRTTLifecycle(t *testing.T) {
 		f.minRTT(0) // no pong yet
 
 		for _, rtt := range []time.Duration{360 * time.Millisecond, 350 * time.Millisecond, 900 * time.Millisecond} {
-			f.pong(ep, rtt, 0)
+			f.pong(ep, rtt)
 		}
 		f.minRTT(350 * time.Millisecond)
 
-		// A DERP reply or an error reply is no direct round trip.
-		f.e.recordPong(f.k, f.e.peer(f.k).DiscoKey(), &ipnstate.PingResult{DERPRegionID: 1, LatencySeconds: 0.001}, 0)
-		f.e.recordPong(f.k, f.e.peer(f.k).DiscoKey(), &ipnstate.PingResult{Endpoint: ep, Err: "timeout", LatencySeconds: 0.001}, 0)
+		// A push that carries no round trip says nothing about the minimum.
+		pushDirect(f.e, f.k, ep)
 		f.minRTT(350 * time.Millisecond)
 
 		// The confirmation lapses, as it does when a throttled link queues the
 		// pongs; the late pong that ends the lapse must not set the minimum.
-		time.Sleep(2 * confirmationLifetime)
+		time.Sleep(2 * silenceWindow)
 		f.e.mu.Lock()
 		_, confirmed := f.e.liveDirectLocked(f.k)
 		f.e.mu.Unlock()
 		if confirmed {
 			t.Fatal("the confirmation did not lapse")
 		}
-		f.pong(ep, 2*time.Second, 0)
+		f.pong(ep, 2*time.Second)
 		f.minRTT(350 * time.Millisecond)
 
 		// A direct pong from another endpoint restarts the minimum at its value.
 		f.cur = "192.0.2.2:41641"
-		f.pong(f.cur, 500*time.Millisecond, 0)
+		f.pong(f.cur, 500*time.Millisecond)
 		f.minRTT(500 * time.Millisecond)
 
-		// A rebind forgets it, a pong to a probe sent before the rebind reports no
-		// round trip, and the next probe's pong sets it again.
+		// A rebind forgets it, and the next pong sets it again.
 		f.reset()
 		f.minRTT(0)
-		f.pong(f.cur, 100*time.Millisecond, 0)
-		f.minRTT(0)
-		f.pong(f.cur, 400*time.Millisecond, 1)
+		f.pong(f.cur, 400*time.Millisecond)
 		f.minRTT(400 * time.Millisecond)
 
 		// Off a direct path Path reports none, though the engine keeps it: a clear
@@ -118,7 +112,7 @@ func TestMinRTTLifecycle(t *testing.T) {
 func TestMinRTTIsNotReportedForAnotherEndpoint(t *testing.T) {
 	const other = "192.0.2.1:55527"
 	f := newRTTFixture(t)
-	f.pong(f.cur, 350*time.Millisecond, 0)
+	f.pong(f.cur, 350*time.Millisecond)
 	f.minRTT(350 * time.Millisecond)
 
 	f.cur = other
@@ -127,6 +121,6 @@ func TestMinRTTIsNotReportedForAnotherEndpoint(t *testing.T) {
 		t.Fatalf("Path=%+v, want direct on %s", got, other)
 	}
 	f.minRTT(0)
-	f.pong(other, 400*time.Millisecond, 0)
+	f.pong(other, 400*time.Millisecond)
 	f.minRTT(400 * time.Millisecond)
 }

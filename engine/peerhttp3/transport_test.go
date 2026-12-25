@@ -41,11 +41,16 @@ func TestTransportRefusesUnresolvedHost(t *testing.T) {
 	}
 }
 
+// dialFailure is the error every dial of failedHTTP3 returns.
+const dialFailure = "injected dial failure"
+
+var errDialFailure = errors.New(dialFailure)
+
 func failedHTTP3(t *testing.T, dials *atomic.Int32) *http3.Transport {
 	t.Helper()
 	h := &http3.Transport{Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
 		dials.Add(1)
-		return nil, &dialError{errors.New("injected dial failure")}
+		return nil, &dialError{errDialFailure}
 	}}
 	t.Cleanup(func() {
 		if err := h.Close(); err != nil {
@@ -71,19 +76,8 @@ func TestTransportSamePinKeepsPool(t *testing.T) {
 	var dials, attempts atomic.Int32
 	tr := cachedFailure(t, k, pin, &dials)
 	entry := tr.hosts["peer.invalid"]
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	resolves := 0
-	tr.Resolve = func(string) (protocol.NodeKey, string, bool) {
-		resolves++
-		// Let one unchanged resolution finish before ending the wait. An
-		// incorrect retry on that resolution must reach the network boundary.
-		if resolves == 3 {
-			cancel()
-		}
-		return k, strings.Clone(pin), true
-	}
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GetConn: func(string) { attempts.Add(1) }})
+	tr.Resolve = func(string) (protocol.NodeKey, string, bool) { return k, strings.Clone(pin), true }
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GetConn: func(string) { attempts.Add(1) }})
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -99,58 +93,30 @@ func TestTransportSamePinKeepsPool(t *testing.T) {
 	}
 }
 
-// A caller that ends while the retry waits for a new identity gets its own
-// cause, as the doc of RoundTrip says, not the dial error of the first attempt.
-func TestTransportRetryWaitReturnsContextCause(t *testing.T) {
-	k := protocol.NodeKey{1}
-	pin := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
-	var dials atomic.Int32
-	tr := cachedFailure(t, k, pin, &dials)
-	errStop := errors.New("test: the caller is done")
-	ctx, cancel := context.WithCancelCause(t.Context())
-	defer cancel(nil)
-	resolves := 0
-	tr.Resolve = func(string) (protocol.NodeKey, string, bool) {
-		resolves++
-		if resolves == 3 {
-			cancel(errStop)
-		}
-		return k, strings.Clone(pin), true
-	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := tr.RoundTrip(r)
-	if res != nil || !errors.Is(err, errStop) {
-		t.Fatalf("RoundTrip returned %v/%v, want the caller's cause %v", res, err, errStop)
-	}
-	if dials.Load() != 1 {
-		t.Fatalf("dials=%d, want 1", dials.Load())
-	}
-}
-
 func TestTransportRetriesOnlyChangedIdentity(t *testing.T) {
 	for _, row := range []struct {
 		name, method, change string
 		body                 bool
-		want                 int32
+		dials                int32
+		resolves             int // one before the dial, one after a retryable failure
 	}{
-		{"get_pin", http.MethodGet, "pin", false, 2},
-		{"head_pin", http.MethodHead, "pin", false, 2},
-		{"get_key", http.MethodGet, "key", false, 2},
-		{"head_key", http.MethodHead, "key", false, 2},
-		{"post", http.MethodPost, "pin", false, 1},
-		{"get_body", http.MethodGet, "pin", true, 1},
-		{"head_body", http.MethodHead, "key", true, 1},
+		{"get_pin", http.MethodGet, "pin", false, 2, 2},
+		{"head_pin", http.MethodHead, "pin", false, 2, 2},
+		{"get_key", http.MethodGet, "key", false, 2, 2},
+		{"head_key", http.MethodHead, "key", false, 2, 2},
+		{"get_unchanged", http.MethodGet, "", false, 1, 2},
+		{"post", http.MethodPost, "pin", false, 1, 1},
+		{"get_body", http.MethodGet, "pin", true, 1, 1},
+		{"head_body", http.MethodHead, "key", true, 1, 1},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			k := protocol.NodeKey{1}
 			pin := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
 			nextKey, nextPin := k, pin
-			if row.change == "key" {
+			switch row.change {
+			case "key":
 				nextKey = protocol.NodeKey{2}
-			} else {
+			case "pin":
 				digest := make([]byte, sha256.Size)
 				digest[0] = 1
 				nextPin = base64.StdEncoding.EncodeToString(digest)
@@ -160,7 +126,7 @@ func TestTransportRetriesOnlyChangedIdentity(t *testing.T) {
 			resolves := 0
 			tr.Resolve = func(string) (protocol.NodeKey, string, bool) {
 				resolves++
-				if resolves == 1 {
+				if resolves == 1 || row.change == "" {
 					return k, pin, true
 				}
 				// Seed the replacement connection's network failure boundary.
@@ -175,11 +141,11 @@ func TestTransportRetriesOnlyChangedIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if res, err := tr.RoundTrip(r); err == nil || res != nil {
-				t.Fatalf("failed connection returned %v/%v", res, err)
+			if res, err := tr.RoundTrip(r); res != nil || !errors.Is(err, errDialFailure) {
+				t.Fatalf("failed connection returned %v/%v, want the dial's error", res, err)
 			}
-			if dials.Load() != row.want {
-				t.Fatalf("dial attempts=%d, want %d", dials.Load(), row.want)
+			if dials.Load() != row.dials || resolves != row.resolves {
+				t.Fatalf("dials=%d resolves=%d, want %d/%d", dials.Load(), resolves, row.dials, row.resolves)
 			}
 		})
 	}
@@ -432,56 +398,5 @@ func TestTransportClosesRequestBodyOnEarlyErrors(t *testing.T) {
 				t.Fatal("the request body stayed open after the error")
 			}
 		})
-	}
-}
-
-// A bodyless GET that waits for a new identity after a failed dial ends with
-// engine.ErrShutdown once the engine's Shutdown starts, not at the handshake
-// timeout.
-func TestTransportRetryWaitEndsWhenEngineDrains(t *testing.T) {
-	e := testEngine(t, privateKey(t), 0, nil)
-	k := protocol.NodeKey{1}
-	pin := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
-	var dials atomic.Int32
-	tr := &Transport{Engine: e, Policy: engine.DefaultDialPolicy(), hosts: map[string]*hostTransport{
-		"peer.invalid": {key: k, pin: pin, http: failedHTTP3(t, &dials)},
-	}, Resolve: func(string) (protocol.NodeKey, string, bool) { return k, pin, true }}
-	t.Cleanup(func() { _ = tr.Close() })
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := make(chan error, 1)
-	go func() {
-		res, err := tr.RoundTrip(r)
-		if res != nil {
-			_ = res.Body.Close()
-		}
-		result <- err
-	}()
-	// The first dial failed, so the request now waits for a new identity.
-	tick := time.NewTicker(time.Millisecond)
-	defer tick.Stop()
-	for dials.Load() == 0 {
-		select {
-		case <-tick.C:
-		case <-ctx.Done():
-			t.Fatal("the request never dialed")
-		}
-	}
-	sctx, scancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer scancel()
-	if err := e.Shutdown(sctx); err != nil {
-		t.Fatalf("Shutdown = %v, want nil", err)
-	}
-	select {
-	case err := <-result:
-		if !errors.Is(err, engine.ErrShutdown) {
-			t.Fatalf("RoundTrip = %v, want engine.ErrShutdown", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("RoundTrip was still waiting for a new identity 3s after the engine's Shutdown")
 	}
 }

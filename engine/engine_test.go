@@ -86,8 +86,7 @@ func TestConfirmationRefreshSendsNoChange(t *testing.T) {
 	k := keys[0]
 	changes := 0
 	for i := range 20 {
-		pushDirect(e, k, "192.0.2.1:41641")
-		e.recordPong(k, e.peer(k).DiscoKey(), &ipnstate.PingResult{Endpoint: "192.0.2.1:41641", LatencySeconds: float64(i)}, 0)
+		pushDirectRTT(e, k, "192.0.2.1:41641", time.Duration(i)*time.Millisecond)
 		select {
 		case <-e.RegistrationChanged():
 			changes++
@@ -239,7 +238,7 @@ func TestPathClasses(t *testing.T) {
 		want    PathClass
 	}{
 		{"nothing", ipnstate.PeerStatus{}, true, false, PathNone},
-		{"configured relay, idle", ipnstate.PeerStatus{Relay: "configured"}, true, false, PathNone},
+		{"configured relay, idle", ipnstate.PeerStatus{Relay: "configured"}, true, false, PathRelayed},
 		{"active relay, allowed", ipnstate.PeerStatus{Relay: "configured", Active: true}, true, false, PathRelayed},
 		{"active relay, denied", ipnstate.PeerStatus{Relay: "configured", Active: true}, false, false, PathNone},
 		{"active peer relay", ipnstate.PeerStatus{Relay: "configured", Active: true, PeerRelay: "relay"}, true, false, PathNone},
@@ -290,11 +289,6 @@ func TestSetPeersKeepsPongOnlyForEndpointChange(t *testing.T) {
 			}
 			if got := e.Path(nodeKey(k)).Class; got != tc.want {
 				t.Fatalf("path after the update=%q, want %q", got, tc.want)
-			}
-			select {
-			case <-e.probeChanged:
-			default:
-				t.Fatal("update did not trigger an immediate probe")
 			}
 		})
 	}

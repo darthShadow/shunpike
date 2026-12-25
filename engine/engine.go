@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -44,6 +45,16 @@ func NodePrivateFromBytes(b [32]byte) NodePrivate {
 	return NodePrivate{scalar: scalar}
 }
 
+// GenerateNodePrivate returns a new random node identity: 32 bytes from
+// crypto/rand, clamped by NodePrivateFromBytes. It has no error result because
+// crypto/rand.Read never returns an error and always fills its buffer: if the
+// system's random source fails, the program crashes instead.
+func GenerateNodePrivate() NodePrivate {
+	var b [32]byte
+	_, _ = rand.Read(b[:])
+	return NodePrivateFromBytes(b)
+}
+
 func (k NodePrivate) private() key.NodePrivate { return k.scalar }
 
 // Public returns the public identity; an unconfigured private key returns zero.
@@ -82,18 +93,33 @@ type Config struct {
 	StaticNetwork      bool
 	// PacketPermitDeadline, when set, returns the instant the engine's permission
 	// to exchange packets with peers ends; a zero or past instant means it has
-	// ended. The engine reads it before each probe, on each pong, confirmation
-	// read, peer update and lease check, and again at the instant it returned, so
-	// a later instant extends the permission. Once it has ended the engine
-	// removes every peer, so magicsock sends and accepts no discovery for them,
-	// and it records no confirmation and installs no later peer until Close.
-	// Until the expiry loop has removed the peers, magicsock can still answer a
-	// ping already in flight: one timer firing and one peer update, or up to one
-	// 500 ms probe round when PacketPermitDeadline ends without moving its
-	// instant. The engine may call PacketPermitDeadline while it holds its own
-	// locks, and while magicsock holds its Conn and endpoint locks (inside the
-	// direct-path callback), so it must not call the engine or magicsock.
-	// Nil sets no limit.
+	// ended. The engine reads it before each ping Ready sends, on each direct path
+	// magicsock publishes, confirmation read, peer update and lease check, and
+	// again at the instant it returned, so a later instant extends the
+	// permission. While it holds a peer it also reads it at least every 500 ms.
+	// Once it has ended the engine removes every peer, so magicsock sends and
+	// accepts no discovery for them, and it records no confirmation and installs
+	// no later peer until Close.
+	// Until the expiry loop has removed the peers, magicsock can still send and
+	// answer discovery pings: for one timer firing and one peer update, or for up
+	// to 500 ms, the expiry loop's recheck interval, when PacketPermitDeadline
+	// ends earlier than the instant it last returned. That gap covers discovery
+	// only. The engine also reads
+	// PacketPermitDeadline at most once for each data datagram it is about to
+	// hand to QUIC, and at most once for each write QUIC makes, before the peer
+	// lookup. A segmented write, a whole train of datagrams, counts as one write.
+	// From the first read that finds the permission ended, every later check
+	// refuses. The engine counts each datagram it refuses in
+	// Counters.PermitDrops, and a write it refuses reports success, as a lost
+	// datagram does. The check is not a barrier: a datagram or write that passed
+	// its check before that first read can still reach QUIC or the bind
+	// afterwards, because ending the permission waits for no delivery or send
+	// already in progress. The engine may call PacketPermitDeadline while it
+	// holds its own locks, while magicsock holds its Conn and endpoint locks
+	// (inside the direct-path callback), and on each receive and send path, so
+	// it must be fast, must not block and must not call the engine or
+	// magicsock. Nil sets no limit and adds no per-datagram work beyond one nil
+	// check.
 	PacketPermitDeadline func() time.Time
 	// Serve, when set, makes the engine accept QUIC connections for the
 	// protocols registered with Handle. Nil: the engine only dials.
@@ -147,13 +173,15 @@ type directDiscovery struct {
 // directPath is the one direct path magicsock last published for a peer and the
 // engine accepted. It is the only source of path truth: Path, Registration and
 // LiveConfirmations read it, and only while it is live (see liveDirectLocked).
-// validUntil is absolute as magicsock pushed it, and zero means none. pushedAt and
-// lastPong are the wall time of the last direct push; a hold moves neither.
+// validUntil is absolute as magicsock pushed it, and zero means none: it is the
+// one bound on the record's life, the end of magicsock's silence window. lastPong
+// is the wall time of the last direct push that a pong made, which
+// LiveConfirmations reports: a push on acknowledged data (FromProgress) keeps
+// it, or sets it if the path has no record, and a hold never moves it.
 type directPath struct {
 	addr       netip.AddrPort
 	disco      key.DiscoPublic
 	validUntil mono.Time
-	pushedAt   time.Time
 	lastPong   time.Time
 }
 
@@ -182,11 +210,9 @@ type Engine struct {
 	paths           map[key.NodePublic]directPath
 	discovery       map[key.NodePublic]directDiscovery
 	links           linkState // path epochs, relay-refusal marks and watchers; see link.go
-	rttGen          uint64    // advances when the socket rebinds; a probe from an older one reports no RTT
 	regions         []protocol.Region
 	regionIDs       map[int]tailcfg.DERPRegionID
 	endpointChanged chan struct{}
-	probeChanged    chan struct{}
 	leaseChanged    chan struct{}
 	endpoints       []tailcfg.Endpoint
 	lastPort        uint16
@@ -212,8 +238,15 @@ type Engine struct {
 	// draining is set when Shutdown starts, and drainingCh closes with it.
 	// drained closes once the engine is draining or closed and the registry
 	// is empty.
-	draining      bool
-	drainingCh    chan struct{}
+	draining   bool
+	drainingCh chan struct{}
+	// network ends when the TCP connections opened before may be dead, and
+	// rebound at the next Rebind; each is then replaced, and its cancel function
+	// ends it. All are guarded by mu. See quicconn.Network and quicconn.Rebound.
+	network       context.Context
+	endNetwork    context.CancelFunc
+	rebound       context.Context
+	endRebound    context.CancelFunc
 	drained       chan struct{}
 	drainedClosed bool
 	// handlers tracks the goroutines running protocol handlers, apart from
@@ -262,7 +295,7 @@ func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("network monitor: %w", err)
 	}
-	opts := magicsock.Options{Metrics: metrics, DisablePortMapper: !c.PortMapping || c.StaticNetwork, EventBus: e.bus, NetMon: e.monitor, HealthTracker: e.health, Logf: logf, Port: c.Port, EndpointsFunc: e.endpointsUpdated}
+	opts := magicsock.Options{Metrics: metrics, DisablePortMapper: !c.PortMapping || c.StaticNetwork, EventBus: e.bus, NetMon: e.monitor, HealthTracker: e.health, Logf: logf, Port: c.Port, EndpointsFunc: e.endpointsUpdated, ControlKnobs: offloadKnobs(c.GSO, c.Logger)}
 	e.configurePolicy(&opts)
 	if c.TestOnlyPacketListener != nil {
 		opts.TestOnlyPacketListener = adaptPacketListener(c.TestOnlyPacketListener)
@@ -291,7 +324,17 @@ func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 	}
 	// noteRelayRefusal is wired here, before the receive workers start, so a
 	// refused relayed packet is never seen by a worker that cannot report it.
-	e.packets, err = newNamedPacketConn(bind, fns, named.ReceiveNames(), e.relayedDataAllowed, e.noteRelayRefusal)
+	// The permit check is wired with it: the engine asks it before each delivery
+	// to QUIC and before each write's peer lookup, so those checks refuse after
+	// the permission ends, whether or not the expiry loop has removed the
+	// peers. A datagram or write already past its check can still cross the
+	// bind. An engine with no PacketPermitDeadline passes none and pays one nil
+	// check.
+	var permit func() bool
+	if c.PacketPermitDeadline != nil {
+		permit = e.packetPermitOpen
+	}
+	e.packets, err = newNamedPacketConn(bind, fns, named.ReceiveNames(), e.relayedDataAllowed, e.noteRelayRefusal, permit)
 	if err != nil {
 		return nil, fmt.Errorf("pinned magicsock receive functions: %w", err)
 	}
@@ -304,12 +347,18 @@ func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 	if err := e.SetRegions(c.Regions); err != nil {
 		return nil, err
 	}
+	// The monitor spaces changes at least a second apart, and lastNetwork is
+	// the state the change before this one reported.
+	var networkMu sync.Mutex
+	lastNetwork := e.monitor.InterfaceState()
 	e.unregister = e.monitor.RegisterChangeCallback(func(d *netmon.ChangeDelta) {
+		networkMu.Lock()
+		old := lastNetwork
+		lastNetwork = d.CurrentState()
+		networkMu.Unlock()
 		e.magic.SetNetworkUp(d.AnyInterfaceUp())
 		if d.AnyInterfaceUp() {
-			if d.RebindLikelyRequired {
-				e.Rebind()
-			}
+			e.networkChanged(old, d)
 			e.magic.ReSTUN("engine-link-change")
 		}
 	})
@@ -320,7 +369,6 @@ func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 		}
 	}
 	e.workers.Go(e.expiryLoop)
-	e.workers.Go(func() { e.probeLoop(ctx) })
 	return e, nil
 }
 
@@ -352,9 +400,9 @@ func (e *Engine) RelayedDataSuppressed() int64 { return e.magic.DERPDataSuppress
 // which closes the rest with their protocols' close codes. It returns
 // ctx's error when ctx ended first, else Close's error. A Close call during
 // Shutdown, or the end of the context given to New, also ends the wait: the
-// connections left then close without a drain. The engine's probe, expiry and
-// registration loops keep running while it drains, so a connection still
-// draining keeps its lease.
+// connections left then close without a drain. The engine's expiry and
+// registration loops and magicsock's path probing keep running while it drains,
+// so a connection still draining keeps its lease.
 //
 // Handlers must finish and return once their connection's Draining channel
 // closes; a handler must not call Shutdown or Close, which wait for it.
@@ -457,6 +505,8 @@ func discoKey(k key.DiscoPublic) protocol.DiscoKey {
 // newEngineState initializes the same peer state and notification channels for
 // socket startup and clock-controlled discovery tests. It opens no resources.
 func newEngineState(c Config) *Engine {
-	return &Engine{config: c, private: c.PrivateKey,
-		peers: map[key.NodePublic]tailcfg.NodeView{}, peerConfig: map[key.NodePublic]Peer{}, paths: map[key.NodePublic]directPath{}, discovery: map[key.NodePublic]directDiscovery{}, protocols: map[string]*protocolEntry{}, peerConns: map[key.NodePublic]map[ConnID]*Conn{}, handshaking: map[key.NodePublic]int{}, drainingCh: make(chan struct{}), drained: make(chan struct{}), regionIDs: map[int]tailcfg.DERPRegionID{}, endpointChanged: make(chan struct{}, 1), probeChanged: make(chan struct{}, 1), leaseChanged: make(chan struct{}, 1)}
+	network, endNetwork := context.WithCancel(context.Background())
+	rebound, endRebound := context.WithCancel(context.Background())
+	return &Engine{config: c, private: c.PrivateKey, network: network, endNetwork: endNetwork, rebound: rebound, endRebound: endRebound,
+		peers: map[key.NodePublic]tailcfg.NodeView{}, peerConfig: map[key.NodePublic]Peer{}, paths: map[key.NodePublic]directPath{}, discovery: map[key.NodePublic]directDiscovery{}, protocols: map[string]*protocolEntry{}, peerConns: map[key.NodePublic]map[ConnID]*Conn{}, handshaking: map[key.NodePublic]int{}, drainingCh: make(chan struct{}), drained: make(chan struct{}), regionIDs: map[int]tailcfg.DERPRegionID{}, endpointChanged: make(chan struct{}, 1), leaseChanged: make(chan struct{}, 1)}
 }

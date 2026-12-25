@@ -1127,9 +1127,26 @@ func TestPinVerifier(t *testing.T) {
 			if row.badPin {
 				return
 			}
-			if err := verify(tls.ConnectionState{PeerCertificates: row.certs}); (err != nil) != row.refuses {
-				t.Fatalf("verification error = %v, want a refusal: %t", err, row.refuses)
+			if err := verify(tls.ConnectionState{PeerCertificates: row.certs}); (err != nil) != row.refuses || errors.Is(err, ErrPinMismatch) != row.refuses {
+				t.Fatalf("verification error = %v, want ErrPinMismatch: %t", err, row.refuses)
 			}
 		})
+	}
+}
+
+// The name of a refused key survives the QUIC layer of a real handshake.
+func TestDialReportsPinMismatch(t *testing.T) {
+	rig := newRig(t, rigOpts{})
+	mustHandle(t, rig.host, echoProto, holdHandler)
+	other := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))
+	c, err := rig.dialer.Dial(routerCtx(t), rig.host.PublicKey(), routerDial(other, echoProto))
+	if err == nil {
+		_ = c.Close(echoProto.CloseCode, "done")
+	}
+	if !errors.Is(err, ErrPinMismatch) || !errors.Is(err, ErrTransport) {
+		t.Fatalf("Dial with another key's pin = %v, want ErrPinMismatch and ErrTransport", err)
+	}
+	if bad := forkTypesIn(err); len(bad) > 0 {
+		t.Fatalf("error %v holds fork types %v", err, bad)
 	}
 }

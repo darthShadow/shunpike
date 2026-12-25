@@ -101,13 +101,21 @@ type ConnStats struct {
 //
 // BitsPerSecond saturates at the largest uint64. AppLimited means the sample
 // behind the estimate was taken while the sender was not filling the path, so
-// the path may carry more. SampledAt is when data was last delivered, not when
-// the estimate was read: a connection that sends again after an idle period
-// does not move it.
+// the path may carry more.
+//
+// SampledAt is the time of the sample that sets the reported rate, or, while a
+// lower bound that follows packet loss sets it, the time that bound was last
+// set. It is not the time of the last delivery or of the read. When two equal
+// samples tie, the one that wasn't app-limited is reported. The time can move
+// back whenever the rate switches to an estimate set earlier, for example when
+// a temporary lower bound clears or the filter drops an older, higher sample.
 //
 // Stale means SampledAt is before the start of the peer's current path epoch
 // (Link.EpochStart), so the estimate may describe another path. It is false
-// for a zero SampledAt.
+// for a zero SampledAt. After a direct path change it can stay true while data
+// flows, until a new sample sets the rate: app-limited samples below the
+// reported rate don't set it. A reader that asks "is data flowing?" must use
+// byte counts.
 type SendRate struct {
 	BitsPerSecond uint64    `json:"bits_per_second"`
 	AppLimited    bool      `json:"app_limited"`

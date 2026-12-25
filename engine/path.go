@@ -25,7 +25,8 @@ const (
 	// PathDirect means magicsock published a usable direct address for the peer and
 	// its validity has not lapsed.
 	PathDirect PathClass = "direct"
-	// PathRelayed means the peer is active through a relay and relayed data is allowed for it.
+	// PathRelayed means no direct path is live, the peer has a relay and no UDP
+	// peer relay, and relayed data is allowed for it.
 	PathRelayed PathClass = "relayed"
 )
 
@@ -74,24 +75,21 @@ func (e *Engine) leasedLocked(k key.NodePublic) bool {
 	return ok && !e.closed && time.Now().Before(p.Expires) && e.packetPermitOpen()
 }
 
-// timely reports whether the record is inside both of its bounds: magicsock's
-// ValidUntil and confirmationLifetime after the last direct push.
-func (r directPath) timely(now time.Time, monoNow mono.Time) bool {
-	return !r.validUntil.IsZero() && monoNow.Before(r.validUntil) && now.Before(r.pushedAt.Add(confirmationLifetime))
+// timely reports whether the record is inside its one bound, the ValidUntil
+// magicsock pushed. The comparison is monotonic, so a wall-clock step cannot move
+// it.
+func (r directPath) timely(monoNow mono.Time) bool {
+	return !r.validUntil.IsZero() && monoNow.Before(r.validUntil)
 }
 
-// deadline is the wall time the record stops being timely: its earlier bound.
+// deadline is the wall time the record stops being timely, at the moment now.
 func (r directPath) deadline(now time.Time, monoNow mono.Time) time.Time {
-	d := r.pushedAt.Add(confirmationLifetime)
-	if v := now.Add(r.validUntil.Sub(monoNow)); v.Before(d) {
-		return v
-	}
-	return d
+	return now.Add(r.validUntil.Sub(monoNow))
 }
 
 // liveDirectLocked returns k's direct path while it is live: the lease, the
 // permit, the engine and the peer's disco key all still match what magicsock
-// published it under, and both time bounds hold. The caller holds e.mu and
+// published it under, and ValidUntil has not passed. The caller holds e.mu and
 // returns what it reads inside the same critical section.
 func (e *Engine) liveDirectLocked(k key.NodePublic) (directPath, bool) {
 	r, ok := e.paths[k]
@@ -101,26 +99,28 @@ func (e *Engine) liveDirectLocked(k key.NodePublic) (directPath, bool) {
 	if n := e.peers[k]; !n.Valid() || n.DiscoKey() != r.disco {
 		return directPath{}, false
 	}
-	return r, r.timely(time.Now(), mono.Now())
+	return r, r.timely(mono.Now())
 }
 
-// pruneLapsedLocked deletes every record whose time bounds have passed, which
-// wakes registration and advances the peer's epoch. It is how a lapse reaches
+// pruneLapsedLocked deletes every record whose ValidUntil has passed, which wakes
+// registration and advances the peer's epoch. It is how a lapse reaches
 // registration with no reader; the expiry loop calls it at each record's deadline.
 func (e *Engine) pruneLapsedLocked() {
-	now, monoNow := time.Now(), mono.Now()
+	monoNow := mono.Now()
 	for k, r := range e.paths {
-		if !r.timely(now, monoNow) {
+		if !r.timely(monoNow) {
 			e.writePathLocked(k, pathRemove, directPath{}, causeLapsed)
 		}
 	}
 }
 
-// relayedClass is PathRelayed when the status shows the peer active through a
-// relay that the caller already knows relayed data is allowed for, else PathNone.
-// It reads no address: the direct path comes only from the engine's record.
+// relayedClass is PathRelayed when the status shows the peer has a relay and no
+// UDP peer relay, for a peer the caller already knows relayed data is allowed
+// for, else PathNone. It does not ask whether the peer is active: discovery pings
+// are not traffic, so an idle peer keeps its class. It reads no address: the
+// direct path comes only from the engine's record.
 func relayedClass(k key.NodePublic, sb *ipnstate.StatusBuilder) PathClass {
-	if p := sb.Status().Peer[k]; p != nil && p.PeerRelay == "" && p.Active && p.Relay != "" {
+	if p := sb.Status().Peer[k]; p != nil && p.PeerRelay == "" && p.Relay != "" {
 		return PathRelayed
 	}
 	return PathNone

@@ -274,7 +274,7 @@ func newPacketConn(b conn.Bind, fns []conn.ReceiveFunc, allow func(protocol.Node
 
 // newPacketConnWithRefusal is newPacketConn with a relay-refusal callback.
 func newPacketConnWithRefusal(b conn.Bind, fns []conn.ReceiveFunc, allow func(protocol.NodeKey) bool, onRelayRefusal func(key.NodePublic)) *packetConn {
-	return startPacketConn(b, fns, []receiveKind{receiveUDP4, receiveUDP6, receiveDERP}[:len(fns)], allow, onRelayRefusal)
+	return startPacketConn(b, fns, []receiveKind{receiveUDP4, receiveUDP6, receiveDERP}[:len(fns)], allow, onRelayRefusal, nil)
 }
 
 // feedRelayed starts a packet conn whose relay worker reads one packet from each
@@ -411,7 +411,7 @@ func TestReceiveFunctionsClassifiedByName(t *testing.T) {
 			packets[0] = conn.ReceivedPacket{Size: copy(slab, "data"), Endpoint: ep}
 			return 1, nil
 		}
-		p, err := newNamedPacketConn(b, fns, names, func(protocol.NodeKey) bool { return false }, func(k key.NodePublic) { refused <- k })
+		p, err := newNamedPacketConn(b, fns, names, func(protocol.NodeKey) bool { return false }, func(k key.NodePublic) { refused <- k }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -477,7 +477,7 @@ func TestReceiveFunctionsClassifiedByName(t *testing.T) {
 			for i := range fns {
 				fns[i] = blocked
 			}
-			p, err := newNamedPacketConn(b, fns, got, func(protocol.NodeKey) bool { return true }, nil)
+			p, err := newNamedPacketConn(b, fns, got, func(protocol.NodeKey) bool { return true }, nil, nil)
 			if p != nil {
 				_ = p.Close()
 			}

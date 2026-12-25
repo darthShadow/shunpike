@@ -42,7 +42,10 @@ func newConn(e *Engine, raw *quic.Conn, id ConnID, k key.NodePublic, proto Proto
 // ID returns the connection's identifier.
 func (c *Conn) ID() ConnID { return c.id }
 
-// Peer returns the peer's node key.
+// Peer returns the leased peer's node key. On a direct path, the engine maps
+// incoming packets to that key by source IP and port. On an accepted
+// connection, nothing in the handshake proves the dialer holds the key, so a
+// handler must check an application credential before granting access.
 func (c *Conn) Peer() protocol.NodeKey { return nodeKey(c.peerKey) }
 
 // Protocol returns the negotiated protocol name.
@@ -230,8 +233,23 @@ func init() {
 			}
 			return c, nil
 		},
-		Draining:         func(eng any) <-chan struct{} { return eng.(*Engine).drainingCh },
-		HandshakeTimeout: func(policy any) time.Duration { return policy.(Policy).quicConfig(false).HandshakeIdleTimeout },
-		TranslateError:   translateError,
+		Draining: func(eng any) <-chan struct{} { return eng.(*Engine).drainingCh },
+		Network: func(eng any) context.Context {
+			e := eng.(*Engine)
+			e.mu.RLock()
+			defer e.mu.RUnlock()
+			return e.network
+		},
+		Rebound: func(eng any) context.Context {
+			e := eng.(*Engine)
+			e.mu.RLock()
+			defer e.mu.RUnlock()
+			return e.rebound
+		},
+		LeaseHeld: func(conn any) bool {
+			c := conn.(*Conn)
+			return c.e.IsPeer(c.Peer())
+		},
+		TranslateError: translateError,
 	})
 }

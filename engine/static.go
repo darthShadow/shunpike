@@ -15,7 +15,9 @@ import (
 // adds to its registration, for a host that announces addresses it cannot
 // discover itself, such as a forwarded port. It copies endpoints and refuses
 // the whole list, with an error wrapping protocol.ErrInvalid, when any entry
-// is not a unicast address with a nonzero port; the last accepted list then
+// is not a unicast address with a nonzero port, or is 127.3.3.40 or
+// 127.3.3.41, the two addresses the engine reserves ([protocol.ValidEndpoint]);
+// the last accepted list then
 // stays in place. A nil or empty list clears the endpoints. It sets no count
 // limit; Registration still sends at most 64 endpoints and prefers explicitly
 // configured ones. After Close it returns net.ErrClosed, whatever the list

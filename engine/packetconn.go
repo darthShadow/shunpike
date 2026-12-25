@@ -50,13 +50,20 @@ type Counters struct {
 	// QUIC endpoint was not running: before the first Dial of an engine
 	// without Serve, and after Close.
 	NoEndpointDrops uint64 `json:"no_endpoint_drops"`
+	// PermitDrops counts datagrams the engine dropped because
+	// Config.PacketPermitDeadline had ended: admitted datagrams not handed to the
+	// QUIC endpoint, and datagrams the endpoint tried to send. A datagram counts
+	// here and in no other drop counter, and a send it counts for adds nothing to
+	// BindSends or SendDatagrams.
+	PermitDrops uint64 `json:"permit_drops"`
 
 	GSOEnabled           bool    `json:"gso_enabled"`
 	BindSends            uint64  `json:"bind_sends"`
 	SendDatagrams        uint64  `json:"send_datagrams"`
 	MeanDatagramsPerSend float64 `json:"mean_datagrams_per_bind_send"`
 	// Receive batches and their mean include only datagrams handed to the
-	// engine's QUIC endpoint.
+	// engine's QUIC endpoint. A batch counts when at least one datagram of it was
+	// handed over.
 	ReceiveBatches               uint64  `json:"receive_batches"`
 	MeanDatagramsPerReceiveBatch float64 `json:"mean_datagrams_per_receive_batch"`
 }
@@ -76,13 +83,21 @@ type peerRelayed struct {
 // packetConn gives each admitted datagram to the QUIC endpoint's subscription on
 // the receive worker that read it, and drops it when no endpoint is subscribed.
 // A worker never waits for a reader, so there is no queue and no user-space
-// congestion drop here.
+// congestion drop here. While the engine's permission to exchange packets has
+// ended, it also drops each datagram at the bind boundary: an inbound one right
+// before it is delivered, and an outbound one before it reaches the bind.
 type packetConn struct {
 	bind               conn.Bind
 	relayedDataAllowed func(protocol.NodeKey) bool
 	// onRelayRefusal is told, with no packetConn lock held, of each peer whose
 	// relayed data relayedDataAllowed refused in a receive batch. It may be nil.
 	onRelayRefusal func(key.NodePublic)
+	// permit reports whether the engine may still exchange packets with peers. It
+	// is nil when the engine has no permission deadline. It runs on the receive
+	// workers, inside the subscription's read side and before each delivery, and on
+	// the sending goroutine before each send, with no packetConn lock held. It must
+	// not block, wait on a lock a sender or receiver holds, or call the packetConn.
+	permit func() bool
 
 	// mu is a leaf lock. Nothing holding it calls magicsock, takes Engine.mu, or
 	// takes subscribing, except relayedDataAllowed, which the host keeps free of
@@ -163,8 +178,10 @@ func receiveKinds(names []string) ([]receiveKind, error) {
 // the name at the same index of names. The relayed-data gate applies to the
 // function named ReceiveDERP, wherever it sits. It refuses names that are not
 // exactly one of each of the three. onRelayRefusal, which may be nil, is set
-// before any receive worker starts. Close owns the bind.
-func newNamedPacketConn(b conn.Bind, fns []conn.ReceiveFunc, names []string, allow func(protocol.NodeKey) bool, onRelayRefusal func(key.NodePublic)) (*packetConn, error) {
+// before any receive worker starts. permit, which may be nil, says whether the
+// engine may still exchange packets: once it returns false, the conn drops every
+// datagram in both directions. Close owns the bind.
+func newNamedPacketConn(b conn.Bind, fns []conn.ReceiveFunc, names []string, allow func(protocol.NodeKey) bool, onRelayRefusal func(key.NodePublic), permit func() bool) (*packetConn, error) {
 	if len(fns) != len(names) {
 		return nil, fmt.Errorf("bind has %d receive functions and %d names", len(fns), len(names))
 	}
@@ -172,16 +189,17 @@ func newNamedPacketConn(b conn.Bind, fns []conn.ReceiveFunc, names []string, all
 	if err != nil {
 		return nil, err
 	}
-	return startPacketConn(b, fns, kinds, allow, onRelayRefusal), nil
+	return startPacketConn(b, fns, kinds, allow, onRelayRefusal, permit), nil
 }
 
 // startPacketConn starts one receive worker per function, reading the kind
 // from kinds at the same index.
-func startPacketConn(b conn.Bind, fns []conn.ReceiveFunc, kinds []receiveKind, allow func(protocol.NodeKey) bool, onRelayRefusal func(key.NodePublic)) *packetConn {
+func startPacketConn(b conn.Bind, fns []conn.ReceiveFunc, kinds []receiveKind, allow func(protocol.NodeKey) bool, onRelayRefusal func(key.NodePublic), permit func() bool) *packetConn {
 	p := &packetConn{
 		bind:               b,
 		relayedDataAllowed: allow,
 		onRelayRefusal:     onRelayRefusal,
+		permit:             permit,
 		peers:              map[key.NodePublic]conn.Endpoint{},
 		reverse:            map[conn.Endpoint]net.Addr{},
 		relayed:            map[key.NodePublic]peerRelayed{},
@@ -264,14 +282,16 @@ func (p *packetConn) receive(kind receiveKind, fn conn.ReceiveFunc) {
 		}
 		p.mu.Unlock()
 		if batch.count > 0 {
-			delivered := p.deliverBatch(&batch)
+			delivered, hasSub, permitDrops := p.deliverBatch(&batch)
 			// The subscription is released, so taking mu here keeps the lock order.
 			p.mu.Lock()
-			if delivered {
-				p.counts.ReceiveBatches++
-				p.receiveDatagrams += uint64(batch.count)
-			} else {
+			if !hasSub {
 				p.counts.NoEndpointDrops += uint64(batch.count)
+			}
+			p.counts.PermitDrops += uint64(permitDrops)
+			if delivered > 0 {
+				p.counts.ReceiveBatches++
+				p.receiveDatagrams += uint64(delivered)
 			}
 			p.mu.Unlock()
 		}
@@ -283,21 +303,43 @@ func (p *packetConn) receive(kind receiveKind, fn conn.ReceiveFunc) {
 	}
 }
 
-// deliverBatch hands every datagram of the batch to the subscriber, outside
-// p.mu, and reports false when none is attached, in which case the batch is
-// dropped. Each deliver call copies the datagram, so the slab is free as soon as
+// deliverBatch hands the datagrams of the batch to the subscriber, outside
+// p.mu. With no subscriber attached it hands over none, and reports hasSub false
+// so the caller counts the whole batch as dropped. Otherwise it asks permit, when
+// set, right before each delivery. The first refusal stops the batch: that
+// datagram and every later one are counted in permitDrops and not delivered, so a
+// permission that ends while the subscriber holds one datagram still stops the
+// rest. Each deliver call copies the datagram, so the slab is free as soon as
 // this returns.
-func (p *packetConn) deliverBatch(batch *incomingBatch) bool {
+func (p *packetConn) deliverBatch(batch *incomingBatch) (delivered int, hasSub bool, permitDrops int) {
 	p.subscribing.RLock()
 	defer p.subscribing.RUnlock()
 	sub := p.subscriber.Load()
 	if sub == nil {
-		return false
+		return 0, false, 0
 	}
 	for i := range batch.count {
+		if p.permit != nil && !p.permit() {
+			return delivered, true, batch.count - i
+		}
 		sub.deliver(batch.packets[i].Bytes(batch.slab), batch.addresses[i])
+		delivered++
 	}
-	return true
+	return delivered, true, 0
+}
+
+// permitOver reports whether the engine's permission to exchange packets has
+// ended. It is false when the engine has no permission deadline.
+func (p *packetConn) permitOver() bool {
+	return p.permit != nil && !p.permit()
+}
+
+// countPermitDrops counts datagrams a sender dropped because the permission
+// ended.
+func (p *packetConn) countPermitDrops(datagrams int) {
+	p.mu.Lock()
+	p.counts.PermitDrops += uint64(datagrams)
+	p.mu.Unlock()
 }
 
 // forwardReadError moves a stored read error to the subscriber, if there is one.
@@ -435,9 +477,39 @@ func (p *packetConn) ReadFrom([]byte) (int, net.Addr, error) {
 	return 0, nil, errors.New("engine: packetConn reads through SubscribePackets")
 }
 
+// WriteTo sends one datagram to the peer addr names. A send that fails for a
+// passing reason, such as a full send buffer, a firewall's refusal or a network
+// that is down or unreachable, is reported as written, like any loss on the
+// path, and QUIC sends the data again. Every other error is returned: QUIC takes
+// "message too long" as a datagram too big for the path and carries on, and any
+// other one ends the connection that sent. Once the engine's permission to
+// exchange packets has ended, WriteTo sends nothing, counts the datagram in
+// Counters.PermitDrops and reports it as written, even for a peer that has no
+// lease.
 func (p *packetConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return p.writeTo(b, addr)
 }
+
+// lostSend reports whether err, from a send through the bind, means only that
+// this packet did not leave.
+func lostSend(err error) bool {
+	// These are the pinned implementation's unexported loss-like refusals.
+	if msg := err.Error(); msg == "magicsock: network down" || msg == "no UDP or DERP addr" {
+		return true
+	}
+	for _, errno := range []syscall.Errno{
+		syscall.ENETUNREACH, syscall.EHOSTUNREACH, // no route now
+		syscall.ENETDOWN, syscall.EADDRNOTAVAIL, // the interface or its address is gone for now
+		syscall.ENOBUFS, // the send buffer is full
+		syscall.EPERM,   // a firewall or security software refused this send
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *packetConn) writeTo(b []byte, addr net.Addr) (int, error) {
 	a, ok := addr.(Addr)
 	if !ok {
@@ -447,6 +519,12 @@ func (p *packetConn) writeTo(b []byte, addr net.Addr) (int, error) {
 	case <-p.closed:
 		return 0, net.ErrClosed
 	default:
+	}
+	// Before the peer lookup, so a peer the expiry loop already removed sees silent
+	// loss, as every sender does once the permission is over, not a lease error.
+	if p.permitOver() {
+		p.countPermitDrops(1)
+		return len(b), nil
 	}
 	p.mu.Lock()
 	ep, known := p.peers[nodePublic(a.Key)]
@@ -469,11 +547,7 @@ func (p *packetConn) writeTo(b []byte, addr net.Addr) (int, error) {
 	p.counts.SendDatagrams++
 	p.mu.Unlock()
 	err := p.bind.Send([][]byte{(*buf)[:len(b)+sendHeadroom]}, ep, sendHeadroom)
-	// These are the pinned implementation's unexported loss-like refusals.
-	if err != nil && (err.Error() == "magicsock: network down" || err.Error() == "no UDP or DERP addr" || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)) {
-		err = nil
-	}
-	if err != nil {
+	if err != nil && !lostSend(err) {
 		return 0, err
 	}
 	return len(b), nil
@@ -502,8 +576,12 @@ var _ segmentSender = (*magicsock.Conn)(nil)
 // shorter if need be. A bind that is a segmentSender takes the train as it is.
 // With any other bind, WriteSegments splits it into independent buffers with
 // Geneve headroom. A zero segment size sends one datagram. Send borrows buffers
-// only until return. Address, deadline, and loss-like errors follow WriteTo's
-// contract.
+// only until return. Address, deadline, loss-like errors and the end of the
+// engine's permission to exchange packets follow WriteTo's contract. A
+// loss-like error may come after part of the train left: the whole train is
+// still reported as written, and QUIC sends again what did not arrive. A train
+// dropped for the permission counts each datagram it holds in
+// Counters.PermitDrops.
 func (p *packetConn) WriteSegments(b []byte, addr net.Addr, size uint16) (int, error) {
 	if size == 0 {
 		return p.WriteTo(b, addr)
@@ -520,6 +598,16 @@ func (p *packetConn) writeSegments(b []byte, addr net.Addr, size int) (int, erro
 	case <-p.closed:
 		return 0, net.ErrClosed
 	default:
+	}
+	// A train counts as the datagrams it holds, whichever way the bind would send
+	// it, and an empty one as the one empty datagram it would send.
+	if p.permitOver() {
+		datagrams := 1
+		if len(b) > 0 {
+			datagrams = (len(b) + size - 1) / size
+		}
+		p.countPermitDrops(datagrams)
+		return len(b), nil
 	}
 	p.mu.Lock()
 	ep, known := p.peers[nodePublic(a.Key)]
@@ -544,11 +632,7 @@ func (p *packetConn) writeSegments(b []byte, addr net.Addr, size int) (int, erro
 	} else {
 		err = p.sendSplit(b, size, ep)
 	}
-	// These are the pinned implementation's unexported loss-like refusals.
-	if err != nil && (err.Error() == "magicsock: network down" || err.Error() == "no UDP or DERP addr" || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)) {
-		err = nil
-	}
-	if err != nil {
+	if err != nil && !lostSend(err) {
 		return 0, err
 	}
 	return len(b), nil

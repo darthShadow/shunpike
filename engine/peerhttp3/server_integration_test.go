@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -361,17 +362,18 @@ func TestPinRefusesOtherKey(t *testing.T) {
 func TestTransportRetriesAfterHostRestart(t *testing.T) {
 	k := privateKey(t)
 	tc, pin := testTLS(t)
+	newTLS, newPin := testTLS(t)
 	a, b := testEngine(t, k, 0, tc), testEngine(t, privateKey(t), 0, nil)
 	pair(t, a, b)
 	_, stop := startServer(t, a, rangeHandler())
-	failed := make(chan struct{}, 1)
 	var current atomic.Value
 	current.Store(pin)
 	tr := transportFor(t, b, a.PublicKey(), pin)
 	tr.Resolve = func(string) (protocol.NodeKey, string, bool) { return k.Public(), current.Load().(string), true }
 	checkRange(t, rangeRequest(t, tr))
 	tr.CloseIdleConnections()
-	// Observe the actual failing dial, without changing the pin verifier.
+	// Observe the actual failing dial, without changing the pin verifier: the
+	// resolver learns the new pin before the transport sees that failure.
 	prior := tr.hosts["peer.invalid"]
 	if err := prior.http.Close(); err != nil {
 		t.Fatal(err)
@@ -380,10 +382,7 @@ func TestTransportRetriesAfterHostRestart(t *testing.T) {
 	prior.http = &http3.Transport{TLSClientConfig: prior.http.TLSClientConfig, QUICConfig: prior.http.QUICConfig, Dial: func(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 		c, err := dial(ctx, addr, tc, qc)
 		if err != nil {
-			select {
-			case failed <- struct{}{}:
-			default:
-			}
+			current.Store(newPin)
 		}
 		return c, err
 	}}
@@ -392,52 +391,20 @@ func TestTransportRetriesAfterHostRestart(t *testing.T) {
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
-	newTLS, newPin := testTLS(t)
 	next := testEngine(t, k, port, newTLS)
 	if next.DiscoKey() == disco {
 		t.Fatal("restart retained discovery key")
 	}
 	pair(t, next, b)
 	startServer(t, next, rangeHandler())
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Header.Set("Range", "bytes=10-15")
-	type result struct {
-		response *http.Response
-		err      error
-	}
-	done := make(chan result, 1)
-	go func() { res, err := tr.RoundTrip(r); done <- result{res, err} }()
-	select {
-	case <-failed:
-		current.Store(newPin)
-	case <-ctx.Done():
-		t.Fatal("stale identity was not dialed")
-	}
-	select {
-	case got := <-done:
-		if got.err != nil {
-			t.Fatal(got.err)
-		}
-		defer func() {
-			if err := got.response.Body.Close(); err != nil {
-				t.Error(err)
-			}
-		}()
-		checkRange(t, got.response)
-	case <-ctx.Done():
-		t.Fatal("GET did not retry after identity update")
-	}
+	checkRange(t, rangeRequest(t, tr))
 }
 
 // A cached connection to a host that restarted is dead. The transport re-dials
-// once, and that dial fails on the old pin: it is a dial failure, so the GET waits
-// for the resolver to supply the new pin instead of returning the error at once.
-func TestTransportWaitsAfterRedialFailsOnDeadConnection(t *testing.T) {
+// once, and that dial fails on the old pin. The resolver still answers the old
+// pin, so the GET returns the failure without waiting for a new one, and the
+// next GET uses the new pin.
+func TestTransportReturnsAfterRedialFailsOnDeadConnection(t *testing.T) {
 	k := privateKey(t)
 	tc, pin := testTLS(t)
 	a, b := testEngine(t, k, 0, tc), testEngine(t, privateKey(t), 0, nil)
@@ -458,42 +425,187 @@ func TestTransportWaitsAfterRedialFailsOnDeadConnection(t *testing.T) {
 	next := testEngine(t, k, port, newTLS)
 	pair(t, next, b)
 	startServer(t, next, rangeHandler())
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	res, err := get(t, tr, "/media", 8*time.Second)
+	if err == nil {
+		_ = res.Body.Close()
+	}
+	// A GET that waited would end with its own deadline.
+	if !errors.Is(err, engine.ErrPinMismatch) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("GET with the old pin = %v, want the pin mismatch before the deadline", err)
+	}
+	current.Store(newPin)
+	checkRange(t, rangeRequest(t, tr))
+}
+
+// After a rebind no request joins a connection opened before it, even one that
+// still carries a response. That response is not cut, and its connection closes
+// once it ends.
+func TestTransportRedialsAfterRebind(t *testing.T) {
+	tc, pin := testTLS(t)
+	_, otherPin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	held := newHeld()
+	arrived := make(chan *engine.Conn, 8)
+	startServer(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, ok := ConnFromContext(r.Context())
+		if !ok {
+			t.Error("request without a connection")
+			return
+		}
+		arrived <- c
+		held.ServeHTTP(w, r)
+	}))
+	var current atomic.Value
+	current.Store(pin)
+	tr := transportFor(t, b, a.PublicKey(), pin)
+	tr.Resolve = func(host string) (protocol.NodeKey, string, bool) {
+		return a.PublicKey(), current.Load().(string), host == "peer.invalid"
+	}
+	// open returns a response, body unread, and the host's side of the
+	// connection it came over.
+	open := func(path string) (*http.Response, *engine.Conn) {
+		res, err := get(t, tr, path, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = res.Body.Close() })
+		return res, <-arrived
+	}
+	closed := func(c *engine.Conn, what string) {
+		t.Helper()
+		waitFor(t, c.Context().Done(), what+" closing")
+	}
+
+	busy, old := open("/held")
+	b.Rebind()
+	idle, fresh := open("/media")
+	if fresh == old {
+		t.Fatal("a request after the rebind joined a connection opened before it")
+	}
+	close(held.release)
+	if body, err := io.ReadAll(busy.Body); err != nil || string(body) != "tail" {
+		t.Fatalf("response open across the rebind: body=%q err=%v, want tail", body, err)
+	}
+	if err := busy.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closed(old, "the connection whose last request ended")
+
+	if err := idle.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.Rebind()
+	_, third := open("/media")
+	closed(fresh, "the connection that was idle at the rebind")
+
+	// A new identity ends a host's older connections, one with a request too.
+	b.Rebind()
+	open("/media")
+	current.Store(otherPin)
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://peer.invalid/media", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := tr.RoundTrip(r); err == nil {
+		_ = res.Body.Close()
+		t.Fatal("request under a pin the host does not have succeeded")
+	}
+	closed(third, "the connection of the old identity")
+
+	// Close leaves none behind.
+	current.Store(pin)
+	_, last := open("/media")
+	b.Rebind()
+	open("/media")
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closed(last, "the connection a rebind had retired")
+}
+
+// A request that resolved its host just before the identity changed reaches the
+// transport after another request already uses the new identity. It must not
+// close the new identity's connection.
+func TestTransportStaleResolveKeepsTheNewConnection(t *testing.T) {
+	_, oldPin := testTLS(t)
+	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	h := newHeld()
+	startServer(t, a, h)
+	tr := transportFor(t, b, a.PublicKey(), pin)
+	var stale atomic.Bool
+	stale.Store(true)
+	var held *http.Response
+	tr.Resolve = func(string) (protocol.NodeKey, string, bool) {
+		if stale.CompareAndSwap(true, false) {
+			// The outer request has read the old identity and has not used it
+			// yet. Another request runs with the new one and stays open.
+			res, err := get(t, tr, "/held", 10*time.Second)
+			if err != nil {
+				t.Fatalf("request on the new identity: %v", err)
+			}
+			held = res
+			return a.PublicKey(), oldPin, true
+		}
+		return a.PublicKey(), pin, true
+	}
+	res, err := get(t, tr, "/media", 5*time.Second)
+	if err != nil {
+		t.Errorf("the request whose first answer was stale: %v", err)
+	} else {
+		_ = res.Body.Close()
+	}
+	close(h.release)
+	body, err := io.ReadAll(held.Body)
+	_ = held.Body.Close()
+	if err != nil || string(body) != "tail" {
+		t.Fatalf("the open response on the new identity read %q, %v, want tail: a request with the old identity closed its connection", body, err)
+	}
+}
+
+// A request whose connection a newer identity closes before it is sent goes to
+// the new identity.
+func TestTransportRetriesAfterANewerIdentityClosesItsConnection(t *testing.T) {
+	_, oldPin := testTLS(t)
+	tc, pin := testTLS(t)
+	a, b := testEngine(t, privateKey(t), 0, tc), testEngine(t, privateKey(t), 0, nil)
+	pair(t, a, b)
+	startServer(t, a, newHeld())
+	tr := transportFor(t, b, a.PublicKey(), pin)
+	var changed atomic.Bool
+	tr.Resolve = func(string) (protocol.NodeKey, string, bool) {
+		if changed.Load() {
+			return a.PublicKey(), pin, true
+		}
+		return a.PublicKey(), oldPin, true
+	}
+	// GetConn runs after the transport admitted the request and before the
+	// HTTP/3 client looks for its connection.
+	var once sync.Once
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GetConn: func(string) {
+		once.Do(func() {
+			changed.Store(true)
+			res, err := get(t, tr, "/media", 5*time.Second)
+			if err != nil {
+				t.Errorf("request on the new identity: %v", err)
+				return
+			}
+			_ = res.Body.Close()
+		})
+	}})
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/media", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Header.Set("Range", "bytes=10-15")
-	type result struct {
-		response *http.Response
-		err      error
+	res, err := tr.RoundTrip(r)
+	if err != nil {
+		t.Fatalf("request whose connection was closed: %v", err)
 	}
-	done := make(chan result, 1)
-	go func() { res, err := tr.RoundTrip(r); done <- result{res, err} }()
-	select {
-	case got := <-done:
-		if got.response != nil {
-			_ = got.response.Body.Close()
-		}
-		t.Fatalf("GET returned (%v) before the resolver supplied the new pin, want it to wait", got.err)
-	case <-time.After(time.Second):
-	}
-	current.Store(newPin)
-	select {
-	case got := <-done:
-		if got.err != nil {
-			t.Fatal(got.err)
-		}
-		defer func() {
-			if err := got.response.Body.Close(); err != nil {
-				t.Error(err)
-			}
-		}()
-		checkRange(t, got.response)
-	case <-ctx.Done():
-		t.Fatal("GET did not retry after the pin changed")
-	}
+	_ = res.Body.Close()
 }
 
 // A request that reaches a live connection and fails there is not a key or pin

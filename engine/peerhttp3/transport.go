@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -21,10 +20,18 @@ import (
 	"github.com/darthShadow/shunpike/engine/internal/quicconn"
 )
 
+// identity is what Resolve supplies for a host.
+type identity struct {
+	key protocol.NodeKey
+	pin string
+}
+
 type hostTransport struct {
-	key  protocol.NodeKey
-	pin  string
-	http *http3.Transport
+	host     string
+	key      protocol.NodeKey
+	pin      string
+	http     *http3.Transport
+	requests int // admitted here and not yet ended; guarded by Transport.mu
 }
 
 // Transport dials resolved node identities through its engine's one QUIC
@@ -33,9 +40,21 @@ type hostTransport struct {
 // Policy directly while another goroutine calls SetPolicy must synchronize the
 // two. Protocol names the protocol to dial; its zero value is H3(). Resolve is
 // concurrent and supplies an already trusted SPKI pin; identity is the node key
-// and pin. A Transport must not be copied after use. Close leaves its engine
-// owned by the caller. Requests carry their original headers without added
-// credentials.
+// and pin. A request whose answer would close another identity's connections
+// asks Resolve again, so an answer that has gone stale ends none. A Transport
+// must not be copied after use. Close leaves its engine owned by the caller.
+// Requests carry their original headers without added credentials.
+//
+// After the engine rebinds its sockets (Engine.Rebind, which the engine also
+// runs itself; see Engine.NetworkChanged), no new request joins a connection
+// opened before, which may have died while the machine slept or moved: the
+// request dials again. That first request after the rebind also closes the idle
+// ones of these connections. One still in use closes once its last request ends,
+// when a request finds a new key or pin for its host, or with the Transport.
+//
+// A read can fail during a key change: RoundTrip does not wait for Resolve to
+// learn a host's new key or pin. The caller retries such a read, and only when
+// the request is safe to repeat.
 //
 // Once its engine's Shutdown starts, the Transport refuses new requests with
 // engine.ErrShutdown and lets the requests in flight finish. A request is in
@@ -49,11 +68,17 @@ type Transport struct {
 	Protocol engine.Protocol
 	Resolve  func(host string) (k protocol.NodeKey, spkiSHA256Base64 string, ok bool)
 
-	mu       sync.Mutex
-	hosts    map[string]*hostTransport
-	inflight int // requests between their admission and their error or response close
+	mu    sync.Mutex
+	hosts map[string]*hostTransport
+	// retired holds the transports a rebind took out of hosts while requests
+	// were on them.
+	retired  map[*hostTransport]struct{}
+	installs uint64 // host transports added to hosts so far
+	inflight int    // requests between their admission and their error or response close
 	closed   bool
 	done     chan struct{} // closed by Close; ends the drain watcher
+	// rebound ends at the engine's next rebind; see quicconn.Rebound.
+	rebound context.Context
 
 	// policyMu guards Policy once the Transport is in use. It is separate from
 	// mu because a dial reads the policy while Close, holding mu, waits for
@@ -101,16 +126,16 @@ func (t *Transport) draining() bool {
 }
 
 // RoundTrip sends an HTTPS request to a resolved peer. Unresolved hosts fail
-// before socket access. A bodyless GET or HEAD whose dial or handshake fails
-// retries once only after Resolve supplies a different node key or SPKI pin,
-// within the handshake timeout. That includes the re-dial that follows a cached
-// connection found dead. A dial the peer refuses (engine.ErrProtocolRefused),
-// one without a lease (engine.ErrNoLease) and one after the engine's Shutdown
-// started (engine.ErrShutdown) return at once, since a new identity cannot
-// change them. The wait for a new identity ends with engine.ErrShutdown once
-// the engine's Shutdown starts. A request that fails on an established
-// connection returns its error at once. Other requests are never replayed by
-// this transport.
+// before socket access. When the dial or handshake of a bodyless GET or HEAD
+// fails, or a newer identity closed its connection before the request was sent,
+// RoundTrip asks Resolve once more. It retries the request once if Resolve now
+// supplies a different node key or SPKI pin, and otherwise returns the error at
+// once. That includes the re-dial that follows a cached connection found dead.
+// A dial the peer refuses (engine.ErrProtocolRefused), one without a lease
+// (engine.ErrNoLease) and one after the engine's Shutdown started
+// (engine.ErrShutdown) are not retried, since a new identity cannot change
+// them. A request that fails on an established connection returns its error at
+// once. Other requests are never replayed by this transport.
 //
 // Every error it returns, and every error from the response body, is an engine
 // error: none unwraps to a quic-go or Tailscale type. A RoundTrip, body read or
@@ -135,55 +160,41 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, errors.New("peer resolver required")
 	}
 	host := r.URL.Hostname()
-	k, pin, ok := t.Resolve(host)
-	if !ok || k.IsZero() {
+	id, err := t.resolve(host)
+	if err != nil {
 		closeRequestBody(r)
-		return nil, fmt.Errorf("unresolved peer host %q", host)
+		return nil, err
 	}
-	if !validPin(pin) {
-		closeRequestBody(r)
-		return nil, errors.New("invalid TLS pin")
-	}
-	res, err := t.roundTrip(r, host, k, pin)
+	res, err := t.roundTrip(r, host, &id)
 	if !retryable(r, err) {
 		return res, err
 	}
-	wait, cancel := context.WithTimeout(r.Context(), quicconn.HandshakeTimeout(policy))
-	defer cancel()
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	draining := quicconn.Draining(t.Engine)
-	for {
-		nextKey, nextPin, found := t.Resolve(host)
-		if found && !nextKey.IsZero() && (nextKey != k || nextPin != pin) {
-			if !validPin(nextPin) {
-				return nil, errors.New("invalid TLS pin")
-			}
-			return t.roundTrip(r, host, nextKey, nextPin)
-		}
-		t.mu.Lock()
-		closed := t.closed
-		t.mu.Unlock()
-		if closed {
-			return nil, net.ErrClosed
-		}
-		select {
-		case <-wait.Done():
-			if r.Context().Err() != nil {
-				return nil, context.Cause(r.Context())
-			}
-			return nil, err
-		case <-draining:
-			return nil, engine.ErrShutdown
-		case <-tick.C:
-		}
+	nextKey, nextPin, found := t.Resolve(host)
+	if !found || nextKey.IsZero() || (nextKey == id.key && nextPin == id.pin) {
+		return nil, err
 	}
+	if !validPin(nextPin) {
+		return nil, errors.New("invalid TLS pin")
+	}
+	return t.roundTrip(r, host, &identity{nextKey, nextPin})
+}
+
+// resolve asks Resolve for host's identity and checks its form.
+func (t *Transport) resolve(host string) (identity, error) {
+	k, pin, ok := t.Resolve(host)
+	if !ok || k.IsZero() {
+		return identity{}, fmt.Errorf("unresolved peer host %q", host)
+	}
+	if !validPin(pin) {
+		return identity{}, errors.New("invalid TLS pin")
+	}
+	return identity{k, pin}, nil
 }
 
 // retryable reports whether err, the first attempt's result for r, may be
-// followed by a second attempt once the resolver supplies a new identity: r is
-// a bodyless GET or HEAD, its dial or handshake failed, and the failure is not
-// one that a different identity cannot change.
+// followed by a second attempt under a new identity: r is a bodyless GET or
+// HEAD, its dial or handshake failed, and the failure is not one that a
+// different identity cannot change.
 func retryable(r *http.Request, err error) bool {
 	if err == nil || r.Context().Err() != nil {
 		return false
@@ -219,8 +230,24 @@ func closeRequestBody(r *http.Request) {
 	}
 }
 
-func (t *Transport) roundTrip(r *http.Request, host string, k protocol.NodeKey, pin string) (*http.Response, error) {
+// roundTrip admits r on the host transport of id and sends it. It leaves in id
+// the identity it used.
+func (t *Transport) roundTrip(r *http.Request, host string, id *identity) (*http.Response, error) {
 	t.mu.Lock()
+	// An answer that would close another identity's connections may be older
+	// than the one that opened them, so it is asked for again. It stands once no
+	// host transport has been added since it was read.
+	for read := uint64(0); !t.closed && read != t.installs && t.replacesLocked(host, *id); {
+		read = t.installs
+		t.mu.Unlock()
+		next, err := t.resolve(host)
+		if err != nil {
+			closeRequestBody(r)
+			return nil, err
+		}
+		*id = next
+		t.mu.Lock()
+	}
 	if t.closed {
 		t.mu.Unlock()
 		closeRequestBody(r)
@@ -242,23 +269,41 @@ func (t *Transport) roundTrip(r *http.Request, host string, k protocol.NodeKey, 
 	if t.hosts == nil {
 		t.hosts = make(map[string]*hostTransport)
 	}
+	if t.rebound == nil || t.rebound.Err() != nil {
+		if t.rebound != nil {
+			t.retireLocked()
+		}
+		t.rebound = quicconn.Rebound(t.Engine)
+	}
 	if t.done == nil {
 		t.done = make(chan struct{})
 		go t.watchDrain(quicconn.Draining(t.Engine), t.done)
 	}
+	k, pin := id.key, id.pin
 	entry := t.hosts[host]
 	if entry == nil || entry.key != k || entry.pin != pin {
 		if entry != nil {
 			_ = entry.http.Close()
 		}
-		entry = &hostTransport{key: k, pin: pin, http: &http3.Transport{Dial: t.dialHost(host, k, pin)}}
+		// A new identity ends the host's retired connections too.
+		for h := range t.retired {
+			if h.host == host && (h.key != k || h.pin != pin) {
+				_ = h.http.Close()
+			}
+		}
+		entry = &hostTransport{host: host, key: k, pin: pin, http: &http3.Transport{Dial: t.dialHost(host, k, pin)}}
 		t.hosts[host] = entry
+		t.installs++
 	}
+	entry.requests++
 	t.mu.Unlock()
 
 	res, err := entry.http.RoundTrip(r)
 	if err != nil {
 		_, dialFailed := errors.AsType[*dialError](err)
+		// A host transport that a newer identity closed sent nothing, so the
+		// request may be tried again as after a failed dial.
+		dialFailed = dialFailed || errors.Is(err, http3.ErrTransportClosed)
 		err = quicconn.TranslateError(err)
 		if ctxErr := r.Context().Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 			// The HTTP/3 client reports a context that ended as its Err(). The
@@ -267,15 +312,29 @@ func (t *Transport) roundTrip(r *http.Request, host string, k protocol.NodeKey, 
 		} else if _, marked := errors.AsType[*dialError](err); dialFailed && !marked {
 			err = &dialError{err}
 		}
-		t.requestDone()
+		t.requestDone(entry)
 		return nil, err
 	}
 	if res.Body == nil {
-		t.requestDone()
+		t.requestDone(entry)
 		return res, nil
 	}
-	res.Body = &responseBody{ReadCloser: res.Body, t: t, ctx: r.Context()}
+	res.Body = &responseBody{ReadCloser: res.Body, t: t, h: entry, ctx: r.Context()}
 	return res, nil
+}
+
+// replacesLocked reports whether admitting a request for host as id would close
+// connections opened as another identity. The caller holds t.mu.
+func (t *Transport) replacesLocked(host string, id identity) bool {
+	if h := t.hosts[host]; h != nil {
+		return h.key != id.key || h.pin != id.pin
+	}
+	for h := range t.retired {
+		if h.host == host && (h.key != id.key || h.pin != id.pin) {
+			return true
+		}
+	}
+	return false
 }
 
 // dialHost returns the dial function of the host's HTTP/3 transport: it dials
@@ -315,11 +374,33 @@ func (t *Transport) watchDrain(draining <-chan struct{}, done <-chan struct{}) {
 	}
 }
 
-// requestDone ends one request's time in flight.
-func (t *Transport) requestDone() {
+// retireLocked takes every pooled transport out of use. One without a request
+// closes now, and one with requests closes when the last of them ends. The
+// caller holds t.mu.
+func (t *Transport) retireLocked() {
+	for host, h := range t.hosts {
+		delete(t.hosts, host)
+		if h.requests == 0 {
+			_ = h.http.Close()
+			continue
+		}
+		if t.retired == nil {
+			t.retired = make(map[*hostTransport]struct{})
+		}
+		t.retired[h] = struct{}{}
+	}
+}
+
+// requestDone ends one request's time in flight on h.
+func (t *Transport) requestDone(h *hostTransport) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.inflight--
+	h.requests--
+	if _, retired := t.retired[h]; retired && h.requests == 0 {
+		delete(t.retired, h)
+		_ = h.http.Close()
+	}
 	t.closeDrainedLocked()
 }
 
@@ -345,6 +426,7 @@ func (t *Transport) closeDrainedLocked() {
 type responseBody struct {
 	io.ReadCloser
 	t    *Transport
+	h    *hostTransport  // the transport the request is on
 	ctx  context.Context // the request's context
 	done sync.Once
 }
@@ -356,7 +438,7 @@ func (b *responseBody) Read(p []byte) (int, error) {
 
 func (b *responseBody) Close() error {
 	err := b.ReadCloser.Close()
-	b.done.Do(b.t.requestDone)
+	b.done.Do(func() { b.t.requestDone(b.h) })
 	return b.bodyError(err)
 }
 
@@ -404,10 +486,16 @@ func (t *Transport) Close() error {
 		close(t.done)
 	}
 	var err error
-	for _, h := range t.hosts {
+	closeHost := func(h *hostTransport) {
 		if e := h.http.Close(); e != nil {
 			err = errors.Join(err, quicconn.TranslateError(e))
 		}
+	}
+	for _, h := range t.hosts {
+		closeHost(h)
+	}
+	for h := range t.retired {
+		closeHost(h)
 	}
 	return err
 }

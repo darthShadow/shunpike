@@ -42,7 +42,9 @@ func (e *Engine) STUNEndpoints() []netip.AddrPort {
 }
 
 // LiveConfirmation is one live direct confirmation: the peer, the device
-// address the host pinged, and the time of the pong that keeps it live.
+// address the host pinged, and LastPong, the time of the last direct pong. It can
+// be over 2.5 s old while acknowledged QUIC data keeps the path live. If that
+// data renews a path the engine has no record of, LastPong is the renewal time.
 type LiveConfirmation struct {
 	Peer     protocol.NodeKey
 	Endpoint netip.AddrPort

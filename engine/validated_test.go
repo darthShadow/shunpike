@@ -96,22 +96,22 @@ func (f *validatedFixture) assertDirect(t *testing.T, addr string) {
 	}
 }
 
-// 1. An idle validated path, with no sends and no pushes, stays direct until the
-// earlier of its two bounds and no longer.
-func TestIdleValidatedPathStaysDirectUntilItsEarlierBound(t *testing.T) {
+// 1. An idle validated path, with no sends and no pushes, stays direct until its
+// ValidUntil and no longer, whatever that is: the engine adds no bound of its own.
+func TestIdleValidatedPathStaysDirectUntilValidUntil(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		valid time.Duration // ValidUntil, from the push
-		until time.Duration // the earlier bound
 	}{
-		{"ValidUntil earlier", time.Second, time.Second},
-		{"pushedAt plus the lifetime earlier", trustWindow, confirmationLifetime},
+		{"short ValidUntil", time.Second},
+		{"silence window", silenceWindow},
+		{"trust window", trustWindow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newValidatedFixture()
 				f.push(f.direct(validatedAddr, tc.valid, true))
-				time.Sleep(tc.until - time.Millisecond)
+				time.Sleep(tc.valid - time.Millisecond)
 				f.assertDirect(t, validatedAddr)
 				time.Sleep(time.Millisecond)
 				f.assertNotVisible(t)
@@ -197,8 +197,8 @@ func TestAHoldNeverWidensWhatTheEngineShows(t *testing.T) {
 	t.Run("lapsed record", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			f := newValidatedFixture()
-			f.push(f.direct(validatedAddr, trustWindow, true))
-			time.Sleep(confirmationLifetime) // the engine's bound lapses; magicsock's has 5 s left
+			f.push(f.direct(validatedAddr, silenceWindow, true))
+			time.Sleep(silenceWindow) // the record lapses at its ValidUntil
 			before, _ := f.record()
 			f.push(f.hold(validatedAddr, trustWindow))
 			f.assertNotVisible(t)
@@ -342,17 +342,15 @@ func TestRelayedDataDeniedMakesNoStatusRead(t *testing.T) {
 	}
 }
 
-// 8. Registration hears a lapse at the record's effective deadline with no reader
-// asking: the expiry loop arms its timer on the earlier of ValidUntil and
-// pushedAt plus the lifetime.
-func TestRegistrationWakesAtTheEffectiveDeadlineWithNoReader(t *testing.T) {
+// 8. Registration hears a lapse at the record's ValidUntil with no reader asking:
+// the expiry loop arms its timer on it.
+func TestRegistrationWakesAtValidUntilWithNoReader(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		valid time.Duration
-		until time.Duration
 	}{
-		{"ValidUntil earlier", time.Second, time.Second},
-		{"pushedAt plus the lifetime earlier", trustWindow, confirmationLifetime},
+		{"short ValidUntil", time.Second},
+		{"silence window", silenceWindow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -365,7 +363,7 @@ func TestRegistrationWakesAtTheEffectiveDeadlineWithNoReader(t *testing.T) {
 				f.push(f.direct(validatedAddr, tc.valid, true))
 				<-f.e.endpointChanged // the push's own wake
 				synctest.Wait()
-				time.Sleep(tc.until - time.Millisecond)
+				time.Sleep(tc.valid - time.Millisecond)
 				synctest.Wait()
 				select {
 				case <-f.e.endpointChanged:
@@ -377,7 +375,7 @@ func TestRegistrationWakesAtTheEffectiveDeadlineWithNoReader(t *testing.T) {
 				select {
 				case <-f.e.endpointChanged:
 				default:
-					t.Fatalf("registration did not wake at %v", tc.until)
+					t.Fatalf("registration did not wake at %v", tc.valid)
 				}
 			})
 		})
