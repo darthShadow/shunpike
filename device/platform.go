@@ -16,9 +16,13 @@ import (
 // OS's switches, its network and the engine's interface getter are per
 // process, not per client.
 var plat = struct {
-	mu      sync.Mutex
-	cur     Platform
-	clients map[*Client]struct{}
+	mu  sync.Mutex
+	cur Platform
+	// seq numbers the SetPlatform calls, so a Client can tell a call that a later
+	// one overtook. costGen rises on every call whose network cost is not
+	// unmetered: an active test is good only while it has not risen.
+	seq, costGen uint64
+	clients      map[*Client]struct{}
 }{
 	// Until the glue pushes a state, the app is in the foreground.
 	cur:     Platform{Foreground: true},
@@ -49,10 +53,21 @@ func currentPlatform() Platform {
 	return plat.cur
 }
 
-func registerClient(c *Client) {
+// currentCost returns the network cost and the cost generation of one moment.
+func currentCost() (NetworkCost, uint64) {
 	plat.mu.Lock()
+	defer plat.mu.Unlock()
+	return plat.cur.NetworkCost, plat.costGen
+}
+
+// registerClient adds c to the clients that SetPlatform calls, and returns the
+// state, call number and cost generation of that moment. Every later call
+// reaches c with a higher number.
+func registerClient(c *Client) (p Platform, seq, costGen uint64) {
+	plat.mu.Lock()
+	defer plat.mu.Unlock()
 	plat.clients[c] = struct{}{}
-	plat.mu.Unlock()
+	return plat.cur, plat.seq, plat.costGen
 }
 
 func unregisterClient(c *Client) {
@@ -63,7 +78,8 @@ func unregisterClient(c *Client) {
 
 // SetPlatformJSON installs the platform state that the platform glue encodes
 // (spec's PlatformState). Fields it omits keep their defaults: in the
-// foreground, not in low power. A malformed value leaves the previous state.
+// foreground, not in low power, network cost unknown. A malformed value leaves
+// the previous state.
 func SetPlatformJSON(state string) error {
 	p := Platform{Foreground: true}
 	if err := json.Unmarshal([]byte(state), &p); err != nil {
@@ -76,14 +92,26 @@ func SetPlatformJSON(state string) error {
 // SetPlatform installs the process-wide platform state. It installs the
 // interface snapshot and the default-route name first, then tells every live
 // engine to read the network again, so an engine that reads the snapshot sees
-// the new one. A new route epoch drops the evidence of the old one.
+// the new one. A state with no interface list leaves the engine's own list in
+// use. A new route epoch drops the evidence of the old one.
 func SetPlatform(p Platform) {
+	p.NetworkCost = p.NetworkCost.normalized()
 	plat.mu.Lock()
 	old := plat.cur
 	plat.cur = p
+	plat.seq++
+	seq := plat.seq
+	if p.NetworkCost != NetworkCostUnmetered {
+		plat.costGen++
+	}
 	netChanged := p.RouteEpoch != old.RouteEpoch || p.DefaultRouteInterface != old.DefaultRouteInterface || !slices.EqualFunc(p.Interfaces, old.Interfaces, equalInterface)
-	if netChanged && (p.Interfaces != nil || p.DefaultRouteInterface != "") {
-		installInterfaces(p)
+	if netChanged {
+		if p.Interfaces != nil {
+			installInterfaces(p.Interfaces)
+		}
+		if netHooks.setDefaultRoute != nil {
+			netHooks.setDefaultRoute(p.DefaultRouteInterface)
+		}
 	}
 	clients := make([]*Client, 0, len(plat.clients))
 	for c := range plat.clients {
@@ -91,7 +119,7 @@ func SetPlatform(p Platform) {
 	}
 	plat.mu.Unlock()
 	for _, c := range clients {
-		c.platformChanged(old, p, netChanged)
+		c.platformChanged(old, p, netChanged, seq)
 	}
 }
 
@@ -99,20 +127,17 @@ func equalInterface(a, b Interface) bool {
 	return a.Name == b.Name && a.Index == b.Index && a.MTU == b.MTU && a.Up == b.Up && slices.Equal(a.Addrs, b.Addrs)
 }
 
-// installInterfaces makes the snapshot the engine's interface list and names
-// the default-route interface. The engine's monitors read the getter without a
-// lock, so it is registered once, at the first snapshot, and later snapshots
-// replace what it returns through an atomic pointer. Android's glue pushes the
-// first one when the process starts, before any engine does.
-func installInterfaces(p Platform) {
-	snap := interfaceList(p.Interfaces)
+// installInterfaces makes the snapshot the engine's interface list. The
+// engine's monitors read the getter without a lock, so it is registered once, at
+// the first snapshot, and later snapshots replace what it returns through an
+// atomic pointer. Android's glue pushes the first one when the process starts,
+// before any engine does.
+func installInterfaces(in []Interface) {
+	snap := interfaceList(in)
 	interfaceSnapshot.Store(&snap)
 	if !interfaceGetterRegistered {
 		interfaceGetterRegistered = true
 		netHooks.registerInterfaces(func() ([]netmon.Interface, error) { return *interfaceSnapshot.Load(), nil })
-	}
-	if netHooks.setDefaultRoute != nil {
-		netHooks.setDefaultRoute(p.DefaultRouteInterface)
 	}
 }
 

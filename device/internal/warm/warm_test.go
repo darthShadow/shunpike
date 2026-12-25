@@ -92,7 +92,16 @@ func TestCommittedStartsAndARegularRouteReleasesIdleFirst(t *testing.T) {
 
 func TestCommittedEndsAtItsLimit(t *testing.T) {
 	h := newHarness(ColdMisses)
+	if _, ok := h.c.HoldRunning("test"); ok {
+		t.Fatal("held an engine that does not run")
+	}
+	h.want(t) // a hold starts nothing
 	h.c.Committed()
+	// A hold that comes and goes leaves the committed intent its whole time.
+	if s, ok := h.c.HoldRunning("test"); !ok || s != h.sessions[0] {
+		t.Fatalf("hold on a running engine = %v, %v, want its session", s, ok)
+	}
+	h.c.Closed("test")
 	h.advance(CommittedTTL - time.Second)
 	h.want(t, "start1")
 	h.advance(2 * time.Second)
@@ -214,7 +223,7 @@ func TestHiddenReleasesAndTheForegroundStartsAgain(t *testing.T) {
 
 func TestBlockKeepsTheEngineOffUntilItEnds(t *testing.T) {
 	h := newHarness(ColdMisses)
-	h.c.Block(t0.Add(time.Minute))
+	h.c.MarkBlocked(t0.Add(time.Minute))
 	h.c.Open("a")
 	h.want(t)
 	h.advance(time.Minute + time.Second)
@@ -306,12 +315,14 @@ func TestCloseReleasesForGood(t *testing.T) {
 
 func TestDisabledHostHasNoEngine(t *testing.T) {
 	h := newHarness(ColdMisses)
-	h.c.Enable(false)
+	h.c.MarkEnabled(false)
 	h.c.Open("a")
 	h.want(t)
-	h.c.Enable(true)
+	h.c.MarkEnabled(true)
+	h.c.Reconcile()
 	h.want(t, "start1")
-	h.c.Enable(false)
+	h.c.MarkEnabled(false)
+	h.c.Reconcile()
 	h.want(t, "start1", "idle1", "close1")
 }
 
@@ -409,8 +420,9 @@ func TestAStartThatStraddlesADisableIsDiscarded(t *testing.T) {
 
 	c.Open("a")
 	until("the first start", func() bool { return starts.Load() == 1 })
-	c.Enable(false)
-	c.Enable(true)
+	c.MarkEnabled(false)
+	c.MarkEnabled(true)
+	c.Reconcile()
 	close(proceed)
 
 	first := <-sessions

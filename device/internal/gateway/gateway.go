@@ -48,6 +48,14 @@ const bufferSize = 32 << 10
 // still being written before its connection is cut.
 const drainTime = 5 * time.Second
 
+// A playback reading is one request's bytes over the time since it left. The
+// time is at most playbackSpan, so that a long stream never hides a fresh
+// slowdown behind its average, and the bytes at least playbackMinBytes.
+const (
+	playbackSpan     = 5 * time.Second
+	playbackMinBytes = 64 << 10
+)
+
 // ErrSuspended is returned by Stage between Shutdown and Resume: nothing may bind
 // a listener while the app is suspended.
 var ErrSuspended = errors.New("gateway: suspended")
@@ -82,6 +90,13 @@ type Hooks struct {
 	// fails after the response began. A player that cancels, a Cancel and a
 	// refused redirect do not call it.
 	Failed func(ref RouteRef)
+	// Playback is called with the speed, in bits per second, that one request has
+	// read from upstream between reqStart, just before it left, and at. The
+	// request is a GET that upstream answered with 200 or 206, for a resource
+	// that is not one-shot. It is called as each second of the request's first
+	// five passes and when its body ends within them, once the request has read
+	// 64 KiB. A request that was canceled does not call it.
+	Playback func(ref RouteRef, bps int64, reqStart, at time.Time)
 }
 
 // RouteRef names the route generation that raised a hook. A route opened again
@@ -184,6 +199,11 @@ type Gateway struct {
 	// suspended is set by Shutdown and cleared by Resume; Stage binds nothing
 	// while it is set.
 	suspended bool
+	// drains counts the servers detached when idle that have not finished
+	// draining. cutDrains ends drainCtx, which closes their connections at once.
+	drains    sync.WaitGroup
+	drainCtx  context.Context
+	cutDrains context.CancelFunc
 }
 
 // New returns a Gateway that listens on loopback when its first route is staged.
@@ -196,6 +216,7 @@ func New(c Config) *Gateway {
 		g.now = time.Now
 	}
 	g.pool.New = func() any { b := make([]byte, bufferSize); return &b }
+	g.drainCtx, g.cutDrains = context.WithCancel(context.Background())
 	return g
 }
 
@@ -487,10 +508,13 @@ func (g *Gateway) detachIdleLocked() func() {
 	}
 	srv, ln := g.srv, g.ln
 	g.srv, g.ln = nil, nil
+	// Counted here, under g.mu, so that a Stop that follows waits for this drain.
+	g.drains.Add(1)
 	return func() {
 		_ = ln.Close()
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), drainTime)
+			defer g.drains.Done()
+			ctx, cancel := context.WithTimeout(g.drainCtx, drainTime)
 			defer cancel()
 			if srv.Shutdown(ctx) != nil {
 				_ = srv.Close()
@@ -546,12 +570,17 @@ func (g *Gateway) Resume() {
 	g.mu.Unlock()
 }
 
-// Stop shuts the gateway down for good: a later Stage fails.
+// Stop shuts the gateway down for good: a later Stage fails. It also closes the
+// connections of every server still draining and returns once their drains have
+// ended. It waits for no request handler, so a request that a drain still serves
+// may call it.
 func (g *Gateway) Stop() {
 	g.mu.Lock()
 	g.closed = true
 	g.mu.Unlock()
 	g.Shutdown()
+	g.cutDrains()
+	g.drains.Wait()
 }
 
 // Cancel cancels the open requests of the route ref names and reports how many it
@@ -772,6 +801,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Header[k] = slices.Clone(vs)
 	}
 	req.Host = rt.host
+	// The start of a playback reading, or zero for a request that gives none. It
+	// is taken before the request leaves, so that no byte of the response can
+	// have waited in a buffer since before it.
+	var reqStart time.Time
+	if g.cfg.Hooks.Playback != nil && r.Method == http.MethodGet && !res.OneShot {
+		reqStart = g.now()
+	}
 	resp, err := tr.RoundTrip(req)
 	// Upstream has answered; what the gateway waits on from here is the player.
 	rq.waitingSince.Store(0)
@@ -822,7 +858,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	g.stream(ctx, w, rc, resp, rt, rq)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		reqStart = time.Time{}
+	}
+	g.stream(ctx, w, rc, resp, rt, rq, reqStart)
 }
 
 // isEventStream reports whether h declares a server-sent event stream.
@@ -904,16 +943,29 @@ func (g *Gateway) failed(rt *route) {
 	}
 }
 
+// reportPlayback gives the Playback hook the reading of a request of rt that
+// left at reqStart and has read n bytes by at, if they make one.
+func (g *Gateway) reportPlayback(rt *route, n int64, reqStart, at time.Time) {
+	d := at.Sub(reqStart)
+	if n < playbackMinBytes || d <= 0 || d > playbackSpan {
+		return
+	}
+	g.cfg.Hooks.Playback(rt.ref(), int64(float64(n)*8/d.Seconds()), reqStart, at)
+}
+
 // stream copies resp's body to w through one bounded buffer and meters the
 // upstream read time into the route's meter, which spans every request of the
-// route. A failed write or flush ends the copy. An upstream read failure aborts
+// route. A reqStart other than zero also gives the request's playback readings.
+// A failed write or flush ends the copy. An upstream read failure aborts
 // the player's connection, so the player sees a failure and not a truncated
 // success. When the body ends, the trailers upstream sent follow it.
-func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, rc *http.ResponseController, resp *http.Response, rt *route, rq *request) {
+func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, rc *http.ResponseController, resp *http.Response, rt *route, rq *request, reqStart time.Time) {
 	bp := g.pool.Get().(*[]byte)
 	defer g.pool.Put(bp)
 	buf := *bp
 	body := resp.Body
+	var got int64
+	mark := time.Second // the next second of the request that reports a reading
 	for {
 		start := g.now()
 		rq.waitingSince.Store(start.UnixNano())
@@ -922,8 +974,12 @@ func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, rc *http.Re
 		}
 		n, rerr := body.Read(buf)
 		rq.waitingSince.Store(0)
+		var readAt time.Time
+		if rt.meter != nil || !reqStart.IsZero() {
+			readAt = g.now()
+		}
 		if rt.meter != nil {
-			if kbps, done, at := rt.meter.end(g.now(), int64(n)); done && g.cfg.Hooks.Window != nil {
+			if kbps, done, at := rt.meter.end(readAt, int64(n)); done && g.cfg.Hooks.Window != nil {
 				g.cfg.Hooks.Window(rt.ref(), kbps, at)
 			}
 		}
@@ -933,6 +989,15 @@ func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, rc *http.Re
 			}
 			if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
 				return
+			}
+		}
+		// After the write, and only while the request lives, so that a player that
+		// left reports nothing. A read of no bytes writes nothing that could fail.
+		if !reqStart.IsZero() {
+			got += int64(n)
+			if d := readAt.Sub(reqStart); ctx.Err() == nil && (rerr == io.EOF || rerr == nil && d >= mark) {
+				g.reportPlayback(rt, got, reqStart, readAt)
+				mark = d.Truncate(time.Second) + time.Second
 			}
 		}
 		if rerr == io.EOF {

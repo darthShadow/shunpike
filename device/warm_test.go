@@ -159,9 +159,9 @@ func TestProbeAnswerAfterTheDirectPathIsConfirmedWritesNoBlock(t *testing.T) {
 }
 
 // A committed intent starts no engine and asks for no credential while the Client
-// cannot use the direct path: on the Local route, under a refusal, or after a
-// status the host lists in StopOn stopped coordination. The engine starts when
-// the Client can use it again inside the intent's time limit.
+// cannot use the direct path: without a host, on the Local route, under a refusal,
+// or after a status the host lists in StopOn stopped coordination. The engine starts
+// when the Client can use it inside the intent's time limit.
 func TestCommittedIntentObeysTheGate(t *testing.T) {
 	t.Run("local route", func(t *testing.T) {
 		r := newRig(t, nil)
@@ -217,7 +217,7 @@ func TestCommittedIntentObeysTheGate(t *testing.T) {
 		r.c.NoteIntent(IntentCommitted)
 		r.credential()
 		waitFor(t, func() bool { return r.session(1).coordinated() == 1 })
-		r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 403})
+		r.session(1).lastOpts().Result(coordclient.Result{Op: "netmap", Code: 403, Err: errRefused})
 		r.advance(time.Second)
 		if !r.session(1).isClosed() {
 			t.Fatal("a stopped coordination left the committed engine running")
@@ -231,6 +231,19 @@ func TestCommittedIntentObeysTheGate(t *testing.T) {
 		}
 		if n := r.sessionCount(); n != 2 {
 			t.Fatalf("engines = %d after SetHost, want 2", n)
+		}
+	})
+	t.Run("no host yet", func(t *testing.T) {
+		r := newRig(t, nil)
+		r.c.NoteIntent(IntentCommitted)
+		if n := r.sessionCount(); n != 0 || len(r.find(ActionCredential)) != 0 {
+			t.Fatalf("without a host: engines = %d, actions = %+v", n, r.c.Status().Actions)
+		}
+		if err := r.c.SetHost(testHost()); err != nil {
+			t.Fatal(err)
+		}
+		if n := r.sessionCount(); n != 1 || len(r.find(ActionCredential)) != 1 {
+			t.Fatalf("after the host came: engines = %d, actions = %+v, want one of each", n, r.c.Status().Actions)
 		}
 	})
 }
@@ -302,7 +315,9 @@ func TestKeepWarm(t *testing.T) {
 			},
 			func(r *rig) { r.c.RetryEnrollment() }},
 		{"StopOn",
-			func(r *rig) { r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 403}) },
+			func(r *rig) {
+				r.session(1).lastOpts().Result(coordclient.Result{Op: "netmap", Code: 403, Err: errRefused})
+			},
 			func(r *rig) { _ = r.c.SetHost(host) }},
 	}
 	for _, row := range rows {

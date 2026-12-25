@@ -6,12 +6,16 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -143,6 +147,74 @@ func waitFor(t *testing.T, what string, within time.Duration, ok func() bool) {
 	}
 }
 
+// cuttable is a dialer whose connections can be cut off from the network: what
+// they send and receive from then on is lost and nothing reports it, as for a
+// connection made from an address the machine has left.
+type cuttable struct {
+	mu    sync.Mutex
+	conns []*cutConn
+}
+
+func (d *cuttable) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	conn := &cutConn{Conn: c}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.conns = append(d.conns, conn)
+	return conn, nil
+}
+
+func (d *cuttable) cut() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, c := range d.conns {
+		c.dead.Store(true)
+	}
+}
+
+type cutConn struct {
+	net.Conn
+	dead atomic.Bool
+}
+
+func (c *cutConn) Read(p []byte) (int, error) {
+	for {
+		n, err := c.Conn.Read(p)
+		if err != nil || !c.dead.Load() {
+			return n, err
+		}
+	}
+}
+
+func (c *cutConn) Write(p []byte) (int, error) {
+	if c.dead.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+// A network change leaves the client's connections dead. The engine's rebind
+// makes both the held netmap request and the next registration use new ones.
+func TestClientLeavesDeadConnectionsOnRebind(t *testing.T) {
+	s := newStub(t)
+	e := idleEngine(t)
+	var network cuttable
+	err := coordclient.Run(t.Context(), coordclient.Options{BaseURL: s.srv.URL, TLSConfig: tlsFor(s.srv), DialContext: network.dial}, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "second netmap request", 5*time.Second, func() bool { return len(s.seen("/netmap")) >= 2 })
+	network.cut()
+	netmaps, registrations := len(s.seen("/netmap")), len(s.seen("/registration"))
+	e.Rebind()
+	waitFor(t, "a netmap request after the rebind", 3*time.Second, func() bool { return len(s.seen("/netmap")) > netmaps })
+	// The stub asks for a registration every three seconds.
+	waitFor(t, "a registration after the rebind", 6*time.Second, func() bool { return len(s.seen("/registration")) > registrations })
+}
+
 func TestClientSendsOnlyGivenHeaders(t *testing.T) {
 	s := newStub(t)
 	e := idleEngine(t)
@@ -186,7 +258,7 @@ func TestClientExpiresOn401(t *testing.T) {
 	waitFor(t, "peer expiry after 401", 5*time.Second, func() bool { return !e.IsPeer(s.host) })
 }
 
-func TestStatusHookSeesFailuresBeforeExpiry(t *testing.T) {
+func TestResultHookSeesFailuresBeforeExpiry(t *testing.T) {
 	s := newStub(t)
 	// A one-second refresh makes the client register again at once.
 	s.netmap.RefreshSeconds = 1
@@ -207,30 +279,42 @@ func TestStatusHookSeesFailuresBeforeExpiry(t *testing.T) {
 	}
 	s.reply.Store(&reply)
 	e := idleEngine(t)
+	type report struct {
+		op         string
+		code       int
+		failed     bool
+		retryAfter time.Duration
+	}
 	var mu sync.Mutex
-	seen := map[coordclient.StatusEvent]bool{}
-	var unexpected []coordclient.StatusEvent
+	seen := map[report]bool{}
+	var unexpected []report
 	var firstRegisterFailure, peerHeldAtIt bool
-	want := []coordclient.StatusEvent{{Op: "register", Code: http.StatusUnauthorized}, {Op: "netmap", Code: http.StatusServiceUnavailable, RetryAfter: 7 * time.Second}}
-	status := func(ev coordclient.StatusEvent) {
+	want := []report{
+		{op: "register", code: http.StatusNoContent},
+		{op: "netmap", code: http.StatusOK},
+		{op: "register", code: http.StatusUnauthorized, failed: true},
+		{op: "netmap", code: http.StatusServiceUnavailable, failed: true, retryAfter: 7 * time.Second},
+	}
+	result := func(r coordclient.Result) {
 		mu.Lock()
 		defer mu.Unlock()
-		if !slices.Contains(want, ev) {
-			unexpected = append(unexpected, ev)
+		got := report{r.Op, r.Code, r.Err != nil, r.RetryAfter}
+		if !slices.Contains(want, got) {
+			unexpected = append(unexpected, got)
 		}
-		if ev.Op == "register" && !firstRegisterFailure {
+		if r.Op == "register" && r.Err != nil && !firstRegisterFailure {
 			firstRegisterFailure, peerHeldAtIt = true, e.IsPeer(s.host)
 		}
-		seen[ev] = true
+		seen[got] = true
 	}
-	err := coordclient.Run(t.Context(), coordclient.Options{BaseURL: s.srv.URL, TLSConfig: tlsFor(s.srv), Status: status}, e)
+	err := coordclient.Run(t.Context(), coordclient.Options{BaseURL: s.srv.URL, TLSConfig: tlsFor(s.srv), Result: result}, e)
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "both failures reported", 10*time.Second, func() bool {
+	waitFor(t, "every result", 10*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return seen[want[0]] && seen[want[1]]
+		return !slices.ContainsFunc(want, func(w report) bool { return !seen[w] })
 	})
 	mu.Lock()
 	defer mu.Unlock()
@@ -239,5 +323,123 @@ func TestStatusHookSeesFailuresBeforeExpiry(t *testing.T) {
 	}
 	if !peerHeldAtIt {
 		t.Error("the hook ran after the 401 had expired the engine's peers, want before")
+	}
+}
+
+// The engine refuses itself as a peer, and with it the whole set, so the client
+// leaves its own key out of the hosts a netmap lists.
+func TestClientSkipsItsOwnNodeKey(t *testing.T) {
+	s := newStub(t)
+	e := idleEngine(t)
+	self := s.netmap.Hosts[0]
+	self.Label, self.NodeKey = "self", e.PublicKey()
+	self.DiscoKey[0] ^= 1
+	s.netmap.Hosts = append(s.netmap.Hosts, self)
+	s.netmap.Version = protocol.NetmapVersion(s.netmap)
+	if err := coordclient.Run(t.Context(), coordclient.Options{BaseURL: s.srv.URL, TLSConfig: tlsFor(s.srv)}, e); err != nil {
+		t.Fatal(err)
+	}
+	if !e.IsPeer(s.host) {
+		t.Fatal("the other host of the netmap is no peer")
+	}
+}
+
+// The credential headers reach the service BaseURL names, over HTTPS, and
+// nowhere else; a request with no credential is not sent.
+func TestClientKeepsCredentialsAtTheService(t *testing.T) {
+	var reached atomic.Int32
+	count := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	elsewhere := httptest.NewTLSServer(count)
+	defer elsewhere.Close()
+	plain := httptest.NewServer(count)
+	defer plain.Close()
+	redirecting := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirecting.Close()
+	noCredential := errors.New("no credential")
+	given := func(context.Context) (http.Header, error) { return http.Header{"X-Credential": {"token-1"}}, nil }
+	for _, row := range []struct {
+		name    string
+		url     string
+		headers func(context.Context) (http.Header, error)
+		want    error // nil: any error
+		codes   []int // the codes of the reported results, in order
+	}{
+		{"a redirect", redirecting.URL, given, nil, []int{http.StatusTemporaryRedirect}},
+		{"an http URL", plain.URL, given, nil, nil},
+		{"a headers error", elsewhere.URL, func(context.Context) (http.Header, error) { return nil, noCredential }, noCredential, []int{0}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			// A failing Run starts no worker, so only its own goroutine reports.
+			var codes []int
+			result := func(r coordclient.Result) { codes = append(codes, r.Code) }
+			// The test servers share one certificate.
+			err := coordclient.Run(t.Context(), coordclient.Options{BaseURL: row.url, TLSConfig: tlsFor(redirecting), Headers: row.headers, Result: result}, idleEngine(t))
+			if err == nil || (row.want != nil && !errors.Is(err, row.want)) {
+				t.Errorf("Run = %v, want an error", err)
+			}
+			if !slices.Equal(codes, row.codes) {
+				t.Errorf("reported codes = %v, want %v", codes, row.codes)
+			}
+			if n := reached.Swap(0); n != 0 {
+				t.Errorf("%d requests left for another place", n)
+			}
+		})
+	}
+}
+
+// The client speaks HTTP/1.1 to a service that offers HTTP/2. With no TLSConfig
+// and no DialContext a Go transport would otherwise take HTTP/2.
+func TestClientSpeaksHTTP11(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		tls  func(t *testing.T, srv *httptest.Server) *tls.Config
+	}{
+		{"the platform's TLS settings", func(t *testing.T, srv *httptest.Server) *tls.Config {
+			if runtime.GOOS != "linux" {
+				t.Skip("only Linux reads the test server's root from SSL_CERT_FILE")
+			}
+			roots := filepath.Join(t.TempDir(), "roots.pem")
+			if err := os.WriteFile(roots, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("SSL_CERT_FILE", roots)
+			return nil
+		}},
+		{"a TLSConfig that offers h2", func(_ *testing.T, srv *httptest.Server) *tls.Config {
+			c := tlsFor(srv)
+			c.NextProtos = []string{"h2", "http/1.1"}
+			return c
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := newStub(t)
+			var netmaps, above atomic.Int32
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != 1 {
+					above.Add(1)
+				}
+				if r.URL.Path == "/netmap" {
+					netmaps.Add(1)
+				}
+				s.srv.Config.Handler.ServeHTTP(w, r)
+			}))
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			defer func() {
+				srv.CloseClientConnections()
+				srv.Close()
+			}()
+			if err := coordclient.Run(t.Context(), coordclient.Options{BaseURL: srv.URL, TLSConfig: row.tls(t, srv)}, idleEngine(t)); err != nil {
+				t.Fatal(err)
+			}
+			if netmaps.Load() == 0 || above.Load() != 0 {
+				t.Fatalf("netmap requests = %d, requests above HTTP/1 = %d", netmaps.Load(), above.Load())
+			}
+		})
 	}
 }

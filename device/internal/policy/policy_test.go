@@ -27,25 +27,17 @@ func allInputs(yield func(Inputs)) {
 	}
 }
 
-// states yields a State for every subset of the facts, with and without a slow
-// regular reading.
+// states yields a State for every subset of the facts.
 func states(yield func(name string, s *State)) {
 	facts := []Fact{UDPBlocked, UDPSlow, DirectUnavailable}
 	for subset := 0; subset < 1<<len(facts); subset++ {
-		for _, slow := range []bool{false, true} {
-			s := New(t0)
-			for i, f := range facts {
-				if subset&(1<<i) != 0 {
-					s.Note(0, f, t0)
-				}
+		s := New()
+		for i, f := range facts {
+			if subset&(1<<i) != 0 {
+				s.Note(0, f, t0)
 			}
-			if slow {
-				if err := s.Record(false, Reading{Kbps: 1000, Lanes: 1, Started: t0}, t0); err != nil {
-					panic(err)
-				}
-			}
-			yield(fmt.Sprintf("facts=%03b slow=%v", subset, slow), s)
 		}
+		yield(fmt.Sprintf("facts=%03b", subset), s)
 	}
 }
 
@@ -128,7 +120,7 @@ func TestAdviceOrder(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := New(t0)
+			s := New()
 			if c.setup != nil {
 				c.setup(s)
 			}
@@ -147,7 +139,7 @@ func TestAdviceOrder(t *testing.T) {
 func TestPathNotFoundReplacesOnlyPathUnconfirmed(t *testing.T) {
 	allInputs(func(in Inputs) {
 		states(func(name string, plain *State) {
-			memo := New(t0)
+			memo := New()
 			for _, f := range []Fact{UDPBlocked, UDPSlow, DirectUnavailable} {
 				if plain.Has(f, t0) {
 					memo.Note(0, f, t0)
@@ -174,11 +166,11 @@ func TestPathNotFoundEnds(t *testing.T) {
 		end  func(*State) time.Time // returns the instant to ask at
 	}{
 		{"one tick before the expiry", func(*State) time.Time { return t0.Add(PathMissExpiry - time.Nanosecond) }},
-		{"the same epoch again", func(s *State) time.Time { s.SetEpoch(0, t0); return t0 }},
+		{"the same epoch again", func(s *State) time.Time { s.SetEpoch(0); return t0 }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := New(t0)
+			s := New()
 			s.NoteMiss(t0)
 			if got := s.Decide(in, c.end(s)).Reason; got != ReasonPathNotFound {
 				t.Fatalf("reason = %q, want %q", got, ReasonPathNotFound)
@@ -191,11 +183,11 @@ func TestPathNotFoundEnds(t *testing.T) {
 	}{
 		{"expiry", func(*State) time.Time { return t0.Add(PathMissExpiry) }},
 		{"ClearMiss", func(s *State) time.Time { s.ClearMiss(); return t0 }},
-		{"a new epoch", func(s *State) time.Time { s.SetEpoch(1, t0); return t0 }},
+		{"a new epoch", func(s *State) time.Time { s.SetEpoch(1); return t0 }},
 	}
 	for _, c := range ends {
 		t.Run(c.name, func(t *testing.T) {
-			s := New(t0)
+			s := New()
 			s.NoteMiss(t0)
 			if got := s.Decide(in, c.end(s)).Reason; got != ReasonPathUnconfirmed {
 				t.Fatalf("reason = %q, want %q", got, ReasonPathUnconfirmed)
@@ -224,7 +216,7 @@ func TestStrictStartNamesWhatIsMissing(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := New(t0)
+			s := New()
 			if c.fact != "" {
 				s.Note(0, c.fact, t0)
 			}
@@ -237,7 +229,7 @@ func TestStrictStartNamesWhatIsMissing(t *testing.T) {
 }
 
 func TestFactsExpire(t *testing.T) {
-	s := New(t0)
+	s := New()
 	s.Note(0, DirectUnavailable, t0)
 	if !s.Has(DirectUnavailable, t0.Add(DirectUnavailableCooldown-time.Second)) {
 		t.Fatal("the cooldown ended early")
@@ -249,8 +241,8 @@ func TestFactsExpire(t *testing.T) {
 
 // Evidence observed on an old route epoch writes nothing for the new one.
 func TestOldEpochEvidenceWritesNothing(t *testing.T) {
-	s := New(t0)
-	if !s.SetEpoch(1, t0) {
+	s := New()
+	if !s.SetEpoch(1) {
 		t.Fatal("SetEpoch(1) reported no change")
 	}
 	if s.Note(0, UDPBlocked, t0) {
@@ -262,35 +254,9 @@ func TestOldEpochEvidenceWritesNothing(t *testing.T) {
 	if !s.Note(1, UDPBlocked, t0) || len(s.Facts(t0)) != 1 {
 		t.Fatal("a failure of the current epoch wrote no fact")
 	}
-	s.SetEpoch(2, t0)
+	s.SetEpoch(2)
 	if got := s.Facts(t0); len(got) != 0 {
 		t.Fatalf("a new epoch kept facts %v", got)
-	}
-}
-
-func TestEpochChangeDropsReadings(t *testing.T) {
-	s := New(t0)
-	if err := s.Record(false, Reading{Kbps: 500, Lanes: 1, Started: t0}, t0); err != nil {
-		t.Fatal(err)
-	}
-	s.SetEpoch(1, t0.Add(time.Second))
-	if s.Regular(t0.Add(time.Second)) != nil {
-		t.Fatalf("epoch change kept reading %v", s.Regular(t0.Add(time.Second)))
-	}
-	if err := s.Record(false, Reading{Kbps: 500, Lanes: 1, Started: t0}, t0.Add(2*time.Second)); err != ErrEpoch {
-		t.Fatalf("a reading that started before the epoch: err = %v, want ErrEpoch", err)
-	}
-}
-
-func TestBeatsNeedsTheMargin(t *testing.T) {
-	d := Reading{Kbps: 10000}
-	if Beats(Reading{Kbps: 12499}, d) || !Beats(Reading{Kbps: 12500}, d) {
-		t.Fatal("margin boundary is not 125 percent")
-	}
-	// A regular reading of 0 kbps is no evidence that regular is faster, even
-	// against a direct reading of 0.
-	if Beats(Reading{Kbps: 0}, Reading{Kbps: 0}) {
-		t.Fatal("a regular reading of 0 kbps beats a direct reading of 0 kbps")
 	}
 }
 
@@ -305,8 +271,8 @@ func TestSlowWindowFor(t *testing.T) {
 		{0, SlowWindow},
 		{40 * time.Millisecond, SlowWindow},
 		{150 * time.Millisecond, SlowWindow},
-		{187500 * time.Microsecond, SlowWindow}, // 16 round trips are exactly 3 s
-		{350 * time.Millisecond, 5600 * time.Millisecond},
+		{187500 * time.Microsecond, SlowWindow}, // 8 round trips are exactly 1.5 s
+		{350 * time.Millisecond, 2800 * time.Millisecond},
 		{625 * time.Millisecond, MaxSlowWindow},
 		{626 * time.Millisecond, MaxSlowWindow},
 		{time.Hour, MaxSlowWindow},
@@ -323,30 +289,5 @@ func TestSlowWindowFor(t *testing.T) {
 			t.Fatalf("SlowWindowFor(%s)=%s after %s, want a value in [%s, %s] that does not fall", rtt, w, prev, SlowWindow, MaxSlowWindow)
 		}
 		prev = w
-	}
-}
-
-func TestComparableNeedsFreshSingleConnectionPair(t *testing.T) {
-	s := New(t0)
-	if ok, _ := s.Comparable(t0); ok {
-		t.Fatal("empty state is comparable")
-	}
-	if err := s.Record(true, Reading{Kbps: 1, Lanes: 1, Started: t0}, t0); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Record(false, Reading{Kbps: 1, Lanes: 4, Started: t0}, t0); err != nil {
-		t.Fatal(err)
-	}
-	if ok, why := s.Comparable(t0); ok || why != "multiple_connections" {
-		t.Fatalf("comparable = %v %q, want multiple_connections", ok, why)
-	}
-	if err := s.Record(false, Reading{Kbps: 1, Lanes: 1, Started: t0}, t0); err != nil {
-		t.Fatal(err)
-	}
-	if ok, why := s.Comparable(t0); !ok || why != "" {
-		t.Fatalf("comparable = %v %q, want true", ok, why)
-	}
-	if ok, _ := s.Comparable(t0.Add(ReadingTTL)); ok {
-		t.Fatal("a stale pair is comparable")
 	}
 }

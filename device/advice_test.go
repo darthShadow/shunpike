@@ -3,8 +3,10 @@ package device
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -342,33 +344,30 @@ func TestLowPowerAdviceStaysDirectOnAConfirmedPath(t *testing.T) {
 	}
 }
 
-// The slow-UDP rule runs in low power: a slow direct window raises the one
-// regular sample the rule needs.
-func TestLowPowerRaisesTheRegularSampleOnASlowWindow(t *testing.T) {
-	r := newRig(t, nil)
-	r.ready()
-	r.open("a", 8000)
-	SetPlatform(Platform{Foreground: true, LowPower: true})
-	r.window("a", 1000)
-	if acts := r.find(ActionSample); len(acts) != 1 || acts[0].RouteID != "a" {
-		t.Fatalf("sample actions in low power = %+v", r.c.Status().Actions)
-	}
-}
-
-// A switch into low power keeps the samples in flight, so the rule still judges
-// the sample that comes back.
-func TestLowPowerSwitchKeepsASampleInFlight(t *testing.T) {
-	r, s := sampled(t)
-	SetPlatform(Platform{Foreground: true, LowPower: true})
-	if acts := r.find(ActionSample); len(acts) != 1 || acts[0].SampleID != s.SampleID {
-		t.Fatalf("the switch dropped the sample: %+v", r.c.Status().Actions)
-	}
-	if err := r.c.RecordReading(r.reading(false, 1250, "h2", "sample", s.SampleID)); err != nil {
-		t.Fatal(err)
-	}
-	fb := r.find(ActionFallback)
-	if len(fb) != 1 || fb[0].Reason != "udp_slow" || fb[0].RouteID != "a" {
-		t.Fatalf("actions = %+v, want the slow route demoted", r.c.Status().Actions)
+// The slow-UDP rule runs in low power: a slow direct route gets its check, and
+// a switch into low power keeps a running one.
+func TestLowPowerKeepsTheSlowRule(t *testing.T) {
+	lowPower := Platform{Foreground: true, LowPower: true, NetworkCost: NetworkCostUnmetered}
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("low power before the check %v", before), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, s := newWatchRig(t)
+				r.c.SetSpeedWatch(true, false)
+				u := r.open("a", 8000)
+				release := s.hold(t, 0)
+				if before {
+					SetPlatform(lowPower)
+				}
+				r.slow(u)
+				s.awaitHeld(t)
+				SetPlatform(lowPower)
+				release()
+				settle(3 * time.Second)
+				if !r.demoted() {
+					t.Fatalf("actions = %+v, want the slow route demoted", r.c.Status().Actions)
+				}
+			})
+		})
 	}
 }
 

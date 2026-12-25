@@ -103,8 +103,8 @@ func TestPathNotFoundNeedsAFullBoundOfEvidence(t *testing.T) {
 	})
 }
 
-// A coordination or signaling status outside 2xx breaks the evidence: the next
-// full bound counts from the status.
+// A signaling status outside 2xx breaks the evidence: the next full bound counts
+// from the status.
 func TestPathNotFoundRestartsAfterAFailedStatus(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newSearchRig(t)
@@ -116,7 +116,7 @@ func TestPathNotFoundRestartsAfterAFailedStatus(t *testing.T) {
 		r.c.mu.Lock()
 		gen := r.c.coord.gen
 		r.c.mu.Unlock()
-		r.c.onCoordStatus(gen, "netmap", http.StatusServiceUnavailable, 0)
+		r.c.onCoordStatus(gen, "signal", http.StatusServiceUnavailable, 0)
 		r.step(policy.PathSearchBound - time.Second)
 		r.wantReason(policy.ReasonPathUnconfirmed)
 		r.step(time.Second)

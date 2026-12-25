@@ -96,6 +96,20 @@ func TestLinkChangeSwapsTheSnapshotWithoutRegisteringAgain(t *testing.T) {
 	}
 }
 
+// Apple's glue pushes the default route's name with no interface list. The
+// engine keeps reading the OS's own list.
+func TestPlatformWithoutInterfacesKeepsTheEnginesOwnList(t *testing.T) {
+	r := newRig(t, nil)
+	_, registrations := swapHooks(t, r)
+	netHooks.setDefaultRoute = nil // Apple installs none
+	if err := SetPlatformJSON(`{"route_epoch":1,"network_cost":"unmetered","default_route_interface":"en0"}`); err != nil {
+		t.Fatal(err)
+	}
+	if n := registrations(); n != 0 {
+		t.Fatalf("a state with no interface list registered the interface getter %d times", n)
+	}
+}
+
 func TestPlatformJSONKeepsDefaultsAndRefusesGarbage(t *testing.T) {
 	t.Cleanup(resetPlatform)
 	if err := SetPlatformJSON(`{"low_power":true}`); err != nil {
@@ -113,7 +127,7 @@ func TestPlatformJSONKeepsDefaultsAndRefusesGarbage(t *testing.T) {
 }
 
 // The OS's visibility is process-wide, but the background claim is each Client's:
-// one Client's playing media does not keep another Client of the process alive.
+// one Client's background work does not keep another Client of the process alive.
 func TestBackgroundClaim(t *testing.T) {
 	away := func(r *rig) (suspended bool) {
 		return r.session(1).isClosed() && r.c.gw.Addr() == ""
@@ -124,16 +138,16 @@ func TestBackgroundClaim(t *testing.T) {
 		two.ready()
 		u := one.open("a", 0)
 		two.open("b", 0)
-		one.c.SetBackgroundMedia(true)
+		one.c.SetBackgroundActive(true)
 		SetPlatform(Platform{})
 		if away(one) {
-			t.Fatal("the client that claims background media was suspended")
+			t.Fatal("the client that claims to be active in the background was suspended")
 		}
 		one.expectServing(u, "the claiming client's route")
 		if !away(two) {
 			t.Fatalf("the client with no claim stayed up: engine closed %v, listener %q", two.session(1).isClosed(), two.c.gw.Addr())
 		}
-		one.c.SetBackgroundMedia(false)
+		one.c.SetBackgroundActive(false)
 		if !away(one) {
 			t.Fatal("dropping the claim did not suspend the client")
 		}
@@ -143,13 +157,13 @@ func TestBackgroundClaim(t *testing.T) {
 		one.ready()
 		two.ready()
 		two.open("b", 0)
-		one.c.SetBackgroundMedia(true)
+		one.c.SetBackgroundActive(true)
 		SetPlatform(Platform{})
 		if err := one.c.Close(); err != nil {
 			t.Fatal(err)
 		}
 		one.c.mu.Lock()
-		held := one.c.backgroundMedia
+		held := one.c.backgroundActive
 		one.c.mu.Unlock()
 		if held {
 			t.Fatal("Close kept the claim")
@@ -162,12 +176,12 @@ func TestBackgroundClaim(t *testing.T) {
 		r := newRig(t, nil)
 		r.ready()
 		u := r.open("a", 0)
-		r.c.SetBackgroundMedia(true)
+		r.c.SetBackgroundActive(true)
 		r.expectServing(u, "the route while the app is in the foreground")
 		SetPlatform(Platform{})
 		r.expectServing(u, "the route after the app left")
 		SetPlatform(Platform{Foreground: true})
-		r.c.SetBackgroundMedia(false)
+		r.c.SetBackgroundActive(false)
 		r.expectServing(u, "the route after the claim dropped in the foreground")
 	})
 }
@@ -177,13 +191,13 @@ func TestBackgroundClosesTheGatewayAndEngineAndReturnAsksToReopen(t *testing.T) 
 	r.ready()
 	u := r.open("a", 0)
 
-	r.c.SetBackgroundMedia(true)
-	SetPlatform(Platform{}) // the app is away and its media plays: the client stays up
+	r.c.SetBackgroundActive(true)
+	SetPlatform(Platform{}) // the app is away and its work goes on: the client stays up
 	if rec := r.get(u); rec.Code != http.StatusOK {
-		t.Fatalf("a background media route answered %d", rec.Code)
+		t.Fatalf("a route of the client active in the background answered %d", rec.Code)
 	}
 
-	r.c.SetBackgroundMedia(false)
+	r.c.SetBackgroundActive(false)
 	if closed, listening := r.session(1).isClosed(), r.c.gw.Addr() != ""; !closed || listening {
 		t.Fatalf("engine closed = %v, gateway listening = %v", closed, listening)
 	}
@@ -218,7 +232,7 @@ func TestVisibilityFollowsTheCurrentPlatform(t *testing.T) {
 		t.Fatal("setup: the client did not suspend")
 	}
 
-	r.c.platformChanged(Platform{}, Platform{Foreground: true}, false) // the older state, applied late
+	r.c.platformChanged(Platform{}, Platform{Foreground: true}, false, 0) // the older state, applied late
 	if r.c.gw.Addr() != "" {
 		t.Fatal("a stale foreground state resumed the gateway")
 	}
@@ -296,7 +310,7 @@ func TestReopenedRoutesWaitForTheEngineThatIsStillStarting(t *testing.T) {
 	results := make(chan result, 2)
 	for _, id := range acts[0].RouteIDs {
 		go func() {
-			urls, err := r.c.openRoute(Route{ID: id, Resources: []Resource{{Path: "/media/a.bin"}}})
+			urls, err := r.c.openRoute(Route{ID: id, Resources: []Resource{{Path: "/files/a.bin"}}})
 			results <- result{urls, err}
 		}()
 	}
@@ -333,7 +347,7 @@ func TestReopenedRouteThatGetsNoPathRaisesItsFallback(t *testing.T) {
 	SetPlatform(Platform{Foreground: true})
 	done := make(chan error, 1)
 	go func() {
-		_, err := r.c.openRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
+		_, err := r.c.openRoute(Route{ID: "a", Resources: []Resource{{Path: "/files/a.bin"}}})
 		done <- err
 	}()
 	waitFor(t, func() bool { return r.sessionCount() == 2 && len(r.session(2).entered) >= 2 })
@@ -365,7 +379,7 @@ func TestPlanClosedWhileItsReopenWaitsEndsTheOpenQuietly(t *testing.T) {
 			SetPlatform(Platform{Foreground: true})
 			done := make(chan error, 1)
 			go func() {
-				_, err := r.c.openRoute(Route{ID: "a", Resources: []Resource{{Path: "/media/a.bin"}}})
+				_, err := r.c.openRoute(Route{ID: "a", Resources: []Resource{{Path: "/files/a.bin"}}})
 				done <- err
 			}()
 			waitFor(t, func() bool { return r.sessionCount() == 2 && len(r.session(2).entered) >= 2 })

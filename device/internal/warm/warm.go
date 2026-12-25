@@ -4,15 +4,20 @@
 // when the last demand ends.
 //
 // Demand comes from a committed intent (until a route opens or its time
-// limit), a route (from before its readiness wait until it closes), a likely
-// intent (one capped warm) and a grace period after the last route closes. A
-// regular route ends a committed intent's demand. A client that is not in the
-// foreground and plays no background media has no engine. A committed intent
+// limit), a route (from before its readiness wait until it closes), a hold on a
+// running engine (which counts as a route), a likely intent (one capped warm)
+// and a grace period after the last route closes. A regular route ends a
+// committed intent's demand. A client that is neither in
+// the foreground nor active in the background has no engine. A committed intent
 // counts only while the client is eligible, and a likely intent only while it is
 // passive: the caller marks both with MarkEligible and MarkPassive. A committed
 // intent that arrived while its gate was false starts the engine when the gate
 // turns true, within its time limit; a likely intent made under a false gate is
 // dropped.
+//
+// Each Mark method records one fact and starts or stops nothing. A caller that
+// changes a fact while it holds its own lock marks it there, so two changes land
+// in the order the caller made them, and calls Reconcile after it unlocks.
 package warm
 
 import (
@@ -49,6 +54,8 @@ const (
 // Config creates a Controller.
 type Config[S Session] struct {
 	// Start starts one engine generation. It runs outside the controller's lock.
+	// The controller's Close cancels ctx while the start runs; ctx stays live
+	// after a start returns, so an engine may bind its lifetime to it.
 	Start func(ctx context.Context) (S, error)
 	// Changed is called after the engine starts or stops, outside the lock.
 	Changed func()
@@ -67,10 +74,16 @@ type Controller[S Session] struct {
 	cfg Config[S]
 	now func() time.Time
 
-	mu             sync.Mutex
-	sess           S
-	has            bool
-	starting       bool
+	mu   sync.Mutex
+	sess S
+	has  bool
+	// stale marks a running engine that belongs to a host or a key the client no
+	// longer has. No caller gets it, and the next reconcile releases it whether or
+	// not demand remains.
+	stale    bool
+	starting bool
+	// cancelStart cancels the start under way; nil when none runs.
+	cancelStart    context.CancelFunc
 	gen            int64
 	closed         bool
 	hidden         bool
@@ -86,10 +99,10 @@ type Controller[S Session] struct {
 	routes         map[string]struct{}
 	lastTick       time.Time
 	rebindBy       time.Time
-	// releasing counts the releases that run off the caller's goroutine; idle
-	// wakes Close when it falls to zero.
-	releasing int
-	idle      *sync.Cond
+	// busy counts the starts and releases that have not finished; idle wakes
+	// Close when it falls to zero.
+	busy int
+	idle *sync.Cond
 }
 
 // New returns a Controller with no demand.
@@ -144,6 +157,19 @@ func (c *Controller[S]) Open(id string) {
 	c.reconcile()
 }
 
+// HoldRunning registers id's demand only while an engine runs, and returns that
+// engine's session. It starts no engine and, unlike Open, leaves a committed
+// intent alone. Closed ends the demand.
+func (c *Controller[S]) HoldRunning(id string) (S, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, ok := c.currentLocked()
+	if ok {
+		c.routes[id] = struct{}{}
+	}
+	return s, ok
+}
+
 // Closed ends a route's demand. The last one starts the grace period.
 func (c *Controller[S]) Closed(id string) {
 	c.mu.Lock()
@@ -165,26 +191,22 @@ func (c *Controller[S]) Regular() {
 	c.reconcile()
 }
 
-// SetVisible says whether the client is in the foreground or plays background
-// media. Without either, the engine is released.
+// SetVisible says whether the client is in the foreground or active in the
+// background. Without either, the engine is released.
 func (c *Controller[S]) SetVisible(visible bool) {
 	c.MarkVisible(visible)
 	c.reconcile()
 }
 
-// MarkVisible records visibility and starts or stops nothing. A caller that
-// changes visibility while it holds its own lock marks it there, so two changes
-// land in the order the caller made them, and calls Reconcile after it unlocks.
+// MarkVisible records visibility, as SetVisible does.
 func (c *Controller[S]) MarkVisible(visible bool) {
 	c.mu.Lock()
 	c.hidden = !visible
 	c.mu.Unlock()
 }
 
-// MarkEligible records whether the client can use a direct path now, and starts
-// or stops nothing: a caller that changes it while it holds its own lock marks
-// it there, and the next Tick or Reconcile acts on it. A controller starts
-// eligible.
+// MarkEligible records whether the client can use a direct path now; the next
+// Tick or Reconcile acts on it. A controller starts eligible.
 func (c *Controller[S]) MarkEligible(eligible bool) {
 	c.mu.Lock()
 	c.eligible = eligible
@@ -193,7 +215,7 @@ func (c *Controller[S]) MarkEligible(eligible bool) {
 
 // MarkPassive records whether demand that is only likely may run the engine: the
 // client is eligible, low power is off and no network that blocks UDP is known.
-// Like MarkEligible it starts or stops nothing. A controller starts passive.
+// A controller starts passive.
 func (c *Controller[S]) MarkPassive(passive bool) {
 	c.mu.Lock()
 	c.passive = passive
@@ -201,9 +223,8 @@ func (c *Controller[S]) MarkPassive(passive bool) {
 }
 
 // MarkHeld records whether the app wants the engine kept running while the
-// client is passive. Like MarkEligible it starts or stops nothing: the caller
-// reconciles after it unlocks. Regular and Open leave it alone. A controller
-// starts with no hold.
+// client is passive. Regular and Open leave it alone. A controller starts with
+// no hold.
 func (c *Controller[S]) MarkHeld(held bool) {
 	c.mu.Lock()
 	c.held = held
@@ -213,30 +234,43 @@ func (c *Controller[S]) MarkHeld(held bool) {
 // Reconcile starts or stops the engine to match the demand and flags now.
 func (c *Controller[S]) Reconcile() { c.reconcile() }
 
-// Enable says whether the host can be reached at all. A client with no
-// available host has no engine, and a start that was under way when the host
-// went away is begun for the old host: it is discarded when it finishes, even if
-// the host comes back first.
-func (c *Controller[S]) Enable(on bool) {
+// MarkEnabled records whether the host can be reached at all. A client with no
+// available host has no engine. An engine that runs or starts when the host goes
+// away is for the old host: it is released, even if a host is back before the
+// next Reconcile.
+func (c *Controller[S]) MarkEnabled(on bool) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.disabled = !on
 	if !on {
-		c.gen++
+		c.staleLocked()
 	}
-	c.mu.Unlock()
-	c.reconcile()
 }
 
-// Block keeps the engine off until t, as a udp_blocked fact does.
-func (c *Controller[S]) Block(until time.Time) {
+// MarkStale records that an engine that runs or starts now is for a host or a
+// key the client no longer has: the next Reconcile releases it and, while demand
+// remains, starts its successor. It does not wait out an earlier failed start.
+func (c *Controller[S]) MarkStale() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.staleLocked()
+	c.retryAt = time.Time{}
+}
+
+// staleLocked marks the running engine stale and ends the generation, so a start
+// under way is discarded when it returns.
+func (c *Controller[S]) staleLocked() {
+	c.gen++
+	c.stale = c.has
+}
+
+// MarkBlocked keeps the engine off until t, as a udp_blocked fact does. The zero
+// time lifts the block, as a new route epoch does.
+func (c *Controller[S]) MarkBlocked(until time.Time) {
 	c.mu.Lock()
 	c.blockedUntil = until
 	c.mu.Unlock()
-	c.reconcile()
 }
-
-// Unblock lifts a Block, as a new route epoch does.
-func (c *Controller[S]) Unblock() { c.Block(time.Time{}) }
 
 // Wants reports whether demand now asks for the engine to run: an intent, the
 // hold, a route or the grace period, on a client that is visible, enabled and
@@ -263,11 +297,21 @@ func (c *Controller[S]) State() string {
 	return "off"
 }
 
-// Session returns the running generation.
+// Session returns the running generation. It returns none while that one is
+// stale.
 func (c *Controller[S]) Session() (S, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.sess, c.has
+	return c.currentLocked()
+}
+
+// currentLocked returns the running session that is not stale.
+func (c *Controller[S]) currentLocked() (S, bool) {
+	if !c.has || c.stale {
+		var zero S
+		return zero, false
+	}
+	return c.sess, true
 }
 
 // Restart releases the running engine and, while demand remains, starts a new
@@ -281,16 +325,19 @@ func (c *Controller[S]) Restart() {
 	c.reconcile()
 }
 
-// Close releases the engine for good. It returns once every release has
-// finished, including the ones that began off the caller's goroutine.
+// Close releases the engine for good. It cancels a start under way and returns
+// once every start and release has finished.
 func (c *Controller[S]) Close() {
 	c.mu.Lock()
 	c.closed = true
+	if c.cancelStart != nil {
+		c.cancelStart()
+	}
 	old, had := c.detachLocked()
 	c.mu.Unlock()
 	c.release(old, had)
 	c.mu.Lock()
-	for c.releasing > 0 {
+	for c.busy > 0 {
 		c.idle.Wait()
 	}
 	c.mu.Unlock()
@@ -348,13 +395,18 @@ func (c *Controller[S]) wantLocked(now time.Time) bool {
 	return (c.eligible && now.Before(c.committedUntil)) || len(c.routes) > 0 || (c.passive && (c.held || now.Before(c.likelyUntil))) || now.Before(c.graceUntil)
 }
 
-// detachLocked takes the running session out of the controller.
+// detachLocked takes the running session out of the controller. The caller
+// passes a session it got here to release. The release is counted under the same
+// hold of c.mu that detaches it, so Close never misses one.
 func (c *Controller[S]) detachLocked() (old S, had bool) {
 	var zero S
 	old, had = c.sess, c.has
-	c.sess, c.has = zero, false
+	c.sess, c.has, c.stale = zero, false, false
 	c.gen++
 	c.rebindBy = time.Time{}
+	if had {
+		c.busy++
+	}
 	return old, had
 }
 
@@ -363,33 +415,18 @@ func (c *Controller[S]) release(s S, had bool) {
 	if !had {
 		return
 	}
+	defer c.done()
 	s.CloseIdle()
 	_ = s.Close()
 	c.changed()
 }
 
-// beginReleaseLocked reports whether the release of a detached session runs off
-// the caller's goroutine, and if so counts it. The count rises under the same
-// hold of c.mu that detached the session, so Close, which takes that lock, never
-// misses a release in flight.
-func (c *Controller[S]) beginReleaseLocked(had bool) bool {
-	if !had || c.cfg.Inline {
-		return false
-	}
-	c.releasing++
-	return true
-}
-
-// releaseAsync releases s on its own goroutine, so the engine's Close does not
-// hold the call that retired the last demand.
-func (c *Controller[S]) releaseAsync(s S) {
-	go func() {
-		c.release(s, true)
-		c.mu.Lock()
-		c.releasing--
-		c.idle.Broadcast()
-		c.mu.Unlock()
-	}()
+// done ends one counted start or release.
+func (c *Controller[S]) done() {
+	c.mu.Lock()
+	c.busy--
+	c.idle.Broadcast()
+	c.mu.Unlock()
 }
 
 func (c *Controller[S]) changed() {
@@ -404,41 +441,50 @@ func (c *Controller[S]) reconcile() {
 	now := c.now()
 	want := c.wantLocked(now)
 	var old S
-	var had, start, async bool
-	var gen int64
-	switch {
-	case want && !c.has && !c.starting && !now.Before(c.retryAt):
-		c.starting = true
-		c.gen++
-		gen, start = c.gen, true
-	case !want && c.has:
+	var had, async bool
+	if c.has && (!want || c.stale) {
 		old, had = c.detachLocked()
-		async = c.beginReleaseLocked(had)
+		// A release that demand's end causes runs on its own goroutine, so the
+		// engine's Close does not hold the call that retired the last demand. A
+		// stale engine is released before its successor starts.
+		async = had && !want && !c.cfg.Inline
+	}
+	var ctx context.Context
+	var gen int64
+	if want && !c.has && !c.starting && !now.Before(c.retryAt) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(context.Background())
+		c.starting, c.cancelStart = true, cancel
+		c.gen++
+		gen = c.gen
+		c.busy++
 	}
 	c.mu.Unlock()
 	if async {
-		c.releaseAsync(old)
+		go c.release(old, had)
 	} else {
 		c.release(old, had)
 	}
-	if !start {
+	if ctx == nil {
 		return
 	}
 	if c.cfg.Inline {
-		c.start(gen)
+		c.start(ctx, gen)
 		return
 	}
-	go c.start(gen)
+	go c.start(ctx, gen)
 }
 
-func (c *Controller[S]) start(gen int64) {
-	s, err := c.cfg.Start(context.Background())
+func (c *Controller[S]) start(ctx context.Context, gen int64) {
+	defer c.done()
+	s, err := c.cfg.Start(ctx)
 	c.mu.Lock()
-	c.starting = false
+	c.starting, c.cancelStart = false, nil
 	if err != nil {
 		c.retryAt = c.now().Add(StartRetry)
+		closed := c.closed
 		c.mu.Unlock()
-		if c.cfg.OnError != nil {
+		if !closed && c.cfg.OnError != nil {
 			c.cfg.OnError(err)
 		}
 		c.changed()

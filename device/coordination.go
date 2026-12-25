@@ -13,7 +13,7 @@ import (
 )
 
 // coordState is the Client's coordination run. Each start or stop begins a new
-// generation, and a status from an older generation changes nothing.
+// generation, and a result or status from an older generation changes nothing.
 type coordState struct {
 	gen        int64
 	cancel     context.CancelFunc
@@ -23,6 +23,9 @@ type coordState struct {
 	up         session // the engine whose coordination has succeeded once; its UDP watch has started
 	stopped    bool    // a status in Host.StopOn stopped it; the next SetHost or RefreshHost restarts it
 	retryAfter time.Duration
+	// The latest request of the kind failed. Either mark stops the search's
+	// evidence until a request of its kind succeeds.
+	registerFailed, netmapFailed bool
 }
 
 const (
@@ -50,6 +53,7 @@ func (c *Client) cancelCoordLocked() {
 		c.coord.cancel = nil
 	}
 	c.coord.running, c.coord.ok = false, false
+	c.coord.registerFailed, c.coord.netmapFailed = false, false
 	c.coord.gen++
 }
 
@@ -74,7 +78,7 @@ func (c *Client) startCoordLocked(sess session) {
 		TLSConfig: c.tlsFor(host),
 		Headers:   c.headers,
 		Logger:    c.log,
-		Status:    func(ev coordclient.StatusEvent) { c.onCoordStatus(gen, ev.Op, ev.Code, ev.RetryAfter) },
+		Result:    func(r coordclient.Result) { c.onCoordResult(gen, r) },
 	}
 	c.wg.Go(func() { c.coordLoop(ctx, gen, sess, opts) })
 }
@@ -135,8 +139,28 @@ func (c *Client) ensureCoordination() {
 	c.mu.Unlock()
 }
 
-// onCoordStatus handles a coordination or signaling request answered outside
-// 2xx. gen is the coordination generation whose headers the request carried.
+// onCoordResult handles one finished coordination request of generation gen. It
+// marks the request's kind as failed or working, and applies a status outside
+// 2xx. A request that got no answer has no status to apply.
+func (c *Client) onCoordResult(gen int64, r coordclient.Result) {
+	c.mu.Lock()
+	if !c.closed && gen == c.coord.gen {
+		switch r.Op {
+		case "register":
+			c.coord.registerFailed = r.Err != nil
+		case "netmap":
+			c.coord.netmapFailed = r.Err != nil
+		}
+		if r.Code != 0 && (r.Code < 200 || r.Code > 299) {
+			c.coordStatusLocked(gen, r.Op, r.Code, r.RetryAfter)
+		}
+	}
+	c.settleLocked()
+	c.mu.Unlock()
+}
+
+// onCoordStatus handles a signaling request answered outside 2xx. gen is the
+// coordination generation whose headers the request carried.
 func (c *Client) onCoordStatus(gen int64, op string, code int, retryAfter time.Duration) {
 	c.mu.Lock()
 	c.coordStatusLocked(gen, op, code, retryAfter)
@@ -154,8 +178,9 @@ func (c *Client) coordStatusLocked(gen int64, op string, code int, retryAfter ti
 		return
 	}
 	// A status outside 2xx breaks the search's evidence: coord.ok stays true after
-	// the first netmap even when later requests fail, so the clock restarts at the
-	// next settle.
+	// the first netmap even when later requests fail, so the clock is reset here.
+	// A failed coordination request also keeps it stopped through its mark;
+	// signaling reports no success, so its clock restarts at the next settle.
 	c.search.evidence = time.Time{}
 	switch {
 	case code == 401:
@@ -228,10 +253,13 @@ func (c *Client) watchReadyLocked(sess session) {
 		}
 		now := c.now()
 		wrote := c.state.Note(epoch, policy.UDPBlocked, now)
+		if wrote {
+			c.warm.MarkBlocked(now.Add(policy.UDPBlockedExpiry))
+		}
 		c.settleLocked()
 		c.mu.Unlock()
 		if wrote {
-			c.warm.Block(now.Add(policy.UDPBlockedExpiry))
+			c.warm.Reconcile()
 		}
 	}()
 }

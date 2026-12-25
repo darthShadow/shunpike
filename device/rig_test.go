@@ -18,7 +18,6 @@ import (
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/device/internal/gateway"
-	"github.com/darthShadow/shunpike/device/internal/policy"
 	"github.com/darthShadow/shunpike/device/internal/warm"
 	"github.com/darthShadow/shunpike/engine"
 	"github.com/darthShadow/shunpike/engine/coordclient"
@@ -61,6 +60,8 @@ type fakeSession struct {
 	// answerCoordination closes it: coordination that has not answered yet.
 	coordHold chan struct{}
 	coordOnce sync.Once
+	// onSetPolicy, when set, runs before SetPolicy records its policy.
+	onSetPolicy func()
 }
 
 func (s *fakeSession) CloseIdle() { s.mu.Lock(); s.idle++; s.mu.Unlock() }
@@ -141,6 +142,9 @@ func (s *fakeSession) RoundTripper() http.RoundTripper {
 	return roundTripFunc(func(req *http.Request) (*http.Response, error) { return s.r.upstream(s.id, req) })
 }
 func (s *fakeSession) SetPolicy(p engine.Policy) error {
+	if s.onSetPolicy != nil {
+		s.onSetPolicy()
+	}
 	s.mu.Lock()
 	s.policies = append(s.policies, p)
 	s.mu.Unlock()
@@ -174,10 +178,17 @@ func (s *fakeSession) lastOpts() coordclient.Options {
 	return s.coordOpts[len(s.coordOpts)-1]
 }
 
+// Engine returns the rig's engine, which is nil unless a test gives it one: a
+// direct speed test and the automatic check dial and watch it.
+func (s *fakeSession) Engine() *engine.Engine { return s.r.eng }
+
 // rig is one Client over fake engines, a fake clock and budgets a test expires.
 type rig struct {
 	t *testing.T
 	c *Client
+	// eng is what every fake session's Engine returns. A test sets it before it
+	// starts a session.
+	eng *engine.Engine
 
 	nowNs atomic.Int64
 	// startReady makes every new engine ready with a direct path at once.
@@ -199,13 +210,17 @@ type rig struct {
 	// as the real engine's does. A test sets it before it starts a wait.
 	readyClosed bool
 	// gate, when set, holds every engine start until it closes: a slow start.
-	gate    chan struct{}
-	budgets []context.CancelFunc
-	sleeps  []time.Duration
-	probes  int
-	blocked bool
-	order   []string
-	up      func(id int, req *http.Request) (*http.Response, error)
+	gate chan struct{}
+	// gateDeaf keeps the start held after its context ends, as a start that does
+	// not watch it does; startCtx is the latest start's context.
+	gateDeaf bool
+	startCtx context.Context
+	budgets  []context.CancelFunc
+	sleeps   []time.Duration
+	probes   int
+	blocked  bool
+	order    []string
+	up       func(id int, req *http.Request) (*http.Response, error)
 }
 
 func (r *rig) now() time.Time { return time.Unix(0, r.nowNs.Load()).UTC() }
@@ -221,11 +236,16 @@ func (r *rig) noted() []string {
 func (r *rig) launch(ctx context.Context, a launchArgs) (session, error) {
 	r.mu.Lock()
 	gate := r.gate
+	r.startCtx = ctx
+	cancelled := ctx.Done()
+	if r.gateDeaf {
+		cancelled = nil
+	}
 	r.mu.Unlock()
 	if gate != nil {
 		select {
 		case <-gate:
-		case <-ctx.Done():
+		case <-cancelled:
 		}
 	}
 	r.mu.Lock()
@@ -311,6 +331,12 @@ func resetPlatform() { SetPlatform(Platform{Foreground: true}) }
 
 func newRig(t *testing.T, mod func(*clientOptions)) *rig {
 	t.Helper()
+	return newRigConfig(t, Config{}, mod)
+}
+
+// newRigConfig is newRig for a Client with cfg, which logs nothing.
+func newRigConfig(t *testing.T, cfg Config, mod func(*clientOptions)) *rig {
+	t.Helper()
 	t.Cleanup(resetPlatform)
 	r := &rig{t: t, startReady: true}
 	r.nowNs.Store(rigStart.UnixNano())
@@ -344,7 +370,8 @@ func newRig(t *testing.T, mod func(*clientOptions)) *rig {
 	if mod != nil {
 		mod(&o)
 	}
-	c, err := newClient(Config{Logger: slog.New(slog.DiscardHandler)}, o)
+	cfg.Logger = slog.New(slog.DiscardHandler)
+	c, err := newClient(cfg, o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,10 +404,21 @@ func (r *rig) credential() {
 	}
 }
 
-// ready brings the Client to a running engine, a credential and coordination.
+// speedHost is testHost naming a speed test URL.
+func speedHost() Host {
+	h := testHost()
+	h.SpeedTestURL = "https://host.test/speed"
+	return h
+}
+
+// ready brings the Client to a running engine, a credential and coordination, on
+// an unmetered network and a host with a speed test URL.
 func (r *rig) ready() {
 	r.t.Helper()
-	if err := r.c.SetHost(testHost()); err != nil {
+	p := currentPlatform()
+	p.NetworkCost = NetworkCostUnmetered
+	SetPlatform(p)
+	if err := r.c.SetHost(speedHost()); err != nil {
 		r.t.Fatal(err)
 	}
 	r.c.NoteIntent(IntentCommitted)
@@ -486,16 +524,6 @@ func (r *rig) get(target string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	r.c.gw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, u.RequestURI(), nil))
 	return rec
-}
-
-// reading builds a one-second reading. A sample reads at least
-// policy.SampleMinBytes, as one that counts does.
-func (r *rig) reading(direct bool, kbps int64, proto, source, sample string) Reading {
-	bytes := kbps * 125
-	if source == "sample" {
-		bytes = max(bytes, policy.SampleMinBytes)
-	}
-	return Reading{Direct: direct, Kbps: kbps, Bytes: bytes, Ms: 1000, StartedUnixMs: r.now().UnixMilli(), Lanes: 1, Source: source, Protocol: proto, SampleID: sample}
 }
 
 func waitFor(t *testing.T, cond func() bool) {

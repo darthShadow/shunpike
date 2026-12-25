@@ -38,6 +38,8 @@ type session interface {
 	LocalNetworkDenied() bool
 	// RoundTripper carries upstream requests over the engine.
 	RoundTripper() http.RoundTripper
+	// Engine is the engine itself, which speed tests dial and watch.
+	Engine() *engine.Engine
 	// SetPolicy applies a policy to connections dialed from now on.
 	SetPolicy(p engine.Policy) error
 }
@@ -133,6 +135,8 @@ func (s *liveSession) LocalNetworkDenied() bool { return s.eng.LocalNetworkDenie
 func (s *liveSession) Rebind() { s.eng.Rebind() }
 
 func (s *liveSession) RoundTripper() http.RoundTripper { return s.tr }
+
+func (s *liveSession) Engine() *engine.Engine { return s.eng }
 
 func (s *liveSession) SetPolicy(p engine.Policy) error { return s.tr.SetPolicy(p) }
 

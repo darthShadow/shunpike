@@ -296,40 +296,6 @@ func TestMisdirectedPassesToThePlayerAndAsksForTheRightAction(t *testing.T) {
 	})
 }
 
-// sampled brings a client to a direct route "a" that needs 8000 kbps, whose
-// direct goodput window read 1000 kbps and raised a sample action.
-func sampled(t *testing.T) (*rig, Action) {
-	t.Helper()
-	r := newRig(t, nil)
-	r.ready()
-	r.open("a", 8000)
-	r.window("a", 1000)
-	acts := r.find(ActionSample)
-	if len(acts) != 1 {
-		t.Fatalf("sample actions = %+v", r.c.Status().Actions)
-	}
-	return r, acts[0]
-}
-
-func TestSlowGoodputRaisesOneBoundedSamplePerRoute(t *testing.T) {
-	r := newRig(t, nil)
-	r.ready()
-	r.open("a", 8000)
-	r.window("a", 9000)
-	if len(r.find(ActionSample)) != 0 {
-		t.Fatal("a window that met the need raised a sample")
-	}
-	r.window("a", 1000)
-	r.window("a", 900)
-	acts := r.find(ActionSample)
-	if len(acts) != 1 {
-		t.Fatalf("sample actions = %+v", r.c.Status().Actions)
-	}
-	if a := acts[0]; a.RouteID != "a" || a.SampleID == "" || a.MaxBytes != policy.SampleMaxBytes || a.MaxMs != policy.SampleMaxMs || !a.RequireHTTP11 {
-		t.Fatalf("sample = %+v", a)
-	}
-}
-
 func TestPacedAndUnknownNeedRoutesAreNotJudged(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
@@ -341,105 +307,8 @@ func TestPacedAndUnknownNeedRoutesAreNotJudged(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.window("unknown", 100)
-	if acts := r.c.Status().Actions; len(acts) != 0 {
-		t.Fatalf("actions = %+v", acts)
-	}
-}
-
-func TestSampleFromAnOldEpochIsStale(t *testing.T) {
-	r, s := sampled(t)
-	SetPlatform(Platform{Foreground: true, RouteEpoch: 1})
-	if len(r.find(ActionSample)) != 0 {
-		t.Fatal("the epoch change left the sample action")
-	}
-	err := r.c.RecordReading(r.reading(false, 20000, "h2", "sample", s.SampleID))
-	if !errors.Is(err, ErrStale) {
-		t.Fatalf("err = %v, want ErrStale", err)
-	}
-	if err := r.c.RecordReading(Reading{Kbps: 1, Bytes: 1, Ms: 1, StartedUnixMs: rigStart.UnixMilli() - 1000, Lanes: 1, Source: "manual", Protocol: "h2"}); !errors.Is(err, ErrStale) {
-		t.Fatalf("a reading from before the epoch gave %v, want ErrStale", err)
-	}
-}
-
-func TestH3SampleEndsTheRuleWithoutADemotion(t *testing.T) {
-	r, s := sampled(t)
-	if err := r.c.RecordReading(r.reading(false, 20000, "h3", "sample", s.SampleID)); err != nil {
-		t.Fatal(err)
-	}
-	if acts := r.c.Status().Actions; len(acts) != 0 {
-		t.Fatalf("actions = %+v", acts)
-	}
-	r.window("a", 800)
-	if acts := r.c.Status().Actions; len(acts) != 0 {
-		t.Fatalf("the rule did not end: %+v", acts)
-	}
-	if a := r.c.Advise(context.Background()); !a.Direct {
-		t.Fatalf("advice = %+v", a)
-	}
-}
-
-func TestRegularReadingBeatingDirectByTheMarginDemotes(t *testing.T) {
-	// 1000 kbps direct; the margin is 125 percent: 1250 beats it, 1249 does not.
-	t.Run("beats", func(t *testing.T) {
-		r, s := sampled(t)
-		if err := r.c.RecordReading(r.reading(false, 1250, "h2", "sample", s.SampleID)); err != nil {
-			t.Fatal(err)
-		}
-		acts := r.find(ActionFallback)
-		if len(acts) != 1 || acts[0].Reason != "udp_slow" || !acts[0].RequireHTTP11 || acts[0].RouteID != "a" {
-			t.Fatalf("actions = %+v", r.c.Status().Actions)
-		}
-		if a := r.c.Advise(context.Background()); a.Direct || !a.RequireHTTP11 || a.Reason != "udp_slow" {
-			t.Fatalf("advice = %+v", a)
-		}
-		if cmp := r.c.Comparison(); cmp.Regular == nil || cmp.Regular.Kbps != 1250 {
-			t.Fatalf("comparison = %+v", cmp)
-		}
-	})
-	t.Run("short of the margin", func(t *testing.T) {
-		r, s := sampled(t)
-		if err := r.c.RecordReading(r.reading(false, 1249, "h2", "sample", s.SampleID)); err != nil {
-			t.Fatal(err)
-		}
-		if acts := r.c.Status().Actions; len(acts) != 0 {
-			t.Fatalf("actions = %+v", acts)
-		}
-	})
-}
-
-func TestReadingsAreValidatedAndCompared(t *testing.T) {
-	r := newRig(t, nil)
-	r.ready()
-	bad := []Reading{
-		{Kbps: -1, Bytes: 1, Ms: 1, Lanes: 1, Source: "manual", Protocol: "h2"},
-		{Kbps: 1, Bytes: 1, Ms: 0, Lanes: 1, Source: "manual", Protocol: "h2"},
-		{Kbps: 1, Bytes: 1, Ms: 1, Lanes: 0, Source: "manual", Protocol: "h2"},
-		{Kbps: 1, Bytes: 1, Ms: 1, Lanes: 1, Source: "other", Protocol: "h2"},
-		{Kbps: 1, Bytes: 1, Ms: 1, Lanes: 1, Source: "manual", Protocol: "h4"},
-		{Direct: true, Kbps: 1, Bytes: 1, Ms: 1, Lanes: 1, Source: "sample", Protocol: "h3"},
-	}
-	for i, rd := range bad {
-		if err := r.c.RecordReading(rd); !errors.Is(err, ErrInvalid) {
-			t.Fatalf("reading %d: %v, want ErrInvalid", i, err)
-		}
-	}
-	if cmp := r.c.Comparison(); cmp.Comparable || cmp.Reason != "no_readings" {
-		t.Fatalf("comparison = %+v", cmp)
-	}
-	if err := r.c.RecordReading(r.reading(true, 4000, "h3", "quick", "")); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.c.RecordReading(r.reading(false, 3000, "h2", "quick", "")); err != nil {
-		t.Fatal(err)
-	}
-	r.advance(30 * time.Second)
-	cmp := r.c.Comparison()
-	if !cmp.Comparable || cmp.Direct == nil || cmp.Regular == nil || cmp.Direct.AgeS != 30 || cmp.Regular.Kbps != 3000 {
-		t.Fatalf("comparison = %+v", cmp)
-	}
-	r.advance(policy.ReadingTTL)
-	if cmp := r.c.Comparison(); cmp.Comparable || cmp.Direct != nil {
-		t.Fatalf("stale readings compared: %+v", cmp)
+	if r.low("paced") || r.low("unknown") {
+		t.Fatalf("a slow window was held against a route that is not judged: paced %v, unknown %v", r.low("paced"), r.low("unknown"))
 	}
 }
 
@@ -716,26 +585,14 @@ func TestNetworkChangeRestartsTheSlowRuleOnOpenRoutes(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
 	r.open("a", 8000)
-	SetPlatform(Platform{Foreground: true, RouteEpoch: 1})
+	SetPlatform(Platform{Foreground: true, RouteEpoch: 1, NetworkCost: NetworkCostUnmetered})
 	r.window("a", 1000)
-	if len(r.find(ActionSample)) != 0 {
-		t.Fatalf("the window that spans the change raised %+v", r.c.Status().Actions)
+	if r.low("a") {
+		t.Fatal("the window that spans the change was held against the route")
 	}
 	r.window("a", 1000)
-	acts := r.find(ActionSample)
-	if len(acts) != 1 || acts[0].RouteID != "a" {
-		t.Fatalf("actions = %+v", r.c.Status().Actions)
-	}
-	// The regular reading that beats the new network's window demotes the route,
-	// and the fact it writes reaches the next play's advice.
-	if err := r.c.RecordReading(r.reading(false, 1250, "h2", "sample", acts[0].SampleID)); err != nil {
-		t.Fatal(err)
-	}
-	if fb := r.find(ActionFallback); len(fb) != 1 || fb[0].Reason != "udp_slow" {
-		t.Fatalf("actions = %+v", r.c.Status().Actions)
-	}
-	if a := r.c.Advise(context.Background()); a.Direct || a.Reason != "udp_slow" || !hasFact(r.c.Status(), "udp_slow") {
-		t.Fatalf("advice = %+v, facts = %v; want regular for udp_slow", a, r.c.Status().Facts)
+	if !r.low("a") {
+		t.Fatal("the window after the change was not judged")
 	}
 }
 
@@ -948,16 +805,13 @@ func TestCloseRef(t *testing.T) {
 		r.ready()
 		u := r.open("a", 8000)
 		live := r.liveRef("a")
-		r.window("a", 1000)
-		if len(r.find(ActionSample)) != 1 {
-			t.Fatalf("actions = %+v, want the open's sample", r.c.Status().Actions)
+		r.c.onMisdirected(r.ref("a"))
+		if len(r.find(ActionFallback)) != 1 {
+			t.Fatalf("actions = %+v, want the open's fallback", r.c.Status().Actions)
 		}
 		r.c.FailOpen("a", "plan_needs_extra_resource") // another open's action
 		r.c.CloseRoute(live)
 		r.expectGone(u, "the closed open's token")
-		if len(r.find(ActionSample)) != 0 {
-			t.Fatalf("the closed open's sample stayed: %+v", r.c.Status().Actions)
-		}
 		if acts := r.find(ActionFallback); len(acts) != 1 || acts[0].Reason != "plan_needs_extra_resource" {
 			t.Fatalf("the other open's action = %+v, want it kept", r.c.Status().Actions)
 		}

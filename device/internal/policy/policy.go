@@ -1,11 +1,10 @@
 // Package policy holds the rules that decide which path an app should use: the
-// advice order, the network facts, the slow-UDP comparison and the outcome of a
+// advice order, the network facts, the slow-UDP window and the outcome of a
 // failure. It has no clock, engine or lock of its own: the caller
 // serializes access and supplies the time, so every decision replays exactly.
 package policy
 
 import (
-	"errors"
 	"slices"
 	"time"
 )
@@ -31,18 +30,6 @@ const (
 	ReasonPathNotFound    = "path_not_found"
 )
 
-// ErrEpoch means a reading started before the current route epoch began.
-var ErrEpoch = errors.New("reading spans a route epoch change")
-
-// Reading is a finished throughput measurement.
-type Reading struct {
-	Kbps     int64
-	Lanes    int
-	Protocol string
-	Started  time.Time // when the measurement began
-	Taken    time.Time // when it was recorded; State sets it
-}
-
 // Inputs is everything Decide reads besides the State.
 type Inputs struct {
 	HostAvailable bool
@@ -66,32 +53,28 @@ type Decision struct {
 
 // State is the evidence of one route epoch.
 type State struct {
-	epoch      int64
-	epochSince time.Time
-	facts      map[Fact]time.Time // fact to expiry
-	regular    *Reading
-	direct     *Reading
+	epoch int64
+	facts map[Fact]time.Time // fact to expiry
 	// missUntil is when the path_not_found memo ends; zero when none holds.
 	missUntil time.Time
 }
 
-// New returns a State whose epoch is zero and began at now.
-func New(now time.Time) *State {
-	return &State{epochSince: now, facts: map[Fact]time.Time{}}
+// New returns a State whose epoch is zero.
+func New() *State {
+	return &State{facts: map[Fact]time.Time{}}
 }
 
 // Epoch returns the current route epoch.
 func (s *State) Epoch() int64 { return s.epoch }
 
-// SetEpoch makes e the current route epoch. A change drops every fact, reading
-// and path_not_found memo of the old epoch and reports true.
-func (s *State) SetEpoch(e int64, now time.Time) bool {
+// SetEpoch makes e the current route epoch. A change drops every fact and the
+// path_not_found memo of the old epoch and reports true.
+func (s *State) SetEpoch(e int64) bool {
 	if e == s.epoch {
 		return false
 	}
-	s.epoch, s.epochSince = e, now
+	s.epoch = e
 	s.facts = map[Fact]time.Time{}
-	s.regular, s.direct = nil, nil
 	s.missUntil = time.Time{}
 	return true
 }
@@ -147,71 +130,8 @@ func (s *State) Facts(now time.Time) []Fact {
 	return out
 }
 
-// Record stores r as the latest reading of its class. It refuses a reading
-// that started before the current epoch began.
-func (s *State) Record(direct bool, r Reading, now time.Time) error {
-	if r.Started.Before(s.epochSince) {
-		return ErrEpoch
-	}
-	r.Taken = now
-	if direct {
-		s.direct = &r
-	} else {
-		s.regular = &r
-	}
-	return nil
-}
-
-func fresh(r *Reading, now time.Time) bool {
-	return r != nil && now.Sub(r.Taken) < ReadingTTL
-}
-
-// DropDirect forgets the stored direct reading of this epoch.
-func (s *State) DropDirect() { s.direct = nil }
-
-// Regular returns the latest regular reading of this epoch while it is fresh.
-func (s *State) Regular(now time.Time) *Reading {
-	if fresh(s.regular, now) {
-		r := *s.regular
-		return &r
-	}
-	return nil
-}
-
-// Direct returns the latest direct reading of this epoch while it is fresh.
-func (s *State) Direct(now time.Time) *Reading {
-	if fresh(s.direct, now) {
-		r := *s.direct
-		return &r
-	}
-	return nil
-}
-
-// Comparable reports whether the stored pair can be compared: both fresh, from
-// this epoch, one connection each. When it cannot, reason says why.
-func (s *State) Comparable(now time.Time) (ok bool, reason string) {
-	d, r := s.Direct(now), s.Regular(now)
-	switch {
-	case d == nil && r == nil:
-		return false, "no_readings"
-	case d == nil:
-		return false, "no_direct_reading"
-	case r == nil:
-		return false, "no_regular_reading"
-	case d.Lanes != 1 || r.Lanes != 1:
-		return false, "multiple_connections"
-	}
-	return true, ""
-}
-
-// Beats reports whether a regular reading exceeds a direct one by the margin
-// that justifies leaving the direct path.
-//
-// A regular reading of 0 kbps never beats anything: it is no evidence that
-// regular is faster.
-func Beats(regular, direct Reading) bool {
-	return regular.Kbps > 0 && regular.Kbps*100 >= direct.Kbps*SlowMarginPct
-}
+// Forget drops f, for when what it was observed on is gone.
+func (s *State) Forget(f Fact) { delete(s.facts, f) }
 
 // SlowWindowFor returns the goodput window for a direct path whose lowest round
 // trip is rtt: SlowWindowRTTs round trips, within SlowWindow and MaxSlowWindow.
@@ -291,7 +211,8 @@ const (
 	SiteRead
 	// SiteMisdirected is an upstream 421.
 	SiteMisdirected
-	// SiteSlow is a regular reading that beat the direct one by the margin.
+	// SiteSlow is a direct path that stays below a route's need while the
+	// regular route carries it.
 	SiteSlow
 )
 

@@ -30,21 +30,18 @@ type route struct {
 	oneShot bool
 	// origin, key and pin are the host identity the route was opened for; a host
 	// that no longer matches revokes it.
-	origin      string
-	key         protocol.NodeKey
-	pin         string
-	epoch       int64 // the route epoch it opened on
-	failed      bool  // a failure action was raised for it
-	slowFailed  bool  // the slow-UDP rule raised it: its reads are slow, not stalled
-	sampled     bool  // a sample action was raised for it
-	slowDone    bool  // the slow-UDP rule has ended for it
-	skipWindow  bool  // the next goodput window spans a network change and proves nothing
-	sampleID    string
-	sampleEpoch int64
-	low         *lowWindow    // the last goodput window below the need; nil once a window met it
-	window      time.Duration // the goodput window the gateway meters this route over
-	lastRead    time.Duration // the read total of the newest window seen; an older window is late
-	failedAt    time.Time     // an upstream request failed then and the path has not been seen direct since
+	origin     string
+	key        protocol.NodeKey
+	pin        string
+	epoch      int64         // the route epoch it opened on
+	failed     bool          // a failure action was raised for it
+	slowFailed bool          // the slow-UDP rule raised it: its reads are slow, not stalled
+	slowDone   bool          // the slow-UDP rule has ended for it
+	skipWindow bool          // the next goodput window spans a network change and proves nothing
+	low        *lowWindow    // the last goodput window below the need; nil once a window met it
+	window     time.Duration // the goodput window the gateway meters this route over
+	lastRead   time.Duration // the read total of the newest window seen; an older window is late
+	failedAt   time.Time     // an upstream request failed then and the path has not been seen direct since
 }
 
 // lowWindow is a goodput window that read below the route's need, with the
@@ -172,7 +169,6 @@ func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 	}
 	s.listed = c.reopenListedLocked(r.ID)
 	wait := r.Wait || s.listed
-	held := c.readDirect                 // the Direct reading a probe that finds no path may clear
 	local0, strict0 := c.local, c.strict // the modes the wait began in
 	// A probe is never served on the Local route, so it asks for no credential.
 	if wait && (!s.oneShot || !c.local) {
@@ -226,15 +222,12 @@ func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 		// when the Local route turns on or strict mode changes while they wait: a
 		// wait that began in the mode it is in runs as it always did, and the end it
 		// gets is the one its budget would have given in the new mode, only sooner.
-		ready, ok, expired := c.waitReady(ctx, func() bool {
+		ready, ok := c.waitReady(ctx, func() bool {
 			return c.host.Available && !c.suspended && (!s.oneShot || !c.local) && c.refused == "" &&
 				!s.discarded && !c.state.Has(policy.UDPBlocked, c.now()) && (!s.listed || c.reopenListedLocked(r.ID)) &&
 				((!s.oneShot && !s.listed) || ((!c.local || local0) && c.strict == strict0))
 		})
 		if !ok {
-			if r.Wait && s.oneShot {
-				c.probeMissed(ctx, held, expired)
-			}
 			return nil, refuse()
 		}
 		sess = ready
@@ -277,29 +270,6 @@ func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 	s.gs, s.urls, s.window, s.at = gs, gs.URLs, window, c.now()
 	c.mu.Unlock()
 	return &Staged{c: c, s: s}, nil
-}
-
-// probeMissed clears the stale Direct reading when a probe ends with no path: the
-// wait was not cancelled, the route is not Local, a credential counts, and either
-// the full wait ran out with the engine up (expired) or a udp_blocked fact holds.
-// It clears only held, the reading the probe call began with, so a reading
-// recorded during the wait survives. An epoch change has already cleared the
-// reading, so held is then no longer the stored one.
-func (c *Client) probeMissed(ctx context.Context, held *Reading, expired bool) {
-	if held == nil || ctx.Err() != nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := c.now()
-	if c.closed || c.local || !c.credOKLocked(now) || c.readDirect != held {
-		return
-	}
-	if (!expired || c.warm.State() != "active") && !c.state.Has(policy.UDPBlocked, now) {
-		return
-	}
-	c.readDirect = nil
-	c.state.DropDirect()
 }
 
 // activate makes stage s live.
@@ -481,13 +451,14 @@ func (c *Client) FailOpen(id, reason string) RouteRef {
 	return RouteRef(ref)
 }
 
-// CloseRoute closes the open that ref names. It always satisfies the fallback,
-// stop and sample actions that this open raised, whether the open was a stage that
+// CloseRoute closes the open that ref names. It always satisfies the fallback
+// and stop actions that this open raised, whether the open was a stage that
 // failed, a route that a host change revoked or the live route; serials are unique
-// per open, so no other open's action matches. It revokes the route's token and
-// ends its demand only when ref is the live open, so a close that a retired open
-// raised late cannot reach the open that replaced it. A ref with serial 0 names no
-// open. It never drops an entry of a reopen request: DismissAction does.
+// per open, so no other open's action matches. It revokes the route's token, ends
+// its demand and ends its automatic speed check only when ref is the live open,
+// so a close that a retired open raised late cannot reach the open that replaced it. A
+// ref with serial 0 names no open. It never drops an entry of a reopen request:
+// DismissAction does.
 func (c *Client) CloseRoute(ref RouteRef) {
 	c.mu.Lock()
 	if c.closed {
@@ -548,11 +519,11 @@ func (c *Client) SetRouteHeaders(ref RouteRef, h http.Header, resources []http.H
 	}
 }
 
-// satisfyOpenLocked removes the fallback, stop and sample actions that the open
-// ref raised.
+// satisfyOpenLocked removes the fallback and stop actions that the open ref
+// raised.
 func (c *Client) satisfyOpenLocked(ref RouteRef) {
 	c.dropActionsLocked(func(a Action) bool {
-		return a.RouteID == ref.ID && a.serial == ref.Serial && (a.Kind == ActionFallback || a.Kind == ActionStop || a.Kind == ActionSample)
+		return a.RouteID == ref.ID && a.serial == ref.Serial && (a.Kind == ActionFallback || a.Kind == ActionStop)
 	})
 }
 
@@ -585,20 +556,13 @@ func (c *Client) DismissAction(actionID, routeID string) error {
 		c.dropReopenEntryLocked(routeID)
 	default:
 		c.dropActionsLocked(func(x Action) bool { return x.ID == actionID })
-		if a.Kind == ActionSample {
-			for _, rt := range c.routes {
-				if rt.sampleID == a.SampleID {
-					rt.sampleID = ""
-				}
-			}
-		}
 	}
 	c.settleLocked()
 	return nil
 }
 
 // satisfyRouteLocked removes the pending actions that name route id: its
-// fallback, stop and sample, and its entry in a reopen request. It also takes
+// fallback and stop, and its entry in a reopen request. It also takes
 // the route off the list that a suspension kept for the next reopen request.
 func (c *Client) satisfyRouteLocked(id string) {
 	c.dropReopenEntryLocked(id)
@@ -729,12 +693,15 @@ func (c *Client) onFailed(ref gateway.RouteRef) {
 // meter totals as the window closed.
 //
 // A window below the need is kept as the route's low reading. A window that met
-// the need clears it: the path has recovered, and a later comparison download
-// must not judge it by the old reading.
+// the need clears it and starts the slow-UDP rule again: the path has
+// recovered, and a later check must not judge it by the old reading. Clearing a
+// low reading also ends the route's watcher, so no check that started before the
+// recovery decides for the route. Each window goes to the automatic speed
+// check.
 func (c *Client) onWindow(ref gateway.RouteRef, kbps int64, at gateway.Totals) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	rt, id := c.routeLocked(ref), ref.ID
+	rt := c.routeLocked(ref)
 	if c.closed || rt == nil {
 		return
 	}
@@ -744,45 +711,49 @@ func (c *Client) onWindow(ref gateway.RouteRef, kbps int64, at gateway.Totals) {
 		return
 	}
 	rt.lastRead = at.Read
-	if rt.slowDone || rt.failed || rt.paced || rt.oneShot || rt.need <= 0 || c.strict || c.local {
+	if rt.failed || rt.paced || rt.oneShot || rt.need <= 0 || c.strict || c.local {
 		return
 	}
 	if rt.skipWindow {
 		rt.skipWindow = false
 		return
 	}
-	c.log.Debug("slow window", "route", id, "window", rt.window, "kbps", kbps, "need", rt.need)
-	if kbps >= rt.need {
-		rt.low = nil
-		return
-	}
-	rt.low = &lowWindow{kbps: kbps, at: at}
-	now := c.now()
-	reg := c.state.Regular(now)
+	c.log.Debug("slow window", "route", rt.id, "window", rt.window, "kbps", kbps, "need", rt.need)
 	switch {
-	case reg != nil && reg.Protocol == "h3":
-		rt.slowDone = true
-	case reg != nil && reg.Lanes == 1:
-		rt.slowDone = true
-		if policy.Beats(*reg, policy.Reading{Kbps: kbps}) {
-			c.failLocked(ref, policy.SiteSlow, "")
+	case kbps >= rt.need:
+		if rt.low != nil {
+			c.endWatchLocked(rt.serial)
 		}
-	case !rt.sampled:
-		rt.sampled = true
-		c.nextSample++
-		rt.sampleID, rt.sampleEpoch = "s"+strconv.Itoa(c.nextSample), c.state.Epoch()
-		c.addActionLocked(Action{Kind: ActionSample, RouteID: id, serial: ref.Serial, SampleID: rt.sampleID, MaxBytes: policy.SampleMaxBytes, MaxMs: policy.SampleMaxMs, RequireHTTP11: true})
+		rt.low, rt.slowDone = nil, false
+	case rt.slowDone:
+		return
+	// A window that read nothing is no evidence of the path's rate.
+	case kbps > 0:
+		rt.low = &lowWindow{kbps: kbps, at: at}
 	}
+	c.reportSpeedLocked(rt, kbps)
 	c.settleLocked()
 }
 
-// dropSamplesLocked cancels every pending sample: the epoch changed, and a sample
-// from before it proves nothing.
-func (c *Client) dropSamplesLocked() {
-	c.dropActionsLocked(func(a Action) bool { return a.Kind == ActionSample })
-	for _, rt := range c.routes {
-		rt.sampleID = ""
+// evidenceLocked returns what a check of the regular route is judged against for
+// route rt: the higher of its low window and the goodput of every direct read
+// since that window, once those reads add up to policy.MinSinceRead. It also
+// returns that goodput and the read time behind it, for the log. A check made
+// beside the direct reads understates Direct on a shared bottleneck, so the low
+// window keeps its protection; the maximum can only prevent a demotion. The
+// route must have a low reading.
+func (c *Client) evidenceLocked(rt *route) (evidence, since int64, read time.Duration) {
+	evidence = rt.low.kbps
+	now, ok := c.gw.Totals(rt.ref())
+	if !ok {
+		return evidence, 0, 0
 	}
+	read = now.Read - rt.low.at.Read
+	if read < policy.MinSinceRead {
+		return evidence, 0, read
+	}
+	since = int64(float64(now.Bytes-rt.low.at.Bytes) * 8 / read.Seconds() / 1000)
+	return max(evidence, since), since, read
 }
 
 // tick reads the path, renews credentials and ends expired demand: a one-shot

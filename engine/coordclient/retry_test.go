@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 
 	"tailscale.com/types/key"
 
+	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/engine"
 )
 
@@ -87,23 +89,62 @@ func TestNetmapRetryWaitsAndKeepsVersion(t *testing.T) {
 	}
 }
 
-func TestParseRetryAfter(t *testing.T) {
-	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+// An answer that brings the version the client already has, or none, is followed
+// by a wait, so a service that answers at once is not asked at full speed. One
+// that brings a new version is followed at once by the next request.
+func TestNetmapAnswerWithNothingNewWaits(t *testing.T) {
+	s := time.Second
 	for _, row := range []struct {
-		in   string
-		want time.Duration
+		name     string
+		held     string   // the version of the answer before the first request
+		versions []string // the version of each answer in order
+		want     []string // "ask" for each request and the waits between them
 	}{
-		{"", 0},
-		{"12", 12 * time.Second},
-		{" 5 ", 5 * time.Second},
-		{"-1", 0},
-		{"soon", 0},
-		{now.Add(90 * time.Second).Format(http.TimeFormat), 90 * time.Second},
-		{now.Add(-time.Hour).Format(http.TimeFormat), 0},
+		{"the same version", "0", []string{"a", "a", "a"}, []string{"ask", "ask", s.String(), "ask", s.String()}},
+		{"no version", "0", []string{"", "", ""}, []string{"ask", s.String(), "ask", s.String(), "ask", s.String()}},
+		{"new versions", "0", []string{"a", "b", "b"}, []string{"ask", "ask", "ask", s.String()}},
+		{"no version before the first request", "", []string{"a", "a"}, []string{s.String(), "ask", "ask", s.String()}},
 	} {
-		if got := parseRetryAfter(row.in, now); got != row.want {
-			t.Errorf("parseRetryAfter(%q) = %v, want %v", row.in, got, row.want)
-		}
+		t.Run(row.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var events []string
+			answers := 0
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if answers == len(row.versions) {
+					cancel() // one request more than the row expects
+					return
+				}
+				events = append(events, "ask")
+				_ = json.NewEncoder(w).Encode(protocol.Netmap{Version: row.versions[answers], LeaseSeconds: 90, RefreshSeconds: 30})
+				answers++
+			}))
+			defer srv.Close()
+			pool := x509.NewCertPool()
+			pool.AddCert(srv.Certificate())
+			c, err := newClient(Options{BaseURL: srv.URL, TLSConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}, newIdleEngine(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.sleep = func(ctx context.Context, d time.Duration) bool {
+				mu.Lock()
+				defer mu.Unlock()
+				events = append(events, d.String())
+				if answers == len(row.versions) {
+					cancel()
+				}
+				return ctx.Err() == nil
+			}
+			c.netmapLoop(ctx, row.held)
+			mu.Lock()
+			defer mu.Unlock()
+			if !reflect.DeepEqual(events, row.want) {
+				t.Errorf("events = %v, want %v", events, row.want)
+			}
+		})
 	}
 }
 

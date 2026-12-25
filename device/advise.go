@@ -103,10 +103,8 @@ func (c *Client) waitStrictStart(parent context.Context) {
 // waitReady waits up to the path wait budget for a running engine with direct
 // evidence in both directions. It follows the Client's own generation, so it
 // wakes when the engine starts. It ends at once when holds, which it evaluates
-// under the Client's lock on every status change, turns false. expired is true
-// when the wait failed because its budget ran out, not because parent ended or
-// holds turned false.
-func (c *Client) waitReady(parent context.Context, holds func() bool) (sess session, ok, expired bool) {
+// under the Client's lock on every status change, turns false.
+func (c *Client) waitReady(parent context.Context, holds func() bool) (sess session, ok bool) {
 	return c.waitPath(parent, policy.PathWaitBudget, false, holds)
 }
 
@@ -114,13 +112,11 @@ func (c *Client) waitReady(parent context.Context, holds func() bool) (sess sess
 // from the call. It ends with the budget, with parent, when the Client closes
 // and when holds turns false; an engine that restarts under it does not end it.
 // needTicket says the wait calls Ready only while a credential counts. holds runs
-// under the Client's lock. expired is true when the wait failed with its budget
-// spent while parent was still live.
-func (c *Client) waitPath(parent context.Context, d time.Duration, needTicket bool, holds func() bool) (sess session, ok, expired bool) {
+// under the Client's lock.
+func (c *Client) waitPath(parent context.Context, d time.Duration, needTicket bool, holds func() bool) (session, bool) {
 	ctx, cancel := c.budget(parent, d)
 	defer cancel()
-	sess, ok = c.waitWithin(ctx, needTicket, holds)
-	return sess, ok, !ok && parent.Err() == nil && ctx.Err() != nil
+	return c.waitWithin(ctx, needTicket, holds)
 }
 
 // waitWithin is waitPath's loop, inside the budget's context ctx.

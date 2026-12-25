@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,14 +22,17 @@ import (
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/engine"
+	"github.com/darthShadow/shunpike/engine/internal/quicconn"
+	"github.com/darthShadow/shunpike/engine/internal/retryafter"
 )
 
 const (
 	// registrationTimeout bounds one registration request. Netmap requests use
 	// protocol.NetmapRequestTimeout, which exceeds the server's longest hold.
 	registrationTimeout = 15 * time.Second
-	// retryDelay is the wait after the first failed netmap request. Each further
-	// consecutive failure doubles it, up to maxRetryDelay.
+	// retryDelay is the wait after the first failed netmap request, and after an
+	// answer that brings nothing new. Each further consecutive failure doubles
+	// it, up to maxRetryDelay.
 	retryDelay    = time.Second
 	maxRetryDelay = 30 * time.Second
 	// maxRetryAfter caps the wait a Retry-After header can ask for.
@@ -48,7 +50,9 @@ const (
 // regions, the client gives the engine one region named BaseURL + "/signal"
 // with ID 0.
 //
-// TLSConfig verifies the service; nil selects the platform defaults.
+// TLSConfig verifies the service; nil selects the platform defaults. The
+// client speaks HTTP/1.1 only, so a request that times out closes its
+// connection and the next request dials a new one.
 //
 // Headers supplies every header of every request, and the client sends no
 // other header of its own: it sends no User-Agent and asks for no compression,
@@ -63,38 +67,50 @@ const (
 //
 // Logger receives warnings about failed requests; nil discards them.
 //
-// Status, when set, receives every answered request whose HTTP status lies
-// outside 2xx, before the client expires the engine's peers or backs off. The
-// register and netmap workers run side by side, so Status can be called from
-// two goroutines at once, and it must return promptly. A nil Status changes
-// nothing.
+// Result, when set, receives every finished registration and netmap request,
+// once each, before the client backs off; those of the first attempt arrive
+// before Run returns. For a status outside 2xx it runs before the client expires
+// the engine's peers. A dropped request is not reported: one that ctx ended, one
+// that a 401 or 403 cut short, and one sent again because the engine left its
+// network. The register and netmap workers run side by side, so Result can be
+// called from two goroutines at once, and it must return promptly. A nil Result
+// changes nothing.
 type Options struct {
 	BaseURL     string
 	TLSConfig   *tls.Config
 	Headers     func(context.Context) (http.Header, error)
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	Logger      *slog.Logger
-	Status      func(StatusEvent)
+	Result      func(Result)
 }
 
-// StatusEvent reports one coordination request answered with a status
-// outside 2xx.
-type StatusEvent struct {
+// Result reports one finished coordination request.
+type Result struct {
 	Op         string        // "register" or "netmap"
-	Code       int           // the HTTP status
+	Code       int           // the HTTP status; zero when no response arrived
+	Err        error         // nil when the request succeeded and its answer was applied
 	RetryAfter time.Duration // the service's Retry-After; zero when absent
 }
 
 type client struct {
-	o       Options
-	base    string
-	http    *http.Client
+	o    Options
+	base string
+	// mu guards http and network.
+	mu      sync.Mutex
+	http    *http.Client    // its connections were opened while network was live
+	network context.Context // ends when the engine leaves those connections
 	engine  *engine.Engine
 	log     *slog.Logger
 	refresh atomic.Int64 // nanoseconds; the latest netmap's refresh_seconds
 	regions []protocol.Region
 	// sleep waits d or until ctx ends, and reports whether the full wait passed.
 	sleep func(ctx context.Context, d time.Duration) bool
+
+	// refusalMu guards refusal and refuse, and is held while a netmap is applied
+	// and while a refusal removes the peers, so neither lands inside the other.
+	refusalMu sync.Mutex
+	refusal   context.Context // ends at the next 401 or 403
+	refuse    context.CancelFunc
 }
 
 // statusError is a request answered with an unacceptable HTTP status.
@@ -106,22 +122,6 @@ type statusError struct {
 }
 
 func (e *statusError) Error() string { return fmt.Sprintf("%s: HTTP %d", e.op, e.code) }
-
-// parseRetryAfter reads a Retry-After value in seconds or as an HTTP date. It
-// returns zero for an absent, malformed or past value.
-func parseRetryAfter(v string, now time.Time) time.Duration {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return 0
-	}
-	if secs, err := strconv.ParseUint(v, 10, 32); err == nil {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(v); err == nil && t.After(now) {
-		return t.Sub(now)
-	}
-	return 0
-}
 
 // sleepFor waits d or until ctx ends, and reports whether the full wait passed.
 func sleepFor(ctx context.Context, d time.Duration) bool {
@@ -149,19 +149,26 @@ func retryWait(failures int, retryAfter time.Duration) time.Duration {
 // it, and returns. It then keeps running until ctx ends: it registers again
 // whenever the engine's registration changes and every refresh_seconds that the
 // latest netmap announces, and it long-polls the netmap, applying each one to
-// the engine. A netmap's hosts become the engine's peers with a lease that ends
+// the engine. After an answer that brings the version it already has, or none,
+// it waits one second before it asks again. A netmap's hosts, without the
+// engine's own node key, become the engine's peers with a lease that ends
 // lease_seconds after the request started, and its regions, or the default
 // region, become the engine's signaling regions.
 //
 // Run fails, without starting workers, when BaseURL is not an acceptable HTTPS
 // URL, when the engine is closed, or when the first registration or netmap
-// fails. A 401 or 403 answer to any request expires the engine's peers at once.
+// fails. A 401 or 403 answer to any request expires the engine's peers at once,
+// and a netmap request that began before it is dropped: no answer older than a
+// refusal brings peers back.
 // After a failed background netmap request the client waits before it asks again:
 // one second, doubling with each consecutive failure up to thirty seconds, and
 // never less than the service's Retry-After (capped at one minute). After a 429
 // answer it keeps the netmap version, so the next request can hold instead of
 // returning at once. A failed registration is tried again on the next change or
-// refresh.
+// refresh. When the engine rebinds its sockets (Engine.Rebind), or a network
+// change makes it replace its connections (see Engine.NetworkChanged), a request
+// in flight is dropped and sent again, and no connection opened before is used
+// again.
 func Run(ctx context.Context, o Options, e *engine.Engine) error {
 	c, err := newClient(o, e)
 	if err != nil {
@@ -172,12 +179,12 @@ func Run(ctx context.Context, o Options, e *engine.Engine) error {
 		return fmt.Errorf("read registration: %w", err)
 	}
 	if err := c.register(ctx, reg); err != nil {
-		c.http.CloseIdleConnections()
+		c.closeIdle()
 		return err
 	}
 	version, err := c.netmap(ctx, "")
 	if err != nil {
-		c.http.CloseIdleConnections()
+		c.closeIdle()
 		return err
 	}
 	var workers sync.WaitGroup
@@ -185,7 +192,7 @@ func Run(ctx context.Context, o Options, e *engine.Engine) error {
 	workers.Go(func() { c.netmapLoop(ctx, version) })
 	go func() {
 		workers.Wait()
-		c.http.CloseIdleConnections()
+		c.closeIdle()
 	}()
 	return nil
 }
@@ -198,24 +205,97 @@ func newClient(o Options, e *engine.Engine) (*client, error) {
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, errors.New("coordclient: BaseURL must be an HTTPS URL without user information, query or fragment")
 	}
-	transport := &http.Transport{DisableCompression: true, DialContext: o.DialContext}
-	if o.TLSConfig != nil {
-		transport.TLSClientConfig = o.TLSConfig.Clone()
-	}
 	log := o.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	refusal, refuse := context.WithCancel(context.Background())
 	return &client{
-		o:    o,
-		base: strings.TrimRight(o.BaseURL, "/"),
-		// No cookie jar, no proxy and no redirects: a redirect would carry the
-		// credential headers to another place.
-		http:   &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		engine: e,
-		log:    log,
-		sleep:  sleepFor,
+		refusal: refusal,
+		refuse:  refuse,
+		o:       o,
+		base:    strings.TrimRight(o.BaseURL, "/"),
+		http:    newHTTPClient(o),
+		network: quicconn.Network(e),
+		engine:  e,
+		log:     log,
+		sleep:   sleepFor,
 	}, nil
+}
+
+// newHTTPClient returns a client with its own connection pool. It has no cookie
+// jar, no proxy and follows no redirects: a redirect would carry the credential
+// headers to another place. An idle connection closes after a while, so a pool
+// that was replaced keeps none for good.
+//
+// It speaks HTTP/1.1 only. A request that times out then closes its connection,
+// where HTTP/2 would keep a connection that died in silence for the next one.
+func newHTTPClient(o Options) *http.Client {
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	// The idle timeout is the one of net/http's default transport.
+	transport := &http.Transport{DisableCompression: true, DialContext: o.DialContext, IdleConnTimeout: 90 * time.Second, Protocols: &protocols}
+	if o.TLSConfig != nil {
+		transport.TLSClientConfig = o.TLSConfig.Clone()
+		// A configuration that offers h2 must not negotiate what the transport
+		// does not speak.
+		transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// current returns the HTTP client for the network the engine is on and a context
+// that ends when the engine leaves it. The pool is then replaced: a connection
+// opened before may be dead with nothing to say so.
+func (c *client) current() (*http.Client, context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.network.Err() != nil {
+		c.http.CloseIdleConnections()
+		c.http, c.network = newHTTPClient(c.o), quicconn.Network(c.engine)
+	}
+	return c.http, c.network
+}
+
+func (c *client) closeIdle() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.http.CloseIdleConnections()
+}
+
+// exchange runs send, which sends one request and reads its answer, within
+// timeout. The engine leaving the network ends it, and send runs again over a new
+// connection, unless the service had answered with a refusal. The finished
+// request, of kind op, goes to the Result hook; a canceled one was dropped, not
+// finished.
+func (c *client) exchange(ctx context.Context, op string, timeout time.Duration, send func(context.Context, *http.Client, *Result) error) error {
+	for {
+		hc, network := c.current()
+		attempt, cancel := context.WithTimeout(ctx, timeout)
+		stop := context.AfterFunc(network, cancel)
+		result := Result{Op: op}
+		err := send(attempt, hc, &result)
+		stop()
+		cancel()
+		var refused *statusError
+		if errors.As(err, &refused) {
+			return err // check reported it
+		}
+		if err == nil || network.Err() == nil || ctx.Err() != nil {
+			if err == nil || ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				c.report(result, err)
+			}
+			return err
+		}
+	}
+}
+
+// report gives the Result hook a finished request and its error.
+func (c *client) report(r Result, err error) {
+	if c.o.Result != nil {
+		r.Err = err
+		c.o.Result(r)
+	}
 }
 
 // newRequest builds a request carrying the headers function's headers only.
@@ -240,21 +320,38 @@ func (c *client) newRequest(ctx context.Context, method, target string, body io.
 	return req, nil
 }
 
-// check reports a status outside 2xx to the Status hook, expires the engine's
-// peers on 401 and 403, and reports any status that ok refuses as a
-// *statusError. op names the request in errors; event is its StatusEvent.Op.
-func (c *client) check(op, event string, res *http.Response, ok func(int) bool) error {
-	retryAfter := parseRetryAfter(res.Header.Get("Retry-After"), time.Now())
-	if c.o.Status != nil && (res.StatusCode < 200 || res.StatusCode > 299) {
-		c.o.Status(StatusEvent{Op: event, Code: res.StatusCode, RetryAfter: retryAfter})
+// untilRefusal returns a context that ends at the next 401 or 403.
+func (c *client) untilRefusal() context.Context {
+	c.refusalMu.Lock()
+	defer c.refusalMu.Unlock()
+	return c.refusal
+}
+
+// expire ends the netmap requests that began before now and removes the
+// engine's peers.
+func (c *client) expire() {
+	c.refusalMu.Lock()
+	defer c.refusalMu.Unlock()
+	c.refuse()
+	c.refusal, c.refuse = context.WithCancel(context.Background())
+	c.engine.Expire()
+}
+
+// check records the answer's status and Retry-After in r, and returns a
+// *statusError for a status that ok refuses. Such a request is finished, so check
+// reports it, before it expires the engine's peers on 401 and 403. op names the
+// request in errors.
+func (c *client) check(op string, r *Result, res *http.Response, ok func(int) bool) error {
+	r.Code, r.RetryAfter = res.StatusCode, retryafter.Parse(res.Header.Get("Retry-After"), time.Now())
+	var err error
+	if !ok(res.StatusCode) {
+		err = &statusError{op: op, code: res.StatusCode, retryAfter: r.RetryAfter}
+		c.report(*r, err)
 	}
 	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
-		c.engine.Expire()
+		c.expire()
 	}
-	if !ok(res.StatusCode) {
-		return &statusError{op: op, code: res.StatusCode, retryAfter: retryAfter}
-	}
-	return nil
+	return err
 }
 
 func (c *client) register(ctx context.Context, reg protocol.Registration) error {
@@ -262,59 +359,74 @@ func (c *client) register(ctx context.Context, reg protocol.Registration) error 
 	if err != nil {
 		return fmt.Errorf("registration: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, registrationTimeout)
-	defer cancel()
-	req, err := c.newRequest(ctx, http.MethodPost, c.base+"/registration", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("registration: %w", err)
-	}
-	res, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("registration: %w", err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, drainLimit))
-	return c.check("registration", "register", res, func(code int) bool { return code >= 200 && code < 300 })
+	return c.exchange(ctx, "register", registrationTimeout, func(ctx context.Context, hc *http.Client, r *Result) error {
+		req, err := c.newRequest(ctx, http.MethodPost, c.base+"/registration", bytes.NewReader(body))
+		if err != nil {
+			return fmt.Errorf("registration: %w", err)
+		}
+		res, err := hc.Do(req)
+		if err != nil {
+			return fmt.Errorf("registration: %w", err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, drainLimit))
+		return c.check("registration", r, res, func(code int) bool { return code >= 200 && code < 300 })
+	})
 }
 
 // netmap requests the netmap, holding until it differs from version when
-// version is not empty, applies it to the engine and returns its version.
+// version is not empty, applies it to the engine and returns its version. When
+// exchange sends the request again, it asks for the current netmap at once.
 func (c *client) netmap(ctx context.Context, version string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, protocol.NetmapRequestTimeout)
-	defer cancel()
-	start := time.Now()
-	target := c.base + "/netmap"
-	if version != "" {
-		target += "?version=" + url.QueryEscape(version)
-	}
-	req, err := c.newRequest(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return "", fmt.Errorf("netmap: %w", err)
-	}
-	res, err := c.http.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("netmap: %w", err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	if err := c.check("netmap", "netmap", res, func(code int) bool { return code == http.StatusOK }); err != nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, drainLimit))
-		return "", err
-	}
-	nm, err := protocol.DecodeNetmap(res.Body)
-	if err != nil {
-		return "", fmt.Errorf("netmap: %w", err)
-	}
-	if err := c.apply(nm, start); err != nil {
-		return "", err
-	}
-	c.refresh.Store(int64(time.Duration(nm.RefreshSeconds) * time.Second))
-	return nm.Version, nil
+	var applied string
+	err := c.exchange(ctx, "netmap", protocol.NetmapRequestTimeout, func(ctx context.Context, hc *http.Client, r *Result) error {
+		start := time.Now()
+		refusal := c.untilRefusal()
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(refusal, cancel)()
+		target := c.base + "/netmap"
+		if version != "" {
+			target += "?version=" + url.QueryEscape(version)
+		}
+		version = ""
+		req, err := c.newRequest(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			return fmt.Errorf("netmap: %w", err)
+		}
+		res, err := hc.Do(req)
+		if err != nil {
+			return fmt.Errorf("netmap: %w", err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		if err := c.check("netmap", r, res, func(code int) bool { return code == http.StatusOK }); err != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, drainLimit))
+			return err
+		}
+		nm, err := protocol.DecodeNetmap(res.Body)
+		if err != nil {
+			return fmt.Errorf("netmap: %w", err)
+		}
+		if err := c.apply(refusal, nm, start); err != nil {
+			return err
+		}
+		c.refresh.Store(int64(time.Duration(nm.RefreshSeconds) * time.Second))
+		applied = nm.Version
+		return nil
+	})
+	return applied, err
 }
 
-// apply gives the engine the netmap's regions and hosts. The lease runs from
-// start, the moment the request began, so response latency cannot extend it.
-// Regions are set only when they change, since a new region set reconnects.
-func (c *client) apply(nm protocol.Netmap, start time.Time) error {
+// apply gives the engine the netmap's regions and hosts, unless refusal, taken
+// when the request began, has ended. The lease runs from start, the moment the
+// request began, so response latency cannot extend it. Regions are set only
+// when they change, since a new region set reconnects.
+func (c *client) apply(refusal context.Context, nm protocol.Netmap, start time.Time) error {
+	c.refusalMu.Lock()
+	defer c.refusalMu.Unlock()
+	if refusal.Err() != nil {
+		return fmt.Errorf("netmap: answers a request older than a refusal: %w", refusal.Err())
+	}
 	regions := nm.Regions
 	if len(regions) == 0 {
 		regions = []protocol.Region{{ID: 0, Code: "default", URL: c.base + "/signal"}}
@@ -327,7 +439,12 @@ func (c *client) apply(nm protocol.Netmap, start time.Time) error {
 	}
 	expires := start.Add(time.Duration(nm.LeaseSeconds) * time.Second)
 	peers := make([]engine.Peer, 0, len(nm.Hosts))
+	self := c.engine.PublicKey()
 	for _, h := range nm.Hosts {
+		// The engine refuses itself as a peer, and with it the whole set.
+		if h.NodeKey == self {
+			continue
+		}
 		peers = append(peers, engine.Peer{NodeKey: h.NodeKey, DiscoKey: h.DiscoKey, Endpoints: h.Endpoints, HomeRegion: h.HomeRegion, Expires: expires, Confirmation: h.Confirmation})
 	}
 	if err := c.engine.SetPeers(peers); err != nil {
@@ -377,17 +494,26 @@ func sameRegistration(a, b protocol.Registration) bool {
 	return a.NodeKey == b.NodeKey && a.DiscoKey == b.DiscoKey && slices.Equal(a.Endpoints, b.Endpoints) && slices.Equal(a.Confirmations, b.Confirmations)
 }
 
-// netmapLoop long-polls the netmap. After a failure it waits retryWait. After
+// netmapLoop long-polls the netmap, starting from the version of the answer
+// before it. After an answer that brings nothing new, that first one included
+// when it had no version, it waits retryDelay, so a service that answers at once
+// is not asked at full speed. After a failure it waits retryWait. After
 // a 429 answer it keeps the version, so the next request holds until the view
 // changes. After any other failure it forgets the version, so the next request
 // returns the current netmap at once.
 func (c *client) netmapLoop(ctx context.Context, version string) {
+	if version == "" && !c.sleep(ctx, retryDelay) {
+		return
+	}
 	failures := 0
 	for ctx.Err() == nil {
 		v, err := c.netmap(ctx, version)
 		if err == nil {
-			version = v
-			failures = 0
+			idle := v == "" || v == version
+			version, failures = v, 0
+			if idle && !c.sleep(ctx, retryDelay) {
+				return
+			}
 			continue
 		}
 		if ctx.Err() != nil {

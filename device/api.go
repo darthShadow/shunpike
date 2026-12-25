@@ -11,6 +11,20 @@ import (
 type Config struct {
 	NodeKey []byte       // 32-byte node private key; empty makes a new one
 	Logger  *slog.Logger // nil discards
+	// RegularTransport carries the speed tests on the regular route. nil uses
+	// the Client's own HTTP/1.1 transport, which verifies the server as
+	// coordination does, uses no proxy and, for a test that may not use paid
+	// data, keeps its sockets on the unmetered network: through the
+	// SetSocketBinder binder on Android, and on Apple systems by binding them to
+	// Platform.DefaultRouteInterface. A transport the app supplies is not bound:
+	// the app then answers for which network it uses. New refuses one with
+	// DialTLSContext or DialTLS set.
+	RegularTransport *http.Transport
+	// RegularAuth adds the app's headers or cookies to each request of a speed
+	// test on the regular route, which goes to Host.SpeedTestURL. It is not
+	// called for the direct route. If it fails, that request is not sent. It
+	// must return when the request's context ends. nil adds nothing.
+	RegularAuth func(*http.Request) error
 }
 
 // Host says how to reach the app's server directly. A zero Host, or
@@ -24,8 +38,13 @@ type Host struct {
 	STUNServers      []string
 	ACKDecimation    *bool // nil keeps the default
 	ReceiveWindowMiB int   // 0 keeps the default
-	Quiet            bool  // the host follows quiet devices
 	StopOn           []int // coordination statuses that stop coordination until the next SetHost or RefreshHost and raise ActionRefused
+	// SpeedTestURL is the https URL under Origin where the host mounts
+	// speedtest.NewHandler. Direct tests use its path on the direct connection.
+	// Empty refuses every test with speedtest.ErrUnsupported.
+	// SetHost and RefreshHost refuse one whose hostname and port are not written
+	// exactly as Origin's.
+	SpeedTestURL string
 }
 
 // Advice is the answer to Advise.
@@ -40,12 +59,16 @@ type Advice struct {
 }
 
 // Route is one request the app wants carried over the direct path, or, with
-// Regular, one it plays on its own stack.
+// Regular, one it carries on its own stack.
 type Route struct {
-	ID       string // the app's name for it; actions carry it
-	NeedKbps int64  // the media's bitrate; 0 when unknown. The slow-UDP rule compares a goodput window against it; a route with 0, a paced route or one with a one-shot resource (a probe) is not compared
-	Paced    bool   // the host paces delivery; the slow-UDP rule skips it
-	// Regular: the app plays this route on its own stack. Activating its stage
+	ID string // the app's name for it; actions carry it
+	// NeedKbps is the required throughput in kbps; 0 when unknown or unset. The
+	// slow-UDP rule compares a goodput window against it; a route with 0, a paced
+	// route or one with a one-shot resource (a probe) is not compared. The
+	// automatic speed check (SetSpeedWatch) tests no need below 100.
+	NeedKbps int64
+	Paced    bool // the host paces delivery; the slow-UDP rule skips it
+	// Regular: the app carries this route on its own stack. Activating its stage
 	// records the route, serves nothing, returns no URL and holds no demand; it
 	// ends a committed intent's demand, so the warm controller's "regular plan
 	// commits" row applies.
@@ -74,17 +97,4 @@ type Resource struct {
 	OneShot  bool      // one GET, revoked when it ends or 10 s after Activate
 	// Headers are sent on this resource's requests; a name here wins over Route.Headers.
 	Headers http.Header
-}
-
-// Reading is one finished throughput measurement.
-type Reading struct {
-	Direct        bool
-	Kbps, Bytes   int64
-	Ms            int64
-	StartedUnixMs int64
-	Lanes         int
-	Source        string // manual, quick, sample
-	Protocol      string // h1, h2, h3
-	LowerBound    bool
-	SampleID      string
 }

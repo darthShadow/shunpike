@@ -13,19 +13,20 @@ var trust struct {
 }
 
 // SetTrustVerifier installs the process-wide trust verifier. On Android it
-// decides every coordination and signaling handshake: the platform's trust
-// manager checks the chain for host, the hostname of the URL being dialed,
-// and with no verifier installed the handshake fails. It is not used on other
-// platforms, and never for media, which is pinned.
+// decides every handshake of coordination, signaling and a regular speed test
+// on the Client's own transport: the platform's trust manager checks the chain
+// for host, the hostname of the URL being dialed, and with no verifier installed
+// the handshake fails. It is not used on other platforms, and never on the
+// direct path, which is pinned with Host.TLSPin.
 func SetTrustVerifier(verify func(host string, chainDER []byte) error) {
 	trust.mu.Lock()
 	trust.verify = verify
 	trust.mu.Unlock()
 }
 
-// usesVerifier reports whether coordination and signaling are verified by the
-// installed verifier. It is true on Android only; tests replace it to run the
-// Android path on any platform.
+// usesVerifier reports whether the Client's own HTTPS connections are verified
+// by the installed verifier. It is true on Android only; tests replace it to run
+// the Android path on any platform.
 var usesVerifier = func() bool { return runtime.GOOS == "android" }
 
 // verifiedTLS returns a TLS configuration whose every handshake, a resumed one
@@ -62,9 +63,9 @@ func verifiedTLS(host string) *tls.Config {
 	}
 }
 
-// tlsFor returns the TLS configuration for a coordination or signaling
-// connection to host: the verifier's on Android, else the base configuration a
-// test installed, else nil for the platform's defaults.
+// tlsFor returns the TLS configuration for a coordination, signaling or regular
+// speed test connection to host: the verifier's on Android, else the base
+// configuration a test installed, else nil for the platform's defaults.
 func (c *Client) tlsFor(host string) *tls.Config {
 	if usesVerifier() {
 		return verifiedTLS(host)

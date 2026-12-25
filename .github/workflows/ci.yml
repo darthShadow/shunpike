@@ -40,7 +40,16 @@ jobs:
       - run: go test -race ./...
       - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
       - run: bash scripts/check-ci.sh
+      - run: bash scripts/check-names.sh
       - run: go run scripts/checkapi.go
+      - name: Examples module
+        working-directory: shunpike/examples
+        # -count=1: the end-to-end test builds and runs the example programs,
+        # which Go's test cache does not see, so a cached pass can hide a change
+        # in them.
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
 
   # The direct-path publication model: TLC checks formal/path_publication, and the
   # script first refuses a model whose covered code changed since its recorded fingerprint.
@@ -81,3 +90,14 @@ jobs:
           go-version-file: shunpike/go.mod
           cache-dependency-path: shunpike/go.sum
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  apple-glue:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: shunpike
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: shunpike
+      - run: swift build --product ShunpikeDevice

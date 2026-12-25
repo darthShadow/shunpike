@@ -1,10 +1,8 @@
 package device
 
 import (
-	"context"
-	"errors"
-	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/darthShadow/shunpike/device/internal/gateway"
@@ -14,7 +12,8 @@ import (
 // These tests drive the slow-UDP rule with reads that go through the route's
 // gateway meter, so the totals each window and each judgment sees are the
 // meter's own. Routes need 8000 kbps. stream(u, kbps, d) reads at kbps for d of
-// read time; at 1000 kbps a 3 s window closes with a low reading.
+// read time; at 1000 kbps a 1.5 s window closes with a low reading, and two of
+// them start a check of the regular route.
 
 // ref returns the gateway name of the open route id.
 func (r *rig) ref(id string) gateway.RouteRef {
@@ -40,217 +39,97 @@ func (r *rig) routeWindow(id string) time.Duration {
 	return rt.window
 }
 
-// openLow opens route "a" and reads one low window on it, which raises its
-// sample action.
-func openLow(t *testing.T) (r *rig, u string, sample Action) {
-	t.Helper()
-	r = newRig(t, nil)
-	r.ready()
-	u = r.open("a", 8000)
-	r.stream(u, 1000, 3*time.Second)
-	acts := r.find(ActionSample)
-	if len(acts) != 1 {
-		t.Fatalf("sample actions after a low window = %+v", r.c.Status().Actions)
-	}
-	return r, u, acts[0]
-}
-
-func (r *rig) regularReading(kbps int64, sample Action) {
+// low reports whether the open route id holds a low window.
+func (r *rig) low(id string) bool {
 	r.t.Helper()
-	if err := r.c.RecordReading(r.reading(false, kbps, "h2", "sample", sample.SampleID)); err != nil {
-		r.t.Fatal(err)
+	r.c.mu.Lock()
+	defer r.c.mu.Unlock()
+	rt := r.c.routes[id]
+	if rt == nil {
+		r.t.Fatalf("route %s is not open", id)
 	}
-}
-
-// A window that met the need clears the low reading, so a sample that comes back
-// after it has nothing to judge: the route stays direct and its rule ends.
-func TestRecoveredRouteIsNotDemotedByItsOldLowWindow(t *testing.T) {
-	r, s := sampled(t)
-	r.window("a", 9000)
-	r.regularReading(20000, s)
-	if fb := r.find(ActionFallback); len(fb) != 0 {
-		t.Fatalf("a recovered route fell back: %+v", fb)
-	}
-	// The rule ended: a later low window meets the cached sample and is not judged.
-	r.window("a", 800)
-	if fb := r.find(ActionFallback); len(fb) != 0 || hasFact(r.c.Status(), "udp_slow") {
-		t.Fatalf("the rule did not end: %+v, facts %v", r.c.Status().Actions, r.c.Status().Facts)
-	}
+	return rt.low != nil
 }
 
 // Direct reads after the low window count as evidence once they add up to
-// MinSinceRead, whether the sample arrives before the next window closes or after.
-func TestRecoveryReadsSinceTheLowWindowStopTheDemotion(t *testing.T) {
+// MinSinceRead, and a window that meets the need clears the low reading, so a
+// check that answers after either leaves the route direct. So does a check that
+// started before such a window, when the route has slowed down again since.
+func TestReadsDuringTheCheckAreEvidence(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		d    time.Duration // read time at twice the need after the low window
+		name    string
+		kbps    int64
+		d       time.Duration // read time at kbps while the check runs
+		slow    time.Duration // read time at 1000 kbps after that
+		demoted bool
 	}{
-		{"sample before the next window", 2 * time.Second},
-		{"sample after a healthy window", 5 * time.Second}, // the window closes at 3 s
+		{"recovery reads inside one window", 16000, 1200 * time.Millisecond, 0, false},
+		{"healthy windows", 16000, 5 * time.Second, 0, false},
+		{"reads still under the need", 4000, 1200 * time.Millisecond, 0, true},
+		{"reads too short to count", 16000, 500 * time.Millisecond, 0, true},
+		{"one low window after a healthy one", 16000, 1500 * time.Millisecond, 1500 * time.Millisecond, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, u, s := openLow(t)
-			r.stream(u, 16000, tc.d)
-			r.regularReading(20000, s)
-			if fb := r.find(ActionFallback); len(fb) != 0 {
-				t.Fatalf("a path that read at twice the need fell back: %+v", fb)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				r, s := newWatchRig(t)
+				r.c.SetSpeedWatch(true, false)
+				u := r.open("a", 8000)
+				release := s.hold(t, 0)
+				r.slow(u)
+				s.awaitHeld(t)
+				r.stream(u, tc.kbps, tc.d)
+				if tc.slow > 0 {
+					r.stream(u, 1000, tc.slow)
+				}
+				release()
+				settle(3 * time.Second)
+				if got := r.demoted(); got != tc.demoted {
+					t.Fatalf("demoted = %v, want %v: %+v", got, tc.demoted, r.c.Status().Actions)
+				}
+			})
 		})
-	}
-}
-
-// The reads since the low window do not excuse a path that stays slow: the
-// evidence stays below the need and a regular reading that beats it demotes.
-func TestSlowReadsSinceTheLowWindowStillDemote(t *testing.T) {
-	r, u, s := openLow(t)
-	r.stream(u, 4000, 2*time.Second) // half the need
-	r.regularReading(20000, s)
-	fb := r.find(ActionFallback)
-	if len(fb) != 1 || fb[0].Reason != "udp_slow" || fb[0].RouteID != "a" {
-		t.Fatalf("actions = %+v", r.c.Status().Actions)
-	}
-}
-
-// Fewer than MinSinceRead of direct reads say little about the path, so the low
-// window alone is the evidence.
-func TestShortRecoveryReadsAreNotEvidence(t *testing.T) {
-	r, u, s := openLow(t)
-	r.stream(u, 16000, 500*time.Millisecond)
-	r.regularReading(20000, s)
-	if fb := r.find(ActionFallback); len(fb) != 1 || fb[0].Reason != "udp_slow" {
-		t.Fatalf("actions = %+v", r.c.Status().Actions)
 	}
 }
 
 // A hook runs on its request goroutine, so a low window can arrive after the
 // healthy window that followed it. It reads totals from before that window and
-// is dropped: it raises no sample and judges nothing.
+// is dropped.
 func TestWindowThatArrivesLateIsDropped(t *testing.T) {
-	r := newRig(t, nil)
-	r.ready()
-	r.open("a", 8000)
-	ref := r.ref("a")
-	r.c.onWindow(ref, 9000, gateway.Totals{Read: 6 * time.Second})
-	r.c.onWindow(ref, 1000, gateway.Totals{Read: 3 * time.Second})
-	if acts := r.c.Status().Actions; len(acts) != 0 {
-		t.Fatalf("a window older than the last raised %+v", acts)
-	}
-}
-
-// A window of 0 kbps is not judged when its sample returns, and the rule stays
-// armed: the next window of 0 kbps meets the cached sample and demotes.
-func TestZeroKbpsWindowDemotesOnTheNextWindowNotOnItsSample(t *testing.T) {
-	r := newRig(t, nil)
-	r.ready()
-	r.open("a", 8000)
-	r.window("a", 0)
-	acts := r.find(ActionSample)
-	if len(acts) != 1 {
-		t.Fatalf("sample actions = %+v", r.c.Status().Actions)
-	}
-	r.regularReading(20000, acts[0])
-	if fb := r.find(ActionFallback); len(fb) != 0 {
-		t.Fatalf("the sample judged a 0 kbps window: %+v", fb)
-	}
-	r.window("a", 0)
-	if fb := r.find(ActionFallback); len(fb) != 1 || fb[0].Reason != "udp_slow" {
-		t.Fatalf("actions = %+v", r.c.Status().Actions)
-	}
-}
-
-// A sample the app cannot take is retired with no reading: the comparison and the
-// advice stay as they were, the route never asks for another sample, and the
-// sample's ID is stale from then on.
-func TestFailSampleRetiresTheSampleAndTheRouteNeverAsksAgain(t *testing.T) {
-	r, s := sampled(t)
-	cmp, advice := r.c.Comparison(), r.c.Advise(context.Background())
-	if err := r.c.FailSample(s.SampleID); err != nil {
-		t.Fatal(err)
-	}
-	if left := r.find(ActionSample); len(left) != 0 {
-		t.Fatalf("the failed sample stayed: %+v", left)
-	}
-	if got := r.c.Comparison(); !reflect.DeepEqual(got, cmp) {
-		t.Fatalf("comparison = %+v, want %+v", got, cmp)
-	}
-	if got := r.c.Advise(context.Background()); got != advice {
-		t.Fatalf("advice = %+v, want %+v", got, advice)
-	}
-	r.window("a", 800)
-	if left := r.find(ActionSample); len(left) != 0 {
-		t.Fatalf("the next slow window asked again: %+v", left)
-	}
-	if err := r.c.FailSample(s.SampleID); !errors.Is(err, ErrStale) {
-		t.Fatalf("a second FailSample gave %v, want ErrStale", err)
-	}
-	if err := r.c.RecordReading(r.reading(false, 20000, "h2", "sample", s.SampleID)); !errors.Is(err, ErrStale) {
-		t.Fatalf("a reading for the failed sample gave %v, want ErrStale", err)
-	}
-}
-
-// A regular sample under policy.SampleMinBytes is retired as a failed one: it
-// writes no reading, judges nothing, and the route never asks again. The same
-// sample at the floor counts and demotes the slow route. The route's low window
-// reads 1500 kbps; 240 KiB in a second is 1966 kbps, past the 125 percent margin.
-func TestASmallRegularSampleDoesNotCount(t *testing.T) {
-	sampledAt1500 := func() (*rig, Action) {
-		r := newRig(t, nil)
-		r.ready()
+	synctest.Test(t, func(t *testing.T) {
+		r, s := newWatchRig(t)
+		r.c.SetSpeedWatch(true, false)
 		r.open("a", 8000)
-		r.window("a", 1500)
-		acts := r.find(ActionSample)
-		if len(acts) != 1 {
-			t.Fatalf("sample actions = %+v", r.c.Status().Actions)
+		ref := r.ref("a")
+		r.c.onWindow(ref, 9000, gateway.Totals{Read: 6 * time.Second})
+		r.c.onWindow(ref, 1000, gateway.Totals{Read: 3 * time.Second})
+		r.c.onWindow(ref, 1000, gateway.Totals{Read: 4500 * time.Millisecond})
+		settle(3 * time.Second)
+		if n := s.requests.Load(); n != 0 || r.low("a") {
+			t.Fatalf("windows older than the last made %d requests, low = %v", n, r.low("a"))
 		}
-		return r, acts[0]
-	}
-
-	r, s := sampledAt1500()
-	cmp, advice := r.c.Comparison(), r.c.Advise(context.Background())
-	small := r.reading(false, 1966, "h2", "sample", s.SampleID)
-	small.Bytes = 240 << 10
-	if err := r.c.RecordReading(small); err != nil {
-		t.Fatal(err)
-	}
-	if left := r.find(ActionSample); len(left) != 0 {
-		t.Fatalf("the small sample stayed: %+v", left)
-	}
-	if fb := r.find(ActionFallback); len(fb) != 0 {
-		t.Fatalf("a small sample demoted the route: %+v", fb)
-	}
-	if got := r.c.Comparison(); !reflect.DeepEqual(got, cmp) {
-		t.Fatalf("comparison = %+v, want %+v", got, cmp)
-	}
-	if got := r.c.Advise(context.Background()); got != advice {
-		t.Fatalf("advice = %+v, want %+v", got, advice)
-	}
-	if err := r.c.RecordReading(small); !errors.Is(err, ErrStale) {
-		t.Fatalf("a second reading for the retired sample gave %v, want ErrStale", err)
-	}
-
-	r, s = sampledAt1500()
-	whole := r.reading(false, 1966, "h2", "sample", s.SampleID)
-	whole.Bytes = 256 << 10
-	if err := r.c.RecordReading(whole); err != nil {
-		t.Fatal(err)
-	}
-	if fb := r.find(ActionFallback); len(fb) != 1 || fb[0].Reason != "udp_slow" || fb[0].RouteID != "a" {
-		t.Fatalf("actions = %+v, want the slow route demoted by a sample at the floor", r.c.Status().Actions)
-	}
+	})
 }
 
-// A failed sample leaves the rule open to a later one-lane regular reading.
-func TestFailSampleLeavesTheRuleOpenToALaterReading(t *testing.T) {
-	r, s := sampled(t)
-	if err := r.c.FailSample(s.SampleID); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.c.RecordReading(r.reading(false, 20000, "h2", "manual", "")); err != nil {
-		t.Fatal(err)
-	}
-	if fb := r.find(ActionFallback); len(fb) != 1 || fb[0].Reason != "udp_slow" || fb[0].RouteID != "a" {
-		t.Fatalf("actions = %+v", r.c.Status().Actions)
-	}
+// A window of 0 kbps is no evidence of the path's rate: the two low windows that
+// start a check have none between them.
+func TestZeroKbpsWindowStartsTheCountAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, s := newWatchRig(t)
+		r.c.SetSpeedWatch(true, false)
+		r.open("a", 8000)
+		for _, kbps := range []int64{1000, 0, 1000} {
+			r.window("a", kbps)
+		}
+		settle(3 * time.Second)
+		if n := s.requests.Load(); n != 0 {
+			t.Fatalf("%d requests after low windows around an empty one", n)
+		}
+		r.window("a", 1000)
+		settle(3 * time.Second)
+		if n := s.downloads.Load(); n != 1 {
+			t.Fatalf("downloads = %d after two low windows in a row, want 1", n)
+		}
+	})
 }
 
 // The goodput window is SlowWindowRTTs round trips of the direct path, set when
@@ -261,16 +140,16 @@ func TestRouteWindowFollowsTheDirectPathRoundTrip(t *testing.T) {
 		r.ready()
 		r.session(1).setMinRTT(350 * time.Millisecond)
 		u := r.open("a", 8000)
-		if w := r.routeWindow("a"); w != 5600*time.Millisecond {
-			t.Fatalf("window = %s, want 5.6 s", w)
+		if w := r.routeWindow("a"); w != 2800*time.Millisecond {
+			t.Fatalf("window = %s, want 2.8 s", w)
 		}
-		r.stream(u, 1000, 3*time.Second) // a 3 s window would have closed low here
-		if acts := r.find(ActionSample); len(acts) != 0 {
-			t.Fatalf("the gateway closed a window early: %+v", acts)
+		r.stream(u, 1000, 1600*time.Millisecond) // a 1.5 s window would have closed low here
+		if r.low("a") {
+			t.Fatal("the gateway closed a window early")
 		}
-		r.stream(u, 1000, 3*time.Second)
-		if acts := r.find(ActionSample); len(acts) != 1 {
-			t.Fatalf("actions = %+v, want the 5.6 s window to close low", r.c.Status().Actions)
+		r.stream(u, 1000, 1600*time.Millisecond)
+		if !r.low("a") {
+			t.Fatal("the 2.8 s window did not close low")
 		}
 	})
 	t.Run("a tick follows the round trip", func(t *testing.T) {
@@ -283,9 +162,9 @@ func TestRouteWindowFollowsTheDirectPathRoundTrip(t *testing.T) {
 		if w := r.routeWindow("a"); w != policy.SlowWindow {
 			t.Fatalf("window = %s, want %s", w, policy.SlowWindow)
 		}
-		r.stream(u, 1000, 3*time.Second)
-		if acts := r.find(ActionSample); len(acts) != 1 {
-			t.Fatalf("actions = %+v, want the 3 s window to close low", r.c.Status().Actions)
+		r.stream(u, 1000, 1600*time.Millisecond)
+		if !r.low("a") {
+			t.Fatal("the 1.5 s window did not close low")
 		}
 	})
 }

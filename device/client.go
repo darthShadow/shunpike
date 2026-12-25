@@ -25,14 +25,19 @@ import (
 // expired demand.
 const tickEvery = 250 * time.Millisecond
 
-// Client is the core for one host and account.
+// Client is the core for one host and account. Its methods are safe to call from
+// several goroutines.
 type Client struct {
 	log    *slog.Logger
 	now    func() time.Time
 	launch launchFunc
-	// tlsBase is a test's TLS configuration for coordination and signaling; nil
-	// selects the platform's.
+	// tlsBase is a test's TLS configuration for coordination, signaling and
+	// regular speed tests; nil selects the platform's.
 	tlsBase *tls.Config
+	// regularTransport and regularAuth are Config.RegularTransport and
+	// Config.RegularAuth.
+	regularTransport *http.Transport
+	regularAuth      func(*http.Request) error
 	// sleep waits d or until ctx ends, and reports whether the full wait passed.
 	sleep func(ctx context.Context, d time.Duration) bool
 	// budget returns a context that ends after the wait budget d.
@@ -47,6 +52,8 @@ type Client struct {
 	gw       *gateway.Gateway
 	stop     chan struct{}
 	wg       sync.WaitGroup
+	// done closes when the first Close has stopped everything.
+	done chan struct{}
 
 	mu      sync.Mutex
 	closed  bool
@@ -56,16 +63,23 @@ type Client struct {
 	priv    [32]byte
 	key     engine.NodePrivate
 	host    Host
-	strict  bool
-	local   bool
-	cred    credential
-	pending *credRequest
-	refused string
-	enroll  enrollBackoff
-	nextReq int
-	nextAct int
-	// nextSample numbers sample requests.
-	nextSample int
+	// launched is the host description whose knobs the running or starting
+	// engine has.
+	launched Host
+	strict   bool
+	local    bool
+	cred     credential
+	pending  *credRequest
+	refused  string
+	enroll   enrollBackoff
+	nextReq  int
+	nextAct  int
+	// speedWatch and watchMetered are the arguments of SetSpeedWatch. auto is the
+	// automatic check's Tester, nil until a window needs one, and watches its
+	// watchers by route serial.
+	speedWatch, watchMetered bool
+	auto                     *autoTester
+	watches                  map[uint64]*routeWatch
 	// routeSerial numbers the routes the Client opens, so a gateway hook that a
 	// retired route raised late is not taken for the route that replaced it.
 	routeSerial atomic.Uint64
@@ -77,25 +91,37 @@ type Client struct {
 	// serves nothing, so suspension, metering and reopen never see it.
 	stages  map[uint64]*stage
 	regular map[string]uint64
-	// readDirect and readRegular are the full readings behind the state's
-	// evidence, for Comparison; they follow the state's epoch.
-	readDirect, readRegular *Reading
 	// suspended is set while the gateway is shut down for the background;
 	// reopen lists the routes it closed.
 	suspended bool
 	reopen    []string
-	// backgroundMedia is this Client's claim that the app plays its media in the
-	// background; it keeps the Client visible while the app is away.
-	backgroundMedia bool
-	keepWarm        bool // the app asked for the engine to be kept running; see SetKeepWarm
-	coord           coordState
+	// suspensions counts the times the Client became suspended, so that a test
+	// tells that one ended it though the app is back.
+	suspensions uint64
+	// playback is the reading PlaybackSpeed answers from, and playbackFloor the
+	// earliest start of a request that may set one; see
+	// invalidatePlaybackLocked.
+	playback      playbackSample
+	playbackFloor time.Time
+	// backgroundActive is this Client's claim that the app still has work for it
+	// in the background; it keeps the Client visible while the app is away.
+	backgroundActive bool
+	keepWarm         bool // the app asked for the engine to be kept running; see SetKeepWarm
+	coord            coordState
 	// search is the Client's record of its search for a direct path; see
 	// observeSearchLocked.
 	search pathSearch
+	// platSeq is the number of the latest SetPlatform call whose state the Client
+	// took, and costGen the highest cost generation it has seen. active holds the
+	// cancel function of every running active test, by the key nextActive minted;
+	// see startActiveLocked.
+	platSeq, costGen uint64
+	active           map[uint64]activeTest
+	nextActive       uint64
 	// wake is closed and replaced by wakeLocked, to wake a wait on a change that
-	// leaves Status as it was: searchableLocked changing (a Client that plays
-	// background media while the app leaves the foreground), a suspension and the
-	// end of a stage. canSearch is the last searchableLocked value seen.
+	// leaves Status as it was: searchableLocked changing (a Client with
+	// backgroundActive set while the app leaves the foreground), a suspension and
+	// the end of a stage. canSearch is the last searchableLocked value seen.
 	wake      chan struct{}
 	canSearch bool
 }
@@ -133,7 +159,9 @@ type clientOptions struct {
 	inline bool
 }
 
-// New creates a Client. It opens nothing on the network.
+// New creates a Client. It opens nothing on the network. It returns ErrInvalid
+// for a node key of another length and for a RegularTransport that dials TLS
+// itself.
 func New(c Config) (*Client, error) { return newClient(c, clientOptions{}) }
 
 func newClient(cfg Config, o clientOptions) (*Client, error) {
@@ -146,11 +174,16 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 	default:
 		return nil, fmt.Errorf("%w: a node key is 32 bytes", ErrInvalid)
 	}
+	// A transport that dials TLS itself chooses its own protocol, so a speed test
+	// cannot hold it to HTTP/1.1.
+	if rt := cfg.RegularTransport; rt != nil && (rt.DialTLSContext != nil || rt.DialTLS != nil) { //nolint:staticcheck // refusing the deprecated field needs reading it
+		return nil, fmt.Errorf("%w: RegularTransport must not set DialTLSContext or DialTLS", ErrInvalid)
+	}
 	c := &Client{
 		log: cfg.Logger, now: o.now, launch: o.launch, sleep: o.sleep, budget: o.budget, probe: o.probe, tlsBase: o.tlsBase, openHook: o.openHook,
-		stop: make(chan struct{}), changed: make(chan struct{}), wake: make(chan struct{}), routes: map[string]*route{},
-		stages: map[uint64]*stage{}, regular: map[string]uint64{},
-		priv: priv, key: engine.NodePrivateFromBytes(priv),
+		stop: make(chan struct{}), done: make(chan struct{}), changed: make(chan struct{}), wake: make(chan struct{}), routes: map[string]*route{},
+		stages: map[uint64]*stage{}, regular: map[string]uint64{}, active: map[uint64]activeTest{}, watches: map[uint64]*routeWatch{},
+		priv: priv, key: engine.NodePrivateFromBytes(priv), regularTransport: cfg.RegularTransport, regularAuth: cfg.RegularAuth,
 	}
 	if c.log == nil {
 		c.log = slog.New(slog.DiscardHandler)
@@ -172,10 +205,10 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 	if c.probe == nil {
 		c.probe = probeBlocked
 	}
-	c.state = policy.New(c.now())
+	c.state = policy.New()
 	c.gw = gateway.New(gateway.Config{
 		Transport: c.upstream, Logger: c.log, Now: c.now, Window: policy.SlowWindow,
-		Hooks: gateway.Hooks{Misdirected: c.onMisdirected, Window: c.onWindow, Failed: c.onFailed},
+		Hooks: gateway.Hooks{Misdirected: c.onMisdirected, Window: c.onWindow, Failed: c.onFailed, Playback: c.onPlayback},
 	})
 	c.warm = warm.New(warm.Config[session]{
 		Start:   c.startSession,
@@ -185,14 +218,14 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 		Column:  o.column,
 		Inline:  o.inline,
 	})
-	c.warm.Enable(false)
+	c.warm.MarkEnabled(false)
 	// The Client registers and reads the platform state under its own lock, the one
 	// platformChanged takes: a SetPlatform that lands meanwhile applies its newer
 	// state after this, so neither visibility nor the route epoch can go back.
 	c.mu.Lock()
-	registerClient(c)
-	p := currentPlatform()
-	c.state.SetEpoch(p.RouteEpoch, c.now())
+	p, seq, costGen := registerClient(c)
+	c.platSeq, c.costGen = seq, costGen
+	c.state.SetEpoch(p.RouteEpoch)
 	var fx effects
 	c.visibilityLocked(p.Foreground, &fx)
 	c.settleLocked()
@@ -240,8 +273,11 @@ func (c *Client) upstream() (http.RoundTripper, error) {
 // startSession is the warm controller's start function.
 func (c *Client) startSession(ctx context.Context) (session, error) {
 	c.mu.Lock()
-	a := launchArgs{host: c.host, key: c.key, policy: policyFor(c.host), headers: c.headersGen, status: c.onCoordStatus, tls: c.tlsFor, log: c.log}
+	a := launchArgs{host: c.host, key: c.key, policy: policyFor(c.host), headers: c.engineHeaders(c.host, c.priv), status: c.onCoordStatus, tls: c.tlsFor, log: c.log}
 	ok := c.host.Available && !c.closed
+	if ok {
+		c.launched = c.host
+	}
 	c.mu.Unlock()
 	if !ok {
 		return nil, errNoHost
@@ -260,6 +296,12 @@ func (c *Client) onEngineChanged() {
 		c.coord.sess, c.coord.up = nil, nil
 	case !c.coord.running || c.coord.sess != sess:
 		c.startCoordLocked(sess)
+	}
+	// The host may have changed while the engine started.
+	c.applyKnobsLocked()
+	// The intent that started the engine can be older than the host, and then it asked for nothing.
+	if ok && !c.closed && c.eligibleLocked() {
+		c.demandCredentialLocked()
 	}
 	c.settleLocked()
 	c.mu.Unlock()
@@ -291,7 +333,7 @@ func (c *Client) statusLocked() Status {
 	now := c.now()
 	p := currentPlatform()
 	d := c.decideLocked()
-	st := Status{Engine: c.warm.State(), LowPower: p.LowPower, Path: "regular", Advice: "regular", AdviceReason: d.Reason,
+	st := Status{Engine: c.warm.State(), LowPower: p.LowPower, NetworkCost: p.NetworkCost, Path: "regular", Advice: "regular", AdviceReason: d.Reason,
 		Offered: c.host.Available, Refusal: c.refused, Enrolled: c.credOKLocked(now)}
 	if d.Direct {
 		st.Advice, st.AdviceReason = "direct", ""
@@ -365,10 +407,11 @@ func (c *Client) searchableLocked(now time.Time) bool {
 // new engine generation or route epoch begins a new one, and so does a host
 // identity change (setHost clears the record) and a suspend gap: more than
 // warm.SuspendGap since the last observation, whoever made it. Its evidence runs
-// while a credential counts and coordination works; a ticket that lapsed ends
-// it, though no settle saw it lapse (SetCredential). A search that has had
-// PathSearchBound of evidence writes the memo for the route epoch. A confirmed
-// direct path ends the memo.
+// while a credential counts and coordination works: its first requests succeeded
+// and no later one stands failed. A ticket that lapsed ends it, though no settle
+// saw it lapse (SetCredential). A search that has had PathSearchBound of
+// evidence writes the memo for the route epoch. A confirmed direct path ends the
+// memo.
 func (c *Client) observeSearchLocked(now time.Time) {
 	if c.pathDirectLocked() {
 		c.state.ClearMiss()
@@ -387,7 +430,7 @@ func (c *Client) observeSearchLocked(now time.Time) {
 	}
 	s.seen = wall
 	switch {
-	case !c.credOKLocked(now) || !c.coord.ok:
+	case !c.credOKLocked(now) || !c.coord.ok || c.coord.registerFailed || c.coord.netmapFailed:
 		s.evidence = time.Time{}
 	case s.evidence.IsZero():
 		s.evidence = now
@@ -402,6 +445,7 @@ func (c *Client) observeSearchLocked(now time.Time) {
 // changed since the last call. Every method that changes state calls it before
 // it unlocks.
 func (c *Client) settleLocked() {
+	c.endStaleWatchesLocked()
 	now := c.now()
 	c.observeSearchLocked(now)
 	if can := c.searchableLocked(now); can != c.canSearch {
@@ -457,16 +501,21 @@ func (c *Client) WaitChange(ctx context.Context, after int64) (int64, error) {
 }
 
 // Close stops everything the Client started: the engine, coordination and the
-// gateway. A second call does nothing.
+// gateway. It returns once they have stopped, and a second call waits for that
+// too.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
+		<-c.done
 		return nil
 	}
 	c.closed = true
-	c.backgroundMedia = false
+	c.backgroundActive = false
 	c.cancelCoordLocked()
+	c.cancelAllActiveLocked()
+	c.invalidatePlaybackLocked()
+	c.dropAutoLocked()
 	var fx effects
 	c.discardStagesLocked(&fx)
 	close(c.stop)
@@ -478,6 +527,7 @@ func (c *Client) Close() error {
 	c.warm.Close()
 	c.gw.Stop()
 	c.wg.Wait()
+	close(c.done)
 	return nil
 }
 
@@ -491,6 +541,79 @@ func (c *Client) tickLoop() {
 		case <-t.C:
 			c.tick(c.now())
 		}
+	}
+}
+
+// activeTest is one running speed test: the cost generation it started on,
+// whether it may use paid data, and what stops it.
+type activeTest struct {
+	costGen      uint64
+	allowMetered bool
+	cancel       func()
+}
+
+// startActiveLocked is the one way a speed test starts. It refuses with
+// ErrClosed on a closed Client, with ErrMetered while the network cost is not
+// unmetered unless allowMetered is set, and with ErrNotReady while the Client is
+// suspended. Otherwise it registers cancel and returns the key for
+// endActiveLocked and the cost generation the test started on. The check and the
+// registration share the Client's lock, so a SetPlatform either lands before the
+// check, and the test is refused, or cancels it through platformChanged.
+//
+// The Client calls cancel under its lock: it must neither block nor take it, as a
+// context.CancelFunc does not.
+func (c *Client) startActiveLocked(allowMetered bool, cancel func()) (id, costGen uint64, err error) {
+	if c.closed {
+		return 0, 0, ErrClosed
+	}
+	cost, gen := currentCost()
+	if !allowMetered && cost != NetworkCostUnmetered {
+		return 0, 0, ErrMetered
+	}
+	if c.suspended {
+		return 0, 0, ErrNotReady
+	}
+	c.nextActive++
+	c.active[c.nextActive] = activeTest{costGen: gen, allowMetered: allowMetered, cancel: cancel}
+	return c.nextActive, gen, nil
+}
+
+// countsLocked reports whether the result of test id counts: the Client has not
+// cancelled it, and, unless it may use paid data, no network cost other than
+// unmetered was set since it started, delivered to this Client yet or not.
+func (c *Client) countsLocked(id uint64) bool {
+	a, ok := c.active[id]
+	if !ok {
+		return false
+	}
+	_, gen := currentCost()
+	return a.allowMetered || a.costGen == gen
+}
+
+// endActiveLocked drops the registration of a finished test and reports whether
+// its result counts.
+func (c *Client) endActiveLocked(id uint64) bool {
+	counts := c.countsLocked(id)
+	delete(c.active, id)
+	return counts
+}
+
+// cancelActiveLocked cancels and drops every test that started on a cost
+// generation below gen and may not use paid data.
+func (c *Client) cancelActiveLocked(gen uint64) {
+	for id, a := range c.active {
+		if !a.allowMetered && a.costGen < gen {
+			delete(c.active, id)
+			a.cancel()
+		}
+	}
+}
+
+// cancelAllActiveLocked cancels and drops every test.
+func (c *Client) cancelAllActiveLocked() {
+	for id, a := range c.active {
+		delete(c.active, id)
+		a.cancel()
 	}
 }
 

@@ -1,15 +1,24 @@
 package device
 
-import "errors"
+import (
+	"encoding/json"
+	"errors"
+	"time"
+)
 
 // Errors a caller branches on. The text of each is its code.
 var (
-	// ErrStale answers a credential call whose request was superseded.
+	// ErrStale answers a call about something that is gone: a superseded
+	// credential request or a retired action or open. It also answers a
+	// CheckSpeed or FullSpeed that a new host identity cancelled.
 	ErrStale = errors.New("stale")
 	// ErrNotReady answers a StageRoute with Wait that found no ready path: no
 	// host, a suspended app or the wait budget ran out. It also answers an
 	// Activate of a stage that expired, was discarded or that the recheck at
-	// activation refuses. It raises no action.
+	// activation refuses, and CheckSpeed and FullSpeed on the direct route while
+	// the host is unavailable or no engine runs. It also answers either of the two
+	// on a hidden app, and ends one that is running when the app is hidden. It
+	// raises no action.
 	ErrNotReady = errors.New("not_ready")
 	// ErrNotRunnable answers a StageRoute that cannot carry the route directly;
 	// the route's fallback or stop action is already in Status. StageRoute returns
@@ -20,7 +29,21 @@ var (
 	// ErrInvalid answers an argument the Client refuses; its text goes on after
 	// ": " as the detail.
 	ErrInvalid = errors.New("invalid_argument")
+	// ErrMetered refuses a speed test without allowMetered while the network cost
+	// is not NetworkCostUnmetered, and ends one that is running then.
+	ErrMetered = errors.New("metered")
 )
+
+// PlaybackReading is what a download through an open route showed about the
+// direct path; see Client.PlaybackSpeed.
+type PlaybackReading struct {
+	// AtLeastBps is a speed the path carried, in bits per second: one request's
+	// bytes over the time since it left. The path may carry more, and a small
+	// download can read well under what a large one would.
+	AtLeastBps int64
+	// Age is how long ago it was read.
+	Age time.Duration
+}
 
 // RouteRef names one open of a route: its ID and the serial the Client minted for
 // it. A route opened again under the same ID has a new serial, so a call about
@@ -90,11 +113,6 @@ const (
 	// ActionStop asks the app to stop Action.RouteID: strict mode never falls
 	// back. CloseRoute of the open that raised it or DismissAction satisfies it.
 	ActionStop
-	// ActionSample asks the app to read Action.MaxBytes within Action.MaxMs on
-	// its own stack and report the result through RecordReading with
-	// Action.SampleID. RecordReading, FailSample, DismissAction or CloseRoute of the
-	// open that raised it satisfies it.
-	ActionSample
 	// ActionReopen asks the app to open Action.RouteIDs again after the gateway
 	// restarted. The activation of a stage for a route, or DismissAction with that
 	// route, satisfies its entry; DismissAction without a route satisfies the whole
@@ -113,8 +131,6 @@ func (k ActionKind) String() string {
 		return "fallback"
 	case ActionStop:
 		return "stop"
-	case ActionSample:
-		return "sample"
 	case ActionReopen:
 		return "reopen"
 	}
@@ -132,18 +148,14 @@ type Action struct {
 	RequestID string
 	Reason    string // credential, fallback and stop reasons
 	NodeKey   string
-	// RouteID names the route of ActionFallback, ActionStop and ActionSample;
-	// RouteIDs lists the routes of ActionReopen.
+	// RouteID names the route of ActionFallback and ActionStop; RouteIDs lists
+	// the routes of ActionReopen.
 	RouteID  string
 	RouteIDs []string
-	// serial is the serial of the open that raised a fallback, stop or sample, so a
+	// serial is the serial of the open that raised a fallback or stop, so a
 	// failed stage's action is told from the live route's of the same ID.
 	serial uint64
-	// SampleID, MaxBytes, MaxMs and RequireHTTP11 describe an ActionSample;
-	// ActionFallback also carries RequireHTTP11.
-	SampleID      string
-	MaxBytes      int64
-	MaxMs         int64
+	// RequireHTTP11 describes an ActionFallback.
 	RequireHTTP11 bool
 	// Op and Status describe an ActionRefused: the coordination request
 	// ("register", "netmap" or "signal") and the HTTP status it was answered with.
@@ -187,23 +199,12 @@ type Status struct {
 	// until the route epoch changes; it never changes advice.
 	Facts []string
 	// LowPower mirrors the OS's low power switch. It changes no advice: low power
-	// only skips the detail-page pre-warm.
+	// skips an IntentLikely pre-warm and suspends a SetKeepWarm hold.
 	LowPower bool
-	Actions  []Action
-}
-
-// ComparedReading is a Reading with its age.
-type ComparedReading struct {
-	Reading
-	AgeS int64
-}
-
-// Comparison holds the latest Direct and regular readings of the current route
-// epoch. Either can be nil.
-type Comparison struct {
-	Direct, Regular *ComparedReading
-	Comparable      bool   // same route epoch, both fresh, one connection each
-	Reason          string // why the pair is not comparable; empty when it is
+	// NetworkCost mirrors Platform.NetworkCost. It changes no advice and no
+	// passive telemetry.
+	NetworkCost NetworkCost
+	Actions     []Action
 }
 
 // Interface is one network interface of the platform snapshot.
@@ -215,18 +216,55 @@ type Interface struct {
 	Addrs []string `json:"addrs"` // CIDR strings
 }
 
+// NetworkCost says whether traffic on the current network costs the user.
+type NetworkCost string
+
+// The values of NetworkCost. UnmarshalJSON and SetPlatform read every other
+// string, "unknown" included, as NetworkCostUnknown.
+const (
+	// NetworkCostUnknown is the zero value. It refuses what NetworkCostMetered
+	// refuses.
+	NetworkCostUnknown   NetworkCost = ""
+	NetworkCostMetered   NetworkCost = "metered"
+	NetworkCostUnmetered NetworkCost = "unmetered"
+)
+
+// UnmarshalJSON reads a network cost from a JSON string.
+func (n *NetworkCost) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	*n = NetworkCost(s).normalized()
+	return nil
+}
+
+func (n NetworkCost) normalized() NetworkCost {
+	switch n {
+	case NetworkCostMetered, NetworkCostUnmetered:
+		return n
+	}
+	return NetworkCostUnknown
+}
+
 // Platform is the process-wide platform state that the platform glue observes.
 type Platform struct {
 	LowPower bool `json:"low_power"` // the OS's low power switch is on
 	// Foreground is false when the app is not on screen. A Client that holds no
-	// background media claim (Client.SetBackgroundMedia) then closes its gateway
+	// background claim (Client.SetBackgroundActive) then closes its gateway
 	// listener, binds nothing and stops its engine, until the app is in the
 	// foreground again. This holds on every platform; the glue of one that keeps
 	// the engine running in the background leaves Foreground true.
 	Foreground bool  `json:"foreground"`
 	RouteEpoch int64 `json:"route_epoch"` // raised on each network change the glue observes
-	// Interfaces and DefaultRouteInterface are the interface snapshot of a
-	// platform whose engine cannot read it (Android).
+	// NetworkCost gates every speed test without allowMetered: one starts only on
+	// NetworkCostUnmetered, and any other value cancels those running. A glue
+	// that never sets it leaves every such test refused.
+	NetworkCost NetworkCost `json:"network_cost,omitempty"`
+	// Interfaces is the interface snapshot of a platform whose engine cannot read
+	// it (Android). DefaultRouteInterface names the default route's interface:
+	// the Android engine reads it from here, and on Apple platforms a regular
+	// speed test's sockets are bound to it.
 	Interfaces            []Interface `json:"interfaces,omitempty"`
 	DefaultRouteInterface string      `json:"default_route_interface,omitempty"`
 }

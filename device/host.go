@@ -25,6 +25,11 @@ func validateHost(h Host) error {
 	if err := httpsURL(h.CoordinationURL, false); err != nil {
 		return fmt.Errorf("coordination URL: %w", err)
 	}
+	if h.SpeedTestURL != "" {
+		if err := underOrigin(h.SpeedTestURL, h.Origin); err != nil {
+			return fmt.Errorf("speed test URL: %w", err)
+		}
+	}
 	if h.NodeKey.IsZero() {
 		return errors.New("node key is empty")
 	}
@@ -55,6 +60,27 @@ func httpsURL(raw string, origin bool) error {
 	return nil
 }
 
+// underOrigin checks that raw is an https URL with exactly origin's hostname and
+// port. Requests for raw carry the app's credentials, so they go nowhere else.
+// origin has passed httpsURL.
+func underOrigin(raw, origin string) error {
+	if err := httpsURL(raw, false); err != nil {
+		return err
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	o, err := url.Parse(origin)
+	if err != nil {
+		return err
+	}
+	if u.Host != o.Host {
+		return errors.New("not at the origin's hostname and port")
+	}
+	return nil
+}
+
 // sameIdentity reports whether two hosts need the same engine: same server,
 // same key, same pin, same coordination service and STUN servers.
 func sameIdentity(a, b Host) bool {
@@ -74,7 +100,9 @@ func sameKnobs(a, b Host) bool {
 // node key or pin, since the route's requests would reach the new peer, and
 // raises each revoked plan route's fallback or stop action (nothing for a
 // one-shot probe); it also ends every stage made for another identity, so that
-// stage's Activate returns ErrNotReady.
+// stage's Activate returns ErrNotReady. It also clears udp_slow, keeping the
+// route epoch and its other facts, and cancels every running speed test and
+// automatic check. A changed SpeedTestURL cancels the automatic check.
 // A changed knob applies to connections dialed from then on. Every call
 // clears a credential refusal and an ActionRefused, ends the enrollment
 // back-off's doubling (the next request waits at least policy.EnrollRetryMin
@@ -106,10 +134,19 @@ func (c *Client) setHost(h Host, refresh bool) error {
 	old := c.host
 	c.host = h
 	if !sameIdentity(old, h) {
-		// The evidence and the memo belong to the old host. The engine restarts after
-		// the settle below, so the search must not carry the old host's evidence.
+		// The udp_slow fact, the memo and every running test belong to the old
+		// host. The engine restarts after the settle below, so the search must not
+		// carry the old host's evidence.
+		c.state.Forget(policy.UDPSlow)
 		c.state.ClearMiss()
 		c.search = pathSearch{}
+		c.cancelAllActiveLocked()
+		c.invalidatePlaybackLocked()
+	}
+	// The automatic check asks a URL the app no longer names, or its Tester
+	// belongs to the old host.
+	if !sameIdentity(old, h) || old.SpeedTestURL != h.SpeedTestURL {
+		c.dropAutoLocked()
 	}
 	if !refresh || !sameIdentity(old, h) {
 		c.refused = ""
@@ -118,6 +155,7 @@ func (c *Client) setHost(h Host, refresh bool) error {
 	c.coord.stopped = false
 	c.dropActionsLocked(func(a Action) bool { return a.Kind == ActionRefused })
 	var fx effects
+	var revoked []string // the warm keys of the routes revoked here
 	for id, rt := range c.routes {
 		if !h.Available || rt.origin != h.Origin || rt.key != h.NodeKey || rt.pin != h.TLSPin {
 			delete(c.routes, id)
@@ -127,11 +165,15 @@ func (c *Client) setHost(h Host, refresh bool) error {
 				// other dead path raises.
 				c.failLocked(rt.ref(), policy.SiteOpen, "no_path")
 			}
-			fx.add(func() {
-				c.gw.Close(rt.ref())
-				c.warm.Closed(rt.warmKey)
-			})
+			fx.add(func() { c.gw.Close(rt.ref()) })
+			revoked = append(revoked, rt.warmKey)
 		}
+	}
+	// Every revoked route leaves the gateway before the warm controller hears of
+	// any: that may start the new host's engine, which must get none of their
+	// requests.
+	for _, key := range revoked {
+		fx.add(func() { c.warm.Closed(key) })
 	}
 	// A stage made for another host identity would carry its requests to the new
 	// peer, so it ends with the routes that the identity change revokes.
@@ -140,18 +182,23 @@ func (c *Client) setHost(h Host, refresh bool) error {
 			c.discardStageLocked(s, &fx)
 		}
 	}
+	// Marked here, so overlapping calls reach the controller in the order they
+	// reached the host.
+	c.warm.MarkEnabled(h.Available)
 	switch {
 	case !h.Available:
 		c.cancelCoordLocked()
-		fx.add(func() { c.warm.Enable(false) })
+		fx.add(c.warm.Reconcile)
+	case old.Available && !sameIdentity(old, h):
+		// The engine and its coordination run are the old host's from here on: no
+		// caller gets the engine, and no later status of the run acts.
+		c.cancelCoordLocked()
+		c.warm.MarkStale()
+		fx.add(c.warm.Reconcile)
+		fx.add(c.ensureCoordination)
 	default:
-		fx.add(func() { c.warm.Enable(true) })
-		switch {
-		case old.Available && !sameIdentity(old, h):
-			fx.add(c.warm.Restart)
-		case old.Available && !sameKnobs(old, h):
-			fx.add(func() { c.applyKnobs(h) })
-		}
+		c.applyKnobsLocked()
+		fx.add(c.warm.Reconcile)
 		fx.add(c.ensureCoordination)
 	}
 	c.settleLocked()
@@ -160,13 +207,16 @@ func (c *Client) setHost(h Host, refresh bool) error {
 	return nil
 }
 
-// applyKnobs gives the running engine's transport the host's knobs.
-func (c *Client) applyKnobs(h Host) {
+// applyKnobsLocked gives the running engine's transport the current host's
+// knobs when they differ from the ones it has. SetPolicy runs under c.mu, so the
+// latest host's knobs are the ones that stay.
+func (c *Client) applyKnobsLocked() {
 	sess, ok := c.warm.Session()
-	if !ok {
+	if !ok || !c.host.Available || sameKnobs(c.launched, c.host) {
 		return
 	}
-	if err := sess.SetPolicy(policyFor(h)); err != nil {
+	c.launched = c.host
+	if err := sess.SetPolicy(policyFor(c.host)); err != nil {
 		c.log.Warn("host knobs refused", "error", err)
 	}
 }
@@ -199,9 +249,9 @@ func (c *Client) SetStrict(strict bool) {
 	c.mu.Unlock()
 }
 
-// SetLocalRoute says that the app's own nearer route is in use. While it is, no
-// probe is served over Direct: a probe that is open ends at once, as the server's
-// rule for media_transport=direct needs.
+// SetLocalRoute says that the app's own nearer route is in use. While it is,
+// advice stays regular (local_route) and no one-shot probe is served over the
+// direct path: any open probe closes at once.
 func (c *Client) SetLocalRoute(active bool) {
 	c.mu.Lock()
 	if c.closed || c.local == active {
@@ -232,7 +282,9 @@ func (c *Client) SetLocalRoute(active bool) {
 // credential when the Client holds none and could use one: the host is
 // available, no Local route is active, no credential refusal holds and
 // coordination was not stopped. A committed intent starts the engine under the
-// same conditions, and when they begin to hold within its time limit.
+// same conditions, and when they begin to hold within its time limit. If they
+// begin to hold only after the call, the start of the engine asks for the
+// credential.
 func (c *Client) NoteIntent(i Intent) {
 	c.mu.Lock()
 	if c.closed {

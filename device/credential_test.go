@@ -4,16 +4,25 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"tailscale.com/net/memnet"
+
+	"github.com/darthShadow/shunpike/device/internal/gateway"
 	"github.com/darthShadow/shunpike/device/internal/policy"
 	"github.com/darthShadow/shunpike/engine"
 	"github.com/darthShadow/shunpike/engine/coordclient"
 )
+
+// errRefused is the error of a result for a request the service refused.
+var errRefused = errors.New("refused")
 
 func TestCredentialRequestCarriesTheNodeKeyAndIsFenced(t *testing.T) {
 	r := newRig(t, nil)
@@ -243,7 +252,7 @@ func TestASuccessfulCredentialEndsARefusal(t *testing.T) {
 	if err := r.c.RefuseCredential(acts[0].RequestID, "device_limit"); err != nil {
 		t.Fatal(err)
 	}
-	r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 401})
+	r.session(1).lastOpts().Result(coordclient.Result{Op: "netmap", Code: 401, Err: errRefused})
 	if acts := r.find(ActionCredential); len(acts) != 1 || acts[0].Reason != "invalid_token" {
 		t.Fatalf("actions = %+v", r.c.Status().Actions)
 	}
@@ -278,7 +287,7 @@ func TestRefreshHost(t *testing.T) {
 	t.Run("the same identity keeps the refusal", func(t *testing.T) {
 		r := setup(t)
 		h := testHost()
-		h.Quiet = true // a refetch that changes only what the identity leaves out
+		h.StopOn = []int{403} // a refetch that changes only what the identity leaves out
 		if err := r.c.RefreshHost(h); err != nil {
 			t.Fatal(err)
 		}
@@ -358,7 +367,7 @@ func TestStatusCarriesOfferedRefusalEnrolled(t *testing.T) {
 func TestCoordinationResumesAtOnceAfterA401(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
-	r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 401})
+	r.session(1).lastOpts().Result(coordclient.Result{Op: "netmap", Code: 401, Err: errRefused})
 	acts := r.find(ActionCredential)
 	if len(acts) != 1 || acts[0].Reason != "invalid_token" {
 		t.Fatalf("actions = %+v", r.c.Status().Actions)
@@ -385,21 +394,21 @@ func TestStopOnStatusStopsOnlyTheCurrentGenerationAndNextHostRestarts(t *testing
 	waitFor(t, func() bool { return r.sessionCount() > 0 && r.session(1).coordinated() == 1 })
 	old := r.session(1).lastOpts()
 
-	old.Status(coordclient.StatusEvent{Op: "register", Code: 500, RetryAfter: 7 * time.Second})
+	old.Result(coordclient.Result{Op: "register", Code: 500, RetryAfter: 7 * time.Second, Err: errRefused})
 	if len(r.find(ActionRefused)) != 0 {
 		t.Fatal("a status outside StopOn stopped coordination")
 	}
 
-	old.Status(coordclient.StatusEvent{Op: "netmap", Code: 401}) // a new generation follows the new credential
+	old.Result(coordclient.Result{Op: "netmap", Code: 401, Err: errRefused}) // a new generation follows the new credential
 	r.credential()
 	waitFor(t, func() bool { return r.session(1).coordinated() == 2 })
 	current := r.session(1).lastOpts()
 
-	old.Status(coordclient.StatusEvent{Op: "register", Code: 403})
+	old.Result(coordclient.Result{Op: "register", Code: 403, Err: errRefused})
 	if len(r.find(ActionRefused)) != 0 {
 		t.Fatalf("an old generation's 403 changed the state: %+v", r.c.Status().Actions)
 	}
-	current.Status(coordclient.StatusEvent{Op: "netmap", Code: 403})
+	current.Result(coordclient.Result{Op: "netmap", Code: 403, Err: errRefused})
 	acts := r.find(ActionRefused)
 	if len(acts) != 1 || acts[0].Op != "netmap" || acts[0].Status != 403 {
 		t.Fatalf("actions = %+v", r.c.Status().Actions)
@@ -442,6 +451,159 @@ func TestFailedFirstRegistrationBacksOffAndNeverBelowRetryAfter(t *testing.T) {
 	r.mu.Unlock()
 	if first != time.Second {
 		t.Fatalf("first wait = %v, want 1s", first)
+	}
+}
+
+// heldCloseListener holds its first Close until release, which stops a SetHost
+// that revokes the last route between the Client's unlock and the rest of its
+// work.
+type heldCloseListener struct {
+	net.Listener
+	once             sync.Once
+	entered, release chan struct{}
+}
+
+func (l *heldCloseListener) Close() error {
+	l.once.Do(func() {
+		close(l.entered)
+		<-l.release
+	})
+	return l.Listener.Close()
+}
+
+// A host that goes away, and another that arrives before the first SetHost has
+// returned, leave an engine running for the new one.
+func TestOverlappingHostUpdatesLeaveTheNewHostsEngine(t *testing.T) {
+	ln := &heldCloseListener{Listener: memnet.Listen("127.0.0.1:8080"), entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(gateway.SetListenerForTest(func() (net.Listener, error) { return ln, nil }))
+	r := newRig(t, nil)
+	r.ready()
+	r.open("a", 0)
+	gone := make(chan error, 1)
+	go func() { gone <- r.c.SetHost(Host{}) }()
+	<-ln.entered
+	next := speedHost()
+	next.NodeKey[0] = 2
+	if err := r.c.SetHost(next); err != nil {
+		t.Fatal(err)
+	}
+	close(ln.release)
+	if err := <-gone; err != nil {
+		t.Fatal(err)
+	}
+	r.c.NoteIntent(IntentCommitted)
+	if got := r.c.Status().Engine; got != "active" {
+		t.Fatalf("engine = %q, want active", got)
+	}
+	if n := r.sessionCount(); n != 2 || !r.session(1).isClosed() || r.session(2).isClosed() {
+		t.Fatalf("engine generations = %d, want the first closed and a second running", n)
+	}
+	r.mu.Lock()
+	launched := r.launches[1].host.NodeKey
+	r.mu.Unlock()
+	if launched != next.NodeKey {
+		t.Fatal("the running engine was started for the old host")
+	}
+}
+
+// While a switch to another host is under way, the old host's late refusal, its
+// engine's signaling headers and a knob change for the new host reach nothing of
+// the other side.
+func TestHostSwitchUnderWaySeparatesTheHosts(t *testing.T) {
+	ln := &heldCloseListener{Listener: memnet.Listen("127.0.0.1:8080"), entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(gateway.SetListenerForTest(func() (net.Listener, error) { return ln, nil }))
+	r := newRig(t, nil)
+	r.ready()
+	r.open("a", 0)
+	old := r.session(1)
+	result := old.lastOpts().Result
+	r.mu.Lock()
+	headers := r.launches[0].headers
+	r.mu.Unlock()
+
+	next := speedHost()
+	next.NodeKey[0] = 2
+	next.StopOn = []int{403}
+	switched := make(chan error, 1)
+	go func() { switched <- r.c.SetHost(next) }()
+	<-ln.entered
+	// Before anything restarts the engine, which would end the old run as well.
+	result(coordclient.Result{Op: "netmap", Code: 403, Err: errRefused})
+	if acts := r.find(ActionRefused); len(acts) != 0 {
+		t.Errorf("the old host's refusal raised %+v", acts)
+	}
+	next.ReceiveWindowMiB = 8
+	if err := r.c.SetHost(next); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := headers(context.Background()); !errors.Is(err, engine.ErrNoCredential) {
+		t.Errorf("the old host's engine read headers: %v, want ErrNoCredential", err)
+	}
+	close(ln.release)
+	if err := <-switched; err != nil {
+		t.Fatal(err)
+	}
+	r.c.NoteIntent(IntentCommitted)
+
+	old.mu.Lock()
+	policies := len(old.policies)
+	old.mu.Unlock()
+	if policies != 0 {
+		t.Errorf("the old host's engine got %d of the new host's policies", policies)
+	}
+	waitFor(t, func() bool { return r.sessionCount() == 2 && r.session(2).coordinated() > 0 })
+	r.mu.Lock()
+	headers = r.launches[1].headers
+	r.mu.Unlock()
+	if _, _, err := headers(context.Background()); err != nil {
+		t.Errorf("the new host's engine read headers: %v", err)
+	}
+}
+
+// Two knob updates that overlap leave the engine with the later one's knobs.
+func TestOverlappingKnobUpdatesKeepTheLatest(t *testing.T) {
+	r := newRig(t, nil)
+	r.ready()
+	s := r.session(1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	s.onSetPolicy = func() {
+		if held.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}
+	update := func(windowMiB int) <-chan error {
+		h := speedHost()
+		h.ReceiveWindowMiB = windowMiB
+		done := make(chan error, 1)
+		go func() { done <- r.c.SetHost(h) }()
+		return done
+	}
+	first := update(4)
+	<-entered
+	second := update(8)
+	// Give the second update the chance to overtake the first; one that waits
+	// for the first is still waiting when this ends.
+	var secondErr error
+	overtook := false
+	select {
+	case secondErr = <-second:
+		overtook = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	if !overtook {
+		secondErr = <-second
+	}
+	if err := errors.Join(<-first, secondErr); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	policies := slices.Clone(s.policies)
+	s.mu.Unlock()
+	if len(policies) == 0 || policies[len(policies)-1].MaxStreamReceiveWindow != 8<<20 {
+		t.Fatalf("policies = %+v, want the last with an 8 MiB receive window", policies)
 	}
 }
 
@@ -507,7 +669,7 @@ func TestSignalingStatusFromBeforeANewCredentialChangesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 401})
+	r.session(1).lastOpts().Result(coordclient.Result{Op: "netmap", Code: 401, Err: errRefused})
 	r.credential()
 	waitFor(t, func() bool { return r.session(1).coordinated() == 2 })
 
@@ -546,7 +708,7 @@ func TestRetryAfterLengthensOnlyTheNextWait(t *testing.T) {
 	r.coordErr = errors.New("registration refused")
 	r.ready()
 	waitFor(t, func() bool { return r.sleepCount() == 1 })
-	r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "register", Code: 500, RetryAfter: 45 * time.Second})
+	r.session(1).lastOpts().Result(coordclient.Result{Op: "register", Code: 500, RetryAfter: 45 * time.Second, Err: errRefused})
 	gates <- struct{}{}
 	waitFor(t, func() bool { return r.sleepCount() == 2 })
 	gates <- struct{}{}
@@ -835,7 +997,7 @@ func TestA401InsideTheBackoffWaitsForTheFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.advance(time.Second)
-	r.session(1).lastOpts().Status(coordclient.StatusEvent{Op: "netmap", Code: 401})
+	r.session(1).lastOpts().Result(coordclient.Result{Op: "netmap", Code: 401, Err: errRefused})
 	if a := r.c.Advise(context.Background()); a.Direct || a.Reason != "no_credential" {
 		t.Fatalf("the invalid credential still counts: %+v", a)
 	}

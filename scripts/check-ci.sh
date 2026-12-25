@@ -133,3 +133,21 @@ printf '%s\n' "$inventory" | sed -n '/^Module: /p' | while IFS= read -r module; 
   fi
 done
 printf 'NOTICE covers the Linux license inventory.\n'
+
+# Shunpike's examples and mobile facades reach the forks only through shunpike's own
+# packages: no package, test or external test there imports a fork or its upstream path.
+# A package whose files or imports do not load fails the check. go list reads only
+# each file's package clause and imports, so a syntax error after the import block
+# does not fail it; the build and test jobs catch that.
+fork_imports() { # DIR PACKAGES...
+  local dir=$1 list
+  shift
+  list=$(cd "$dir" && go list -f '{{range .Imports}}{{$.ImportPath}} {{.}}{{"\n"}}{{end}}{{range .TestImports}}{{$.ImportPath}} {{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{$.ImportPath}} {{.}}{{"\n"}}{{end}}' "$@") ||
+    fail "go list failed in $dir"
+  [ -n "$list" ] || fail "go list found no imports in $dir"
+  awk '$2 ~ /^(github\.com\/quic-go\/quic-go|tailscale\.com|github\.com\/darthShadow\/(quic-go|tailscale))(\/|$)/' <<<"$list"
+}
+bad=$(fork_imports examples ./...)
+[ -z "$bad" ] || fail "fork imports outside shunpike's own packages:
+$bad"
+printf 'examples import no fork package.\n'

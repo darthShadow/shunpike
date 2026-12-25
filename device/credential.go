@@ -231,10 +231,13 @@ func (c *Client) RotateKey(requestID string) error {
 	c.cred.valid, c.cred.counts = false, false
 	c.refused = ""
 	c.cancelCoordLocked()
+	// Marked here, so that a credential that arrives before the restart does not
+	// start coordination on the engine that holds the old key.
+	c.warm.MarkStale()
 	c.requestCredentialLocked("key_rotated")
 	c.settleLocked()
 	c.mu.Unlock()
-	c.warm.Restart()
+	c.warm.Reconcile()
 	return nil
 }
 
@@ -251,6 +254,26 @@ func (c *Client) headers(ctx context.Context) (http.Header, error) {
 func (c *Client) headersGen(context.Context) (http.Header, int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.headersLocked()
+}
+
+// engineHeaders is headersGen for the engine launched for host with the node key
+// priv. Once the Client has another host identity or key, that engine gets no
+// credential: it would present one that is not meant for it, and the answer would
+// count against the Client's current run. A new credential for the same host and
+// key reaches it.
+func (c *Client) engineHeaders(host Host, priv [32]byte) func(context.Context) (http.Header, int64, error) {
+	return func(context.Context) (http.Header, int64, error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !sameIdentity(c.host, host) || c.priv != priv {
+			return nil, c.coord.gen, engine.ErrNoCredential
+		}
+		return c.headersLocked()
+	}
+}
+
+func (c *Client) headersLocked() (http.Header, int64, error) {
 	if !c.cred.set || !c.cred.valid {
 		return nil, c.coord.gen, engine.ErrNoCredential
 	}

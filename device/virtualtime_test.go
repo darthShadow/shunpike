@@ -885,13 +885,28 @@ func (s *virtualSession) Coordinate(ctx context.Context, o coordclient.Options) 
 }
 
 // TestVirtualTimeRemapKeepsPath is the rig's cell 6 case, the bar 2 fault: a NAT
-// remaps one peer's port while a direct path is up. magicsock switches to the
-// new address on a fresh direct pong and publishes it, and the engine reads that
-// published record. Path therefore never reads none for the peer while the path
-// moves.
+// remaps one peer's port while a direct path is up. The old address is dead from
+// then on and the new one is not preferred by magicsock's betterAddr, so
+// magicsock keeps the old path until its silence window ends (2.5 s after the
+// last accepted pong, published as the record's ValidUntil). At that instant
+// magicsock publishes a clear and pings the peer's candidates, though the rig's
+// peers are idle, and switches on the first pong from the new address. Between
+// those two points the path honestly reads none: no hold keeps a dead address
+// published.
+//
+// The test pins that contract. After the remap, a reads a direct path to the
+// new endpoint, and any gap without a direct path starts no earlier than the
+// old record's ValidUntil and ends within 2.75 s of the last accepted pong (the
+// 2.5 s window plus 250 ms of scheduling margin) plus one discovery round trip
+// on the rig's link.
 func TestVirtualTimeRemapKeepsPath(t *testing.T) {
 	virtualTime(t, func(t *testing.T) {
-		p := newVPair(t, 20*time.Millisecond, nil)
+		const (
+			link          = 20 * time.Millisecond // one way, so a discovery round trip is 2*link
+			silenceWindow = 2500 * time.Millisecond
+			margin        = 250 * time.Millisecond
+		)
+		p := newVPair(t, link, nil)
 		p.waitDirect(t, 30*time.Second)
 		settle(2 * time.Second)
 		bKey := p.b.PublicKey()
@@ -899,13 +914,25 @@ func TestVirtualTimeRemapKeepsPath(t *testing.T) {
 		if before.Class != engine.PathDirect {
 			t.Fatalf("before the remap a reads %+v", before)
 		}
-
+		remapped := time.Now()
 		p.hb.remap(1000)
 		const steps = 3000
 		var none int
 		var firstNone, lastNone time.Duration
+		// The last accepted pong on the old address. A pong b sent before the remap
+		// reaches a up to one link delay after it. a's pings still in flight are
+		// lost, and a pong from the new address takes at least three link delays, so
+		// the record just past one link delay holds the last old-address pong.
+		var lastPong time.Time
 		for i := 1; i <= steps; i++ {
 			settle(time.Millisecond)
+			if time.Duration(i)*time.Millisecond == link+time.Millisecond {
+				for _, c := range p.a.LiveConfirmations() {
+					if c.Peer == bKey {
+						lastPong = c.LastPong
+					}
+				}
+			}
 			if got := p.a.Path(bKey); got.Class != engine.PathDirect {
 				if none == 0 {
 					firstNone = time.Duration(i) * time.Millisecond
@@ -914,14 +941,98 @@ func TestVirtualTimeRemapKeepsPath(t *testing.T) {
 				none++
 			}
 		}
+		if lastPong.IsZero() {
+			t.Fatalf("%v after the remap a had no live confirmation for b", link+time.Millisecond)
+		}
+		endOfOldRecord := lastPong.Add(silenceWindow).Sub(remapped) // the old record's ValidUntil, after the remap
+		latestSwitch := lastPong.Add(silenceWindow + margin + 2*link).Sub(remapped)
 		after := p.a.Path(bKey)
 		if after.Class != engine.PathDirect || after.Endpoint == before.Endpoint {
 			t.Errorf("after the remap a reads %+v, want a direct path to a new endpoint (before: %v)", after, before.Endpoint)
 		}
-		if none > 0 {
-			t.Errorf("a read no direct path at %d of %d 1 ms samples after the remap (first at +%v, last at +%v)", none, steps, firstNone, lastNone)
+		if none > 0 && firstNone < endOfOldRecord-time.Millisecond {
+			t.Errorf("a read no direct path at +%v, before the old record's ValidUntil at +%v (%d of %d 1 ms samples had none)", firstNone, endOfOldRecord, none, steps)
+		}
+		if none > 0 && lastNone > latestSwitch {
+			t.Errorf("a read no direct path until +%v, past the bound +%v (2.75 s after the last accepted pong plus a discovery round trip; %d of %d samples had none)", lastNone, latestSwitch, none, steps)
 		}
 	})
+}
+
+// TestVirtualTimeSilenceUnderTheWindowKeepsPath holds back every packet to a's
+// socket for 1.7 s of virtual time, so a hears no pong for 1.7 s plus up to one
+// jittered ping interval before it and one retry after it: past the 1.5 s the
+// engine once allowed, under magicsock's 2.5 s silence window. Half way through, a's peer list gains an endpoint for b, as a
+// coordination update does mid-session. The path must read direct at every 1 ms
+// sample from the start of the silence to 2 s after it ends, on the same epoch:
+// the update pings the new endpoint and leaves the working path alone.
+func TestVirtualTimeSilenceUnderTheWindowKeepsPath(t *testing.T) {
+	virtualTime(t, func(t *testing.T) {
+		p := newVPair(t, 20*time.Millisecond, nil)
+		p.waitDirect(t, 30*time.Second)
+		settle(2 * time.Second)
+		bKey := p.b.PublicKey()
+		before := p.a.Link(bKey)
+		if before.Path.Class != engine.PathDirect || before.Epoch == 0 {
+			t.Fatalf("before the silence a reads %+v", before)
+		}
+
+		var samples, none int
+		var firstNone time.Duration
+		var elapsed time.Duration
+		sample := func(d time.Duration) {
+			for range int(d / time.Millisecond) {
+				settle(time.Millisecond)
+				elapsed += time.Millisecond
+				samples++
+				if p.a.Path(bKey).Class != engine.PathDirect {
+					if none == 0 {
+						firstNone = elapsed
+					}
+					none++
+				}
+			}
+		}
+
+		in := p.ha.only(t)
+		in.setHold(true)
+		sample(850 * time.Millisecond)
+		if err := p.a.SetPeers([]engine.Peer{peerWithEndpoint(t, p.a, p.b, netip.MustParseAddrPort("192.0.2.77:41641"))}); err != nil {
+			t.Fatalf("SetPeers with a new endpoint: %v", err)
+		}
+		sample(850 * time.Millisecond)
+		in.setHold(false)
+		sample(2 * time.Second)
+
+		if none > 0 {
+			t.Errorf("a read no direct path at %d of %d 1 ms samples (first at +%v after the silence began)", none, samples, firstNone)
+		}
+		if after := p.a.Link(bKey); after.Path.Class != engine.PathDirect || after.Epoch != before.Epoch {
+			t.Errorf("after the silence a reads %+v, want a direct path on epoch %d", after, before.Epoch)
+		}
+	})
+}
+
+// peerWithEndpoint is what linkEngines hands self for other, with extra added to
+// the endpoints other registered.
+func peerWithEndpoint(t *testing.T, self, other *engine.Engine, extra netip.AddrPort) engine.Peer {
+	t.Helper()
+	reg, err := other.Registration()
+	if err != nil {
+		t.Fatalf("Registration: %v", err)
+	}
+	peer := engine.Peer{NodeKey: other.PublicKey(), DiscoKey: other.DiscoKey(), Expires: time.Now().Add(24 * time.Hour), Endpoints: []netip.AddrPort{extra}}
+	for _, ep := range reg.Endpoints {
+		if ep.IsValid() && ep.Port() != 0 && !ep.Addr().IsUnspecified() {
+			peer.Endpoints = append(peer.Endpoints, ep)
+		}
+	}
+	for _, c := range reg.Confirmations {
+		if c.Peer == self.PublicKey() {
+			peer.Confirmation = &c
+		}
+	}
+	return peer
 }
 
 // permitGate holds one call of Config.PacketPermitDeadline made from

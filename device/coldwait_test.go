@@ -1,13 +1,13 @@
 package device
 
-// The rig starts engines inline by default, so a wait there always finds the
+// The rig starts engines inline by default, so a call there always finds the
 // engine's start already done. These tests start the engine on its own goroutine
-// and hold the start, as a slow start is on a phone: the wait sleeps while the
-// engine is "starting", and a change that leaves Status as it was (a suspension,
-// the end of a stage) must still end it.
+// and hold the start, as a slow start is on a phone: a wait sleeps while the
+// engine is "starting", and a change or a Close can land before it ends.
 
 import (
 	"net"
+	"slices"
 	"testing"
 	"testing/synctest"
 
@@ -42,6 +42,71 @@ func (r *rig) wantStarting() {
 	if got := r.c.Status().Engine; got != "starting" {
 		r.t.Fatalf("engine = %q, want starting", got)
 	}
+}
+
+// A knob change that arrives while the engine starts reaches that engine.
+func TestKnobChangeDuringAStartReachesTheEngine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, gate := newColdRig(t)
+		r.c.NoteIntent(IntentCommitted)
+		r.wantStarting()
+		h := testHost()
+		h.ReceiveWindowMiB = 8
+		if err := r.c.SetHost(h); err != nil {
+			t.Fatal(err)
+		}
+		close(gate)
+		synctest.Wait()
+		s := r.session(1)
+		s.mu.Lock()
+		policies := slices.Clone(s.policies)
+		s.mu.Unlock()
+		if len(policies) != 1 || policies[0].MaxStreamReceiveWindow != 8<<20 {
+			t.Fatalf("policies = %+v, want one with an 8 MiB receive window", policies)
+		}
+	})
+}
+
+// Close cancels a start under way, and returns, to every caller, only once that
+// start has ended and its engine is closed.
+func TestCloseWaitsForAStartUnderWay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, gate := newColdRig(t)
+		r.mu.Lock()
+		r.gateDeaf = true
+		r.mu.Unlock()
+		r.c.NoteIntent(IntentCommitted)
+		r.wantStarting()
+		closeClient := func() <-chan struct{} {
+			done := make(chan struct{})
+			go func() {
+				_ = r.c.Close()
+				close(done)
+			}()
+			synctest.Wait()
+			return done
+		}
+		first, second := closeClient(), closeClient()
+		for i, done := range []<-chan struct{}{first, second} {
+			select {
+			case <-done:
+				t.Errorf("Close call %d returned with a start under way", i+1)
+			default:
+			}
+		}
+		r.mu.Lock()
+		ctx := r.startCtx
+		r.mu.Unlock()
+		if ctx.Err() == nil {
+			t.Error("Close left the start under way uncancelled")
+		}
+		close(gate)
+		<-first
+		<-second
+		if !r.session(1).isClosed() {
+			t.Fatal("Close returned with the engine still open")
+		}
+	})
 }
 
 // A wait that sleeps through an engine start ends within one tick of a

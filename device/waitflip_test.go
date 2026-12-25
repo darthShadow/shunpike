@@ -8,6 +8,7 @@ package device
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -166,18 +167,30 @@ func TestWaitsEndOnAFlip(t *testing.T) {
 		t.Run("a strict change that leaves Status as it was", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := newSearchRig(t)
+				// The flip wakes the reopen, which then drops its entry from the reopen
+				// request and so changes Status itself. A wait releases its budget before
+				// that, so holding the release shows Status as the flip alone left it.
+				held := make(chan struct{})
+				release := sync.OnceFunc(func() { close(held) })
+				defer release()
 				done := r.startListedReopen(func() {
 					r.c.SetLocalRoute(true)
 					r.c.SetStrict(true)
 					if err := r.c.DeferCredential(r.find(ActionCredential)[0].RequestID); err != nil {
 						t.Fatal(err)
 					}
+					r.c.budget = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+						ctx, cancel := bubbleBudget(ctx, d)
+						return ctx, func() { <-held; cancel() }
+					}
 				})
 				before := r.c.Status().Generation
 				r.c.SetStrict(false)
+				synctest.Wait() // the woken reopen is now held at its budget's release
 				if after := r.c.Status().Generation; after != before {
 					t.Fatalf("the flip changed Status (generation %d to %d); the case needs one that leaves it as it was", before, after)
 				}
+				release()
 				r.wantReopenEnded(done)
 			})
 		})

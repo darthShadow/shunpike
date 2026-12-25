@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -570,8 +574,20 @@ func TestReplacedRouteSurvivesTheEndOfTheOldOne(t *testing.T) {
 }
 
 func TestListenerClosesWhenTheLastRouteCloses(t *testing.T) {
-	up := &upstream{fn: func(r *http.Request) (*http.Response, error) { return reply(r, 200, "x") }}
-	g := newGateway(t, up, nil)
+	entered, closed, stopped, release := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var g *Gateway
+	up := &upstream{fn: func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/held" {
+			close(entered)
+			<-closed
+			g.Stop()
+			close(stopped)
+			<-release
+		}
+		return reply(r, 200, "x")
+	}}
+	g = newGateway(t, up, nil)
+	t.Cleanup(func() { close(release) })
 	if _, err := open(g, Spec{ID: "a", Host: "files.test", Resources: []Resource{{Path: "/a"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -585,6 +601,43 @@ func TestListenerClosesWhenTheLastRouteCloses(t *testing.T) {
 	g.Close(RouteRef{ID: "b"})
 	if g.Addr() != "" {
 		t.Fatal("the listener stayed bound with no route open")
+	}
+
+	// A request still being served when the last route closes is left to drain.
+	// Stop cuts the drain and returns, even when that request is its caller.
+	urls, err := open(g, Spec{ID: "c", Host: "files.test", Resources: []Resource{{Path: "/held"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(urls[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("tcp", u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\n\r\n", u.RequestURI(), u.Host); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(streamWait):
+		t.Fatal("the held request never reached upstream")
+	}
+	g.Close(RouteRef{ID: "c"})
+	close(closed)
+	select {
+	case <-stopped:
+	case <-time.After(drainTime / 2):
+		t.Fatal("Stop waited out the drain")
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(drainTime / 2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read after Stop = %v, want a closed connection", err)
 	}
 }
 
@@ -904,5 +957,100 @@ func TestSetWindowResizesTheWindowNowFilling(t *testing.T) {
 	}
 	if at, ok := g.Totals(ref); !ok || at.Bytes != 7000 || at.Read != 4200*time.Millisecond {
 		t.Fatalf("Totals = %+v, %v, want 7000 bytes over 4.2 s", at, ok)
+	}
+}
+
+// pacedBody is a response body of reads chunks of chunk bytes, each of which
+// takes step on clock, and which then ends with end.
+type pacedBody struct {
+	clock        *atomic.Int64
+	step         time.Duration
+	reads, chunk int
+	end          error
+}
+
+func (b *pacedBody) Read([]byte) (int, error) {
+	if b.reads == 0 {
+		return 0, b.end
+	}
+	b.reads--
+	b.clock.Add(int64(b.step))
+	return b.chunk, nil
+}
+
+func (b *pacedBody) Close() error { return nil }
+
+// A request's playback reading is what it has read over the time since it left:
+// as each of its first five seconds passes, and at an end within them.
+func TestPlaybackReadings(t *testing.T) {
+	const chunk = 32 << 10
+	type reading struct {
+		bps   int64
+		after time.Duration // from the request's start
+	}
+	for _, row := range []struct {
+		name    string
+		method  string
+		status  int
+		oneShot bool
+		wait    time.Duration // what upstream takes to answer
+		body    pacedBody
+		want    []reading
+	}{
+		{"a mark each second to the fifth", http.MethodGet, 200, false, 0, pacedBody{step: 500 * time.Millisecond, reads: 12, chunk: chunk, end: io.EOF}, []reading{
+			{524288, time.Second}, {524288, 2 * time.Second}, {524288, 3 * time.Second}, {524288, 4 * time.Second}, {524288, 5 * time.Second},
+		}},
+		{"a short segment reports at its end", http.MethodGet, 206, false, 0, pacedBody{step: 100 * time.Millisecond, reads: 2, chunk: chunk, end: io.EOF},
+			[]reading{{2621440, 200 * time.Millisecond}}},
+		{"an end after five seconds", http.MethodGet, 200, false, 0, pacedBody{step: 2700 * time.Millisecond, reads: 2, chunk: chunk, end: io.EOF}, nil},
+		{"under 64 KiB", http.MethodGet, 200, false, 0, pacedBody{step: 100 * time.Millisecond, reads: 2, chunk: chunk - 1, end: io.EOF}, nil},
+		{"a one-shot", http.MethodGet, 200, true, 0, pacedBody{step: 100 * time.Millisecond, reads: 2, chunk: chunk, end: io.EOF}, nil},
+		{"a HEAD", http.MethodHead, 200, false, 0, pacedBody{step: 100 * time.Millisecond, reads: 2, chunk: chunk, end: io.EOF}, nil},
+		{"a 404", http.MethodGet, 404, false, 0, pacedBody{step: 100 * time.Millisecond, reads: 2, chunk: chunk, end: io.EOF}, nil},
+		{"a read error", http.MethodGet, 200, false, 0, pacedBody{step: 100 * time.Millisecond, reads: 2, chunk: chunk, end: io.ErrUnexpectedEOF}, nil},
+		// The bytes wait in a buffer by the time they are read, which takes no time.
+		{"a body already waiting", http.MethodGet, 200, false, 2 * time.Second, pacedBody{reads: 2, chunk: chunk, end: io.EOF},
+			[]reading{{262144, 2 * time.Second}}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var clock atomic.Int64
+			clock.Store(int64(time.Hour))
+			start := time.Unix(0, clock.Load())
+			up := &upstream{fn: func(r *http.Request) (*http.Response, error) {
+				clock.Add(int64(row.wait))
+				body := row.body
+				body.clock = &clock
+				return &http.Response{StatusCode: row.status, Header: http.Header{}, Body: &body, Request: r}, nil
+			}}
+			var got []reading
+			g := newGateway(t, up, func(c *Config) {
+				c.Now = func() time.Time { return time.Unix(0, clock.Load()) }
+				c.Hooks.Playback = func(ref RouteRef, bps int64, reqStart, at time.Time) {
+					if ref != (RouteRef{ID: "p1"}) || !reqStart.Equal(start) {
+						t.Errorf("reading of %+v from %v, want p1 from %v", ref, reqStart, start)
+					}
+					got = append(got, reading{bps, at.Sub(reqStart)})
+				}
+			})
+			urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/f", OneShot: row.oneShot}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			func() {
+				// A read error aborts the player's connection by a panic.
+				defer func() {
+					if p := recover(); p != nil && p != http.ErrAbortHandler {
+						panic(p)
+					}
+				}()
+				do(g, row.method, urls[0], nil)
+			}()
+			if up.count() != 1 {
+				t.Fatalf("%d upstream requests, want 1", up.count())
+			}
+			if !slices.Equal(got, row.want) {
+				t.Errorf("readings = %v, want %v", got, row.want)
+			}
+		})
 	}
 }

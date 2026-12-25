@@ -33,29 +33,24 @@ const (
 	// It is the floor: a link with a long round trip gets a longer window (see
 	// SlowWindowFor).
 	//
-	// Set from conformance cell 2 (slow UDP), tuning run 2026-12-13, on the 150
-	// and 350 ms links. The window is the time a slow Direct path plays before
-	// the rule can act, so the player's start buffer has to outlast it plus the
-	// sample. At 3 s the rule switched to regular on every link and left the
-	// control link on Direct.
-	SlowWindow = 3 * time.Second
+	// Two low windows in a row start the automatic speed check, so the pair is
+	// the time a slow Direct path runs before the rule can act, and a consumer's
+	// start buffer has to outlast it plus the check. The pair's 3 s were set
+	// from conformance cell 2 (slow UDP), tuning run 2026-12-13, on the 150 and
+	// 350 ms links.
+	SlowWindow = 1500 * time.Millisecond
 	// SlowWindowRTTs is how many round trips of the direct path a goodput window
 	// spans, once that is longer than SlowWindow. A cold QUIC connection needs a
 	// number of round trips to ramp, not a number of seconds. A starting value for
 	// the lab to set.
-	SlowWindowRTTs = 16
+	SlowWindowRTTs = 8
 	// MaxSlowWindow caps the window, and so the read time a slow Direct path plays
 	// before the rule can act. It binds above a 625 ms round trip. A starting
 	// value for the lab to set.
-	MaxSlowWindow = 10 * time.Second
+	MaxSlowWindow = 5 * time.Second
 	// MinSinceRead is the least direct read time after a low window that counts
 	// as evidence the path recovered. A starting value for the lab to set.
 	MinSinceRead = time.Second
-	// SlowMarginPct is how far a regular reading must exceed the direct one, in
-	// percent of the direct reading, to demote a route.
-	SlowMarginPct = 125
-	// ReadingTTL is how long a reading counts as fresh.
-	ReadingTTL = 5 * time.Minute
 	// DirectUnavailableCooldown is the lifetime of the direct_unavailable fact.
 	DirectUnavailableCooldown = time.Minute
 	// UDPBlockedExpiry is the lifetime of the udp_blocked fact.
@@ -70,19 +65,7 @@ const (
 	// EnrollRetryMax caps the enrollment back-off. A starting value for the lab to
 	// set.
 	EnrollRetryMax = time.Minute
-	// SampleMaxBytes and SampleMaxMs cap the read an ActionSample asks for.
-	//
-	// Set from conformance cell 2 (slow UDP), tuning run 2026-12-13. On the 40
-	// ms link the byte cap ends the sample in about 0.4 s (4 MiB at about 88
-	// Mbit/s). On the 350 ms link with 1 percent loss a cold sample is slow to
-	// start, so the time cap is the longer 8 s and it still leaves the reading
-	// a lower bound. At 350 ms the player stalled 3.1 to 3.8 s before the
-	// switch whatever the cap, because the window plus the sample outlast its
-	// start buffer there; a shorter cap does not remove that stall.
-	SampleMaxBytes = 4 << 20
-	SampleMaxMs    = 8_000
-	// SampleMinBytes is the least body a regular sample must read to count. A
-	// smaller sample is retired as a failed one. A starting value for the lab to
-	// set.
-	SampleMinBytes = 256 << 10
+	// MinCheckKbps is the least need the automatic speed check tests: a speed
+	// test server refuses a lower rate.
+	MinCheckKbps = 100
 )

@@ -6,12 +6,14 @@ package device
 // carries it lands between two ticks and the next settle comes from a caller.
 
 import (
+	"errors"
 	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/darthShadow/shunpike/device/internal/policy"
+	"github.com/darthShadow/shunpike/engine/coordclient"
 )
 
 // newEvidenceRig is a Client in a bubble whose search began with a credential of
@@ -86,6 +88,28 @@ func TestARenewalAfterExpiryRestartsTheEvidence(t *testing.T) {
 		r.setTicket(renew[0].RequestID, time.Hour)
 		r.wantReason(policy.ReasonPathUnconfirmed)
 		r.step(policy.PathSearchBound)
+		r.wantReason(policy.ReasonPathNotFound)
+	})
+}
+
+// A coordination request that fails stops the evidence: no memo forms while it
+// stands failed, and a full bound counts from the next success of its kind.
+func TestAFailedRequestStopsTheEvidence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newEvidenceRig(t, time.Hour)
+		r.c.SetKeepWarm(true)
+		r.step(2 * time.Second)
+		result := r.session(1).lastOpts().Result
+		result(coordclient.Result{Op: "netmap", Err: errors.New("no answer")})
+		r.step(2 * policy.PathSearchBound)
+		r.wantReason(policy.ReasonPathUnconfirmed)
+		result(coordclient.Result{Op: "register", Code: http.StatusNoContent})
+		r.step(policy.PathSearchBound)
+		r.wantReason(policy.ReasonPathUnconfirmed)
+		result(coordclient.Result{Op: "netmap", Code: http.StatusOK})
+		r.step(policy.PathSearchBound - time.Second)
+		r.wantReason(policy.ReasonPathUnconfirmed)
+		r.step(time.Second)
 		r.wantReason(policy.ReasonPathNotFound)
 	})
 }
