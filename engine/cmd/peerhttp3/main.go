@@ -1,6 +1,6 @@
 // Command peerhttp3 runs a server or a timed client over a static peer graph.
-// A throughput run downloads through the peer services of engine/peersvc; a
-// range run requests a file over HTTP/3.
+// A throughput run downloads from the server's /bench handler and a range run
+// requests a file, both over HTTP/3.
 package main
 
 import (
@@ -18,12 +18,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,29 +33,12 @@ import (
 	"github.com/darthShadow/shunpike/coordination/protocol"
 	"github.com/darthShadow/shunpike/engine"
 	"github.com/darthShadow/shunpike/engine/peerhttp3"
-	"github.com/darthShadow/shunpike/engine/peersvc"
 )
 
-// The server's test budget. The command runs between two peers that lease
-// each other, so a client may ask for any transfer a run needs. The limits only
-// keep a request in range, and run checks the client's flags against them.
-const (
-	maxTestBytes = 1 << 50
-	maxTestTime  = time.Hour
-	// busySettle is how long a measured download after a path-changed warm-up
-	// retries a busy refusal, and busyRetry the pause between tries. The
-	// responder frees the slot within its one second of write grace.
-	busySettle = 3 * time.Second
-	busyRetry  = 50 * time.Millisecond
+var (
+	errPathChanged = errors.New("path changed during the download")
+	errTimeUp      = errors.New("download time is up")
 )
-
-var testBudget = peersvc.Budget{
-	Bytes:         1 << 60,
-	Window:        24 * time.Hour,
-	MaxBytes:      maxTestBytes,
-	MaxTime:       maxTestTime,
-	MaxConcurrent: 1024,
-}
 
 type identity struct {
 	protocol.Registration
@@ -109,9 +94,6 @@ func run(ctx context.Context, o options) error {
 	if (o.role != "server" && o.role != "client") || (o.mode != "throughput" && o.mode != "range") || o.port > 65535 || o.timeout <= 0 || o.duration < 0 || o.warmup < 0 || o.waitDirect < 0 || o.bytes <= 0 || o.warmupBytes < 0 {
 		return errors.New("invalid role, mode, port, duration or byte count")
 	}
-	if o.mode == "throughput" && (o.bytes > maxTestBytes || o.warmupBytes > maxTestBytes || o.duration > maxTestTime || o.warmup > maxTestTime) {
-		return fmt.Errorf("a throughput transfer takes at most %d bytes and %v", int64(maxTestBytes), maxTestTime)
-	}
 	p := engine.DefaultDialPolicy()
 	if o.role == "server" {
 		p = engine.DefaultAcceptPolicy()
@@ -159,22 +141,13 @@ func run(ctx context.Context, o options) error {
 				return err
 			}
 		}
-		// Both protocols are registered before the peer's lease exists, so no
-		// admitted connection can find one missing.
-		s, err := peerhttp3.NewServer(e, peerhttp3.H3(), mediaHandler(o.media))
+		// The protocol is registered before the peer's lease exists, so no
+		// admitted connection can find it missing.
+		s, err := peerhttp3.NewServer(e, peerhttp3.H3(), routes(o.media))
 		if err != nil {
 			return err
 		}
 		defer func() { _ = s.Close() }()
-		responder, err := peersvc.NewResponder(e, peersvc.Options{Budget: testBudget})
-		if err != nil {
-			return err
-		}
-		svc, err := responder.Serve()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = svc.Close() }()
 	}
 	ep := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), e.LocalPort())
 	if o.advertise != "" {
@@ -236,19 +209,14 @@ func run(ctx context.Context, o options) error {
 			return err
 		}
 	}
+	tr := &peerhttp3.Transport{Engine: e, Policy: p, Resolve: func(host string) (protocol.NodeKey, string, bool) {
+		return peer.NodeKey, peer.Pin, host == "peer.invalid"
+	}}
+	defer func() { _ = tr.Close() }()
 	if o.mode == "range" {
-		tr := &peerhttp3.Transport{Engine: e, Policy: p, Resolve: func(host string) (protocol.NodeKey, string, bool) {
-			return peer.NodeKey, peer.Pin, host == "peer.invalid"
-		}}
-		defer func() { _ = tr.Close() }()
 		return rangeTransfer(setup, o, e, peer.NodeKey, tr)
 	}
-	c, err := peersvc.Dial(e, peer.NodeKey, peer.Pin, p)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	return throughput(setup, o, e, peer.NodeKey, c)
+	return throughput(setup, o, e, peer.NodeKey, tr)
 }
 
 // waitDirect returns when the peer's path is direct, or the context or d ends
@@ -331,9 +299,11 @@ func serverIdentity() (*tls.Config, string, error) {
 	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: k}}}, base64.StdEncoding.EncodeToString(sum[:]), nil
 }
 
-// mediaHandler serves the file at path with range support at /media.
-func mediaHandler(media string) http.Handler {
+// routes serves the file at media with range support at /media, and the bench
+// payload at /bench.
+func routes(media string) http.Handler {
 	mux := http.NewServeMux()
+	mux.Handle("GET /bench", benchHandler())
 	mux.HandleFunc("GET /media", func(w http.ResponseWriter, r *http.Request) {
 		if media == "" {
 			http.NotFound(w, r)
@@ -355,48 +325,123 @@ func mediaHandler(media string) http.Handler {
 	return mux
 }
 
-// throughput downloads through the peer services on one connection and reports
-// what the client counted. An exact transfer of o.bytes follows an unmeasured
-// download of o.warmupBytes; a timed one of o.duration follows an unmeasured
-// one of o.warmup. The measured download fails if the peer's path changes during
-// it, since its bytes no longer belong to one path. A path change during the
-// warm-up only shortens the warm-up.
-func throughput(ctx context.Context, o options, e *engine.Engine, k protocol.NodeKey, c *peersvc.Client) error {
-	timed := o.duration > 0
-	warm := peersvc.TestRequest{Bytes: o.warmupBytes, Time: maxTestTime}
-	measured := peersvc.TestRequest{Bytes: o.bytes, Time: maxTestTime}
-	if timed {
-		warm = peersvc.TestRequest{Bytes: maxTestBytes, Time: o.warmup}
-		measured = peersvc.TestRequest{Bytes: maxTestBytes, Time: o.duration}
+// benchHandler sends as many random bytes as the query's bytes asks for, or
+// fewer if the client ends the request first.
+func benchHandler() http.HandlerFunc {
+	block := make([]byte, 64<<10)
+	_, _ = rand.Read(block) // never fails since Go 1.24
+	return func(w http.ResponseWriter, r *http.Request) {
+		left, err := strconv.ParseInt(r.URL.Query().Get("bytes"), 10, 64)
+		if err != nil || left <= 0 {
+			http.Error(w, "bytes must be a positive number", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		for left > 0 {
+			n, err := w.Write(block[:min(int64(len(block)), left)])
+			if err != nil {
+				return
+			}
+			left -= int64(n)
+		}
 	}
-	var settling bool
-	if (timed && o.warmup > 0) || (!timed && o.warmupBytes > 0) {
-		_, err := c.Download(ctx, warm)
-		settling = errors.Is(err, peersvc.ErrPathChanged)
-		if err != nil && !settling {
+}
+
+// throughput downloads /bench on one connection and reports what the client
+// counted. An exact transfer of o.bytes follows an unmeasured download of
+// o.warmupBytes; a timed one of o.duration follows an unmeasured one of
+// o.warmup. The measured download fails if the peer's path changes during it,
+// since its bytes no longer belong to one path. A path change during the warm-up
+// only shortens the warm-up.
+func throughput(ctx context.Context, o options, e *engine.Engine, k protocol.NodeKey, tr http.RoundTripper) error {
+	size, warmSize, warmTime := o.bytes, o.warmupBytes, time.Duration(0)
+	if o.duration > 0 {
+		// A timed run has no byte limit: its time ends each download.
+		size, warmSize, warmTime = math.MaxInt64, math.MaxInt64, o.warmup
+		if o.warmup == 0 {
+			warmSize = 0
+		}
+	}
+	if warmSize > 0 {
+		if _, _, err := download(ctx, e, k, tr, warmSize, warmTime); err != nil && !errors.Is(err, errPathChanged) {
 			return fmt.Errorf("warm-up: %w", err)
 		}
 	}
-	res, err := c.Download(ctx, measured)
-	// A warm-up that stopped on a path change leaves the responder's test
-	// running until the responder sees the cancel, and it runs one test at a
-	// time for this client. The measured test then meets ErrBusy for a moment,
-	// so it waits for the slot instead of failing the run.
-	for end := time.Now().Add(busySettle); settling && errors.Is(err, peersvc.ErrBusy) && time.Now().Before(end); {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(busyRetry):
-		}
-		res, err = c.Download(ctx, measured)
-	}
+	count, elapsed, err := download(ctx, e, k, tr, size, o.duration)
 	if err != nil {
 		return err
 	}
-	if !timed && res.Bytes != o.bytes {
-		return fmt.Errorf("received %d bytes, want %d", res.Bytes, o.bytes)
+	return summarize(e, k, count, elapsed)
+}
+
+// download is fetch on one path of the peer k: it ends at once with
+// errPathChanged if that path changes.
+func download(ctx context.Context, e *engine.Engine, k protocol.NodeKey, tr http.RoundTripper, size int64, d time.Duration) (int64, time.Duration, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// The watch starts before the epoch is read, so no change falls between.
+	events := e.WatchLinks(ctx)
+	epoch := e.Link(k).Epoch
+	go func() {
+		for ev := range events {
+			if ev.Peer == k && ev.Epoch != epoch {
+				cancel(errPathChanged)
+				return
+			}
+		}
+	}()
+	count, elapsed, err := fetch(ctx, cancel, tr, size, d)
+	if e.Link(k).Epoch != epoch {
+		err = errPathChanged
 	}
-	return summarize(e, k, res.Bytes, res.Elapsed)
+	return count, elapsed, err
+}
+
+// fetch reads size bytes of /bench, and fails if fewer arrive. A positive d ends
+// the transfer normally, with what arrived, d after the response headers; cancel
+// ends ctx for it. It returns the bytes it counted and the time from the first
+// of them to the last.
+func fetch(ctx context.Context, cancel context.CancelCauseFunc, tr http.RoundTripper, size int64, d time.Duration) (int64, time.Duration, error) {
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://peer.invalid/bench?bytes="+strconv.FormatInt(size, 10), nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	res, err := tr.RoundTrip(r)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return 0, 0, fmt.Errorf("HTTP status %d", res.StatusCode)
+	}
+	if d > 0 {
+		timer := time.AfterFunc(d, func() { cancel(errTimeUp) })
+		defer timer.Stop()
+	}
+	var count int64
+	var first, last time.Time
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := res.Body.Read(buf)
+		if n > 0 {
+			last = time.Now()
+			if count == 0 {
+				first = last
+			}
+			count += int64(n)
+		}
+		if err == nil {
+			continue
+		}
+		timeUp := errors.Is(context.Cause(ctx), errTimeUp) && count > 0
+		switch {
+		case timeUp, errors.Is(err, io.EOF) && count == size:
+			err = nil
+		case errors.Is(err, io.EOF):
+			err = fmt.Errorf("received %d bytes, want %d", count, size)
+		}
+		return count, last.Sub(first), err
+	}
 }
 
 // rangeTransfer requests o.path with a byte range over HTTP/3 and reports what
