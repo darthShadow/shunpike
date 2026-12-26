@@ -57,7 +57,9 @@ type Config[S Session] struct {
 	// The controller's Close cancels ctx while the start runs; ctx stays live
 	// after a start returns, so an engine may bind its lifetime to it.
 	Start func(ctx context.Context) (S, error)
-	// Changed is called after the engine starts or stops, outside the lock.
+	// Changed is called after the engine starts or stops, after a start that
+	// fails or is discarded, and when a reconcile forgets a failed start. It runs
+	// outside the lock, and never after Close has returned.
 	Changed func()
 	// OnError receives a failed start.
 	OnError func(error)
@@ -82,6 +84,8 @@ type Controller[S Session] struct {
 	// not demand remains.
 	stale    bool
 	starting bool
+	// startFailed records a failed start; see StartFailed.
+	startFailed bool
 	// cancelStart cancels the start under way; nil when none runs.
 	cancelStart    context.CancelFunc
 	gen            int64
@@ -99,8 +103,8 @@ type Controller[S Session] struct {
 	routes         map[string]struct{}
 	lastTick       time.Time
 	rebindBy       time.Time
-	// busy counts the starts and releases that have not finished; idle wakes
-	// Close when it falls to zero.
+	// busy counts the starts, releases and reports of a forgotten failure that
+	// have not finished; idle wakes Close when it falls to zero.
 	busy int
 	idle *sync.Cond
 }
@@ -121,6 +125,7 @@ func New[S Session](c Config[S]) *Controller[S] {
 // Committed registers a committed intent: use starts now.
 func (c *Controller[S]) Committed() {
 	c.mu.Lock()
+	c.forgetEndedLocked()
 	c.committedUntil = c.now().Add(CommittedTTL)
 	c.mu.Unlock()
 	c.reconcile()
@@ -132,6 +137,7 @@ func (c *Controller[S]) Committed() {
 // repeats inside that time do not extend it.
 func (c *Controller[S]) Likely(allow bool) {
 	c.mu.Lock()
+	c.forgetEndedLocked()
 	now := c.now()
 	if allow && c.cfg.Column == ColdMisses && !now.Before(c.likelyUntil) {
 		c.likelyUntil = now.Add(LikelyTTL)
@@ -151,6 +157,7 @@ func (c *Controller[S]) CancelLikely() {
 // Open registers a route's demand and ends the committed intent that led to it.
 func (c *Controller[S]) Open(id string) {
 	c.mu.Lock()
+	c.forgetEndedLocked()
 	c.routes[id] = struct{}{}
 	c.committedUntil = time.Time{}
 	c.mu.Unlock()
@@ -201,6 +208,7 @@ func (c *Controller[S]) SetVisible(visible bool) {
 // MarkVisible records visibility, as SetVisible does.
 func (c *Controller[S]) MarkVisible(visible bool) {
 	c.mu.Lock()
+	c.forgetEndedLocked()
 	c.hidden = !visible
 	c.mu.Unlock()
 }
@@ -209,6 +217,7 @@ func (c *Controller[S]) MarkVisible(visible bool) {
 // Tick or Reconcile acts on it. A controller starts eligible.
 func (c *Controller[S]) MarkEligible(eligible bool) {
 	c.mu.Lock()
+	c.forgetEndedLocked()
 	c.eligible = eligible
 	c.mu.Unlock()
 }
@@ -218,6 +227,7 @@ func (c *Controller[S]) MarkEligible(eligible bool) {
 // A controller starts passive.
 func (c *Controller[S]) MarkPassive(passive bool) {
 	c.mu.Lock()
+	c.forgetEndedLocked()
 	c.passive = passive
 	c.mu.Unlock()
 }
@@ -227,6 +237,7 @@ func (c *Controller[S]) MarkPassive(passive bool) {
 // no hold.
 func (c *Controller[S]) MarkHeld(held bool) {
 	c.mu.Lock()
+	c.forgetEndedLocked()
 	c.held = held
 	c.mu.Unlock()
 }
@@ -258,16 +269,18 @@ func (c *Controller[S]) MarkStale() {
 }
 
 // staleLocked marks the running engine stale and ends the generation, so a start
-// under way is discarded when it returns.
+// under way is discarded when it returns, and forgets a failed start.
 func (c *Controller[S]) staleLocked() {
 	c.gen++
 	c.stale = c.has
+	c.startFailed = false
 }
 
 // MarkBlocked keeps the engine off until t, as a udp_blocked fact does. The zero
 // time lifts the block, as a new route epoch does.
 func (c *Controller[S]) MarkBlocked(until time.Time) {
 	c.mu.Lock()
+	c.forgetEndedLocked()
 	c.blockedUntil = until
 	c.mu.Unlock()
 }
@@ -279,6 +292,31 @@ func (c *Controller[S]) Wants() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.wantLocked(c.now())
+}
+
+// StartFailed reports that a start failed and no engine has been kept since,
+// while demand still asks for one. A start that Close cancelled, or that
+// MarkStale or MarkEnabled(false) replaced, does not count. It stays true through
+// the retries, and ends when an engine is kept, when demand ends, on MarkStale,
+// on MarkEnabled(false) and on Close.
+func (c *Controller[S]) StartFailed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.startFailed && c.wantLocked(c.now())
+}
+
+// forgetEndedLocked forgets a failed start whose demand has ended, so that
+// demand which comes later does not inherit it. Demand can end unseen: a time
+// limit lapses with no call, and a Mark call does not look after its change. So
+// every call that can bring demand back while a failure is recorded runs it
+// before that change. MarkEnabled needs none: disabling forgets the failure, and
+// none is recorded while disabled. It reports whether it forgot one.
+func (c *Controller[S]) forgetEndedLocked() bool {
+	if !c.startFailed || c.wantLocked(c.now()) {
+		return false
+	}
+	c.startFailed = false
+	return true
 }
 
 // Column returns the column the controller follows.
@@ -326,7 +364,7 @@ func (c *Controller[S]) Restart() {
 }
 
 // Close releases the engine for good. It cancels a start under way and returns
-// once every start and release has finished.
+// once every start, release and Changed call has finished.
 func (c *Controller[S]) Close() {
 	c.mu.Lock()
 	c.closed = true
@@ -438,6 +476,12 @@ func (c *Controller[S]) changed() {
 // reconcile starts or releases the engine to match demand.
 func (c *Controller[S]) reconcile() {
 	c.mu.Lock()
+	// A forgotten failure is a change to report. Close waits for the call, and a
+	// closed controller makes none.
+	forgot := c.forgetEndedLocked() && !c.closed
+	if forgot {
+		c.busy++
+	}
 	now := c.now()
 	want := c.wantLocked(now)
 	var old S
@@ -460,6 +504,10 @@ func (c *Controller[S]) reconcile() {
 		c.busy++
 	}
 	c.mu.Unlock()
+	if forgot {
+		c.changed()
+		c.done()
+	}
 	if async {
 		go c.release(old, had)
 	} else {
@@ -481,18 +529,25 @@ func (c *Controller[S]) start(ctx context.Context, gen int64) {
 	c.mu.Lock()
 	c.starting, c.cancelStart = false, nil
 	if err != nil {
-		c.retryAt = c.now().Add(StartRetry)
+		replaced := gen != c.gen
+		if ctx.Err() == nil && !replaced {
+			c.retryAt = c.now().Add(StartRetry)
+			c.startFailed = true
+		}
 		closed := c.closed
 		c.mu.Unlock()
 		if !closed && c.cfg.OnError != nil {
 			c.cfg.OnError(err)
 		}
 		c.changed()
+		if replaced {
+			c.reconcile() // the successor starts without waiting for a tick
+		}
 		return
 	}
 	keep := gen == c.gen && c.wantLocked(c.now())
 	if keep {
-		c.sess, c.has = s, true
+		c.sess, c.has, c.startFailed = s, true, false
 	}
 	c.mu.Unlock()
 	if !keep {

@@ -18,9 +18,8 @@ import (
 const (
 	// routeID names the route the example opens for its two resources.
 	routeID = "example"
-	// directWait is how long fetch lets the direct path come up before it stages
-	// the route. StageRoute itself waits only a few seconds, less than a path can
-	// take right after enrollment.
+	// directWait is how long a speed test lets the direct path come up before it
+	// starts.
 	directWait = 20 * time.Second
 )
 
@@ -74,7 +73,15 @@ func (c *client) fetch(ctx context.Context) bool {
 // fetchDirect reads the resources through a route of the device package, and
 // refuses a result that the engine did not confirm as direct.
 func (c *client) fetchDirect(ctx context.Context) (n int64, sum string, err error) {
-	c.waitDirect(ctx)
+	// AwaitPath registers demand, so an engine that stopped for lack of it starts
+	// again, and waits while a direct path can still be found. Waiting on Status
+	// alone asks for nothing, and no path comes while the engine is off.
+	if err := c.dev.AwaitPath(ctx); err != nil {
+		return 0, "", fmt.Errorf("wait for the direct path: %w", err)
+	}
+	if a := c.dev.Advise(ctx); !a.Direct {
+		return 0, "", fmt.Errorf("the advice is regular: %s", a.Reason)
+	}
 	staged, err := c.dev.StageRoute(ctx, device.Route{
 		ID:        routeID,
 		Wait:      true,
@@ -104,9 +111,9 @@ func (c *client) fetchDirect(ctx context.Context) (n int64, sum string, err erro
 }
 
 // waitDirect returns once the device package reports the direct path, or after
-// directWait or ctx, whichever ends first. It reports nothing: a path that never
-// comes makes StageRoute fail, and fetch then reads over the regular stack, and
-// a speed test reports its own error or the path it started on.
+// directWait or ctx, whichever ends first. It asks for nothing, so its caller
+// registers an intent first. It reports nothing: a speed test reports its own
+// error or the path it started on.
 func (c *client) waitDirect(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, directWait)
 	defer cancel()

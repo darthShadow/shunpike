@@ -525,9 +525,10 @@ func (h *Host) SetAdvertisedEndpoints(eps []netip.AddrPort) error {
 //  7. Detach from the Coordination, which then accepts the next Start.
 //
 // The Coordination and its signaling region stay open. Shutdown returns ctx's
-// error when the drain did not finish, joined with any other failure. A second
-// call, or a call after Close, waits for the first stop and returns its result,
-// or ctx's error if ctx ends first.
+// error when the drain did not finish, joined with any other failure. Engine
+// close waits for every protocol handler to return, so a handler that hangs
+// makes Shutdown outlast ctx. A second call, or a call after Close, waits for
+// the first stop and returns its result, or ctx's error if ctx ends first.
 func (h *Host) Shutdown(ctx context.Context) error { return h.stop(ctx, true) }
 
 // Close stops the Host at once, for a lost packet permit or a failed Start of its

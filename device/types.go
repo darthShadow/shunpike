@@ -168,6 +168,29 @@ type Action struct {
 // without its local-network permission.
 const FactLocalNetworkDenied = "local_network_denied"
 
+// The Status facts that name a failure behind a missing direct path. Show them
+// to a user or in a report while Direct is missing, and never act on them. They
+// only report: no advice, path search, retry or wait reads them. The failures
+// behind them still count, as when coordination that is not working keeps
+// path_not_found out of AdviceReason.
+//
+// Neither says why, and neither carries an error or a status code;
+// Config.Logger gets those. An absent fact does not mean that nothing is wrong.
+// Both clear when demand for the engine ends, so a caller that wants them in a
+// report reads them before demand ends.
+const (
+	// FactEngineFailed says that the engine, which carries the direct path,
+	// failed to start and has not started since. It stays through the retries.
+	FactEngineFailed = "engine_failed"
+	// FactCoordinationFailed says that the latest registration or peer-list
+	// request to the coordination service failed. A request says nothing until it
+	// is answered or times out (15 s for a registration, 35 s for the peer list),
+	// nor does one that a network change interrupted. A failing signaling
+	// connection does not set it. Stopped coordination, as a 401 or a status in
+	// Host.StopOn stops it, shows nothing.
+	FactCoordinationFailed = "coordination_failed"
+)
+
 // Status is the Client's state as labels: it carries no engine, socket or
 // timer. Generation changes whenever anything else in Status does.
 type Status struct {
@@ -193,10 +216,12 @@ type Status struct {
 	// Enrolled says a credential counts for advice now: set, unexpired, and not
 	// stopped from counting by a strict-mode change or a refusal.
 	Enrolled bool
-	// Facts are the live network facts, sorted: udp_blocked, udp_slow,
-	// direct_unavailable and local_network_denied. The last one says the OS
-	// denied a send to the local network, so the engine skips local candidates
-	// until the route epoch changes; it never changes advice.
+	// Facts are the live network facts and failures, sorted: udp_blocked,
+	// udp_slow, direct_unavailable, local_network_denied, engine_failed and
+	// coordination_failed. local_network_denied says the OS denied a send to the
+	// local network, so the engine skips local candidates until the route epoch
+	// changes; it never changes advice. FactEngineFailed describes the two
+	// failures.
 	Facts []string
 	// LowPower mirrors the OS's low power switch. It changes no advice: low power
 	// skips an IntentLikely pre-warm and suspends a SetKeepWarm hold.

@@ -197,12 +197,31 @@ func (c *cutConn) Write(p []byte) (int, error) {
 }
 
 // A network change leaves the client's connections dead. The engine's rebind
-// makes both the held netmap request and the next registration use new ones.
+// makes both the held netmap request and the next registration use new ones,
+// and a request it interrupts is not reported as failed.
 func TestClientLeavesDeadConnectionsOnRebind(t *testing.T) {
 	s := newStub(t)
+	// A netmap request that names a version stays in flight until the client
+	// drops it.
+	held := func(r *http.Request) (int, string) {
+		if r.URL.Query().Has("version") {
+			<-r.Context().Done()
+		}
+		return 0, ""
+	}
+	s.reply.Store(&held)
 	e := idleEngine(t)
+	var mu sync.Mutex
+	var failed []coordclient.Result
+	result := func(r coordclient.Result) {
+		if r.Err != nil {
+			mu.Lock()
+			defer mu.Unlock()
+			failed = append(failed, r)
+		}
+	}
 	var network cuttable
-	err := coordclient.Run(t.Context(), coordclient.Options{BaseURL: s.srv.URL, TLSConfig: tlsFor(s.srv), DialContext: network.dial}, e)
+	err := coordclient.Run(t.Context(), coordclient.Options{BaseURL: s.srv.URL, TLSConfig: tlsFor(s.srv), DialContext: network.dial, Result: result}, e)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +232,12 @@ func TestClientLeavesDeadConnectionsOnRebind(t *testing.T) {
 	waitFor(t, "a netmap request after the rebind", 3*time.Second, func() bool { return len(s.seen("/netmap")) > netmaps })
 	// The stub asks for a registration every three seconds.
 	waitFor(t, "a registration after the rebind", 6*time.Second, func() bool { return len(s.seen("/registration")) > registrations })
+	// The interrupted request has been sent again, so a report of it is in.
+	mu.Lock()
+	defer mu.Unlock()
+	if len(failed) > 0 {
+		t.Errorf("a clean switch reported failed requests: %+v", failed)
+	}
 }
 
 func TestClientSendsOnlyGivenHeaders(t *testing.T) {

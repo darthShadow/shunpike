@@ -103,6 +103,8 @@ If uploads are slow while downloads are normal, set `TS_DEBUG_DISABLE_UDP_GSO=tr
 
 Shunpike releases use `vX.Y.Z` tags. A fork tag is `<upstream version>-shunpike.<N>`: `v0.64.1-shunpike.1` is the first release over quic-go `v0.64.1`. `N` numbers the fork's releases over that upstream version. Between releases, Shunpike's `main` may pin a commit of a fork's `main` by pseudo-version. At a release, the `replace` lines name the fork tags that the release builds against, except for a fork under its fallback: its `main` sits on an upstream head commit that no upstream release carries yet, its `PATCHES.md` names that commit in its `Base:` line, and the release pins it by pseudo-version with no fork tag. Each fork's `PATCHES.md` says when its `main` may do that. Before tagging a release, run `bash scripts/check-ci.sh --release`; CI runs the same rule when it builds a tag.
 
+Pin a version. The Go API changes in v0.5, including `host` and `device`. The v0.5 server also accepts the coordination wire format used by v0.2 through v0.4 clients. Upgrade those clients before moving the server to v0.6, which drops that format.
+
 ## Checks
 
 CI runs these checks from the repository root with `GOTOOLCHAIN=local` and `GOWORK=off`.

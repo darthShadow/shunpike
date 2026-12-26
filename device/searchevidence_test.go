@@ -8,6 +8,7 @@ package device
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -112,4 +113,55 @@ func TestAFailedRequestStopsTheEvidence(t *testing.T) {
 		r.step(time.Second)
 		r.wantReason(policy.ReasonPathNotFound)
 	})
+}
+
+// coordination_failed is a Status fact while the latest registration or peer-list
+// request stands failed. A success of its own kind clears each. A stopped run
+// shows nothing, and writes nothing later. It changes no advice, and the facts
+// stay sorted.
+func TestAFailedRequestIsAStatusFact(t *testing.T) {
+	r := newRig(t, nil)
+	r.ready()
+	r.session(1).denyLocalNetwork()
+	r.c.mu.Lock()
+	r.c.state.Note(r.c.state.Epoch(), policy.UDPSlow, r.now())
+	r.c.mu.Unlock()
+	before := r.c.Status()
+	result := r.session(1).lastOpts().Result
+	fail := func(op string) { result(coordclient.Result{Op: op, Err: errRefused}) }
+	succeed := func(op string) { result(coordclient.Result{Op: op, Code: http.StatusOK}) }
+	want := func(failed bool, when string) {
+		t.Helper()
+		facts := []string{"local_network_denied", "udp_slow"}
+		if failed {
+			facts = slices.Insert(facts, 0, "coordination_failed")
+		}
+		st := r.c.Status()
+		if !slices.Equal(st.Facts, facts) {
+			t.Fatalf("%s: facts = %v, want %v", when, st.Facts, facts)
+		}
+		if st.Advice != before.Advice || st.AdviceReason != before.AdviceReason {
+			t.Fatalf("%s: advice %q %q, want %q %q", when, st.Advice, st.AdviceReason, before.Advice, before.AdviceReason)
+		}
+	}
+
+	want(false, "no request has failed")
+	for _, kind := range [][2]string{{"register", "netmap"}, {"netmap", "register"}} {
+		failing, other := kind[0], kind[1]
+		fail(failing)
+		want(true, failing+" failed")
+		succeed(other)
+		want(true, other+" succeeded while "+failing+" stands failed")
+		succeed(failing)
+		want(false, failing+" succeeded")
+	}
+
+	fail("register")
+	fail("netmap")
+	// A 401 stops the run, and its credential with it.
+	result(coordclient.Result{Op: "netmap", Code: http.StatusUnauthorized, Err: errRefused})
+	before = r.c.Status()
+	want(false, "the run stopped")
+	fail("register")
+	want(false, "the stopped run reported again")
 }

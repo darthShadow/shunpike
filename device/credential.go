@@ -218,8 +218,9 @@ func (c *Client) retryEnrollLocked(now time.Time) {
 
 // RotateKey answers requestID by making a new node key. The credential bound to
 // the old key stops counting and ActionCredential "key_rotated" is raised for
-// the new one. The engine restarts with the new key. It returns ErrStale when the
-// request was superseded.
+// the new one. The engine restarts with the new key. Save the bytes returned by
+// NodeKey before enrolling the new key from that action, or a restart will lose
+// it. It returns ErrStale when the request was superseded.
 func (c *Client) RotateKey(requestID string) error {
 	c.mu.Lock()
 	if err := c.answerLocked(requestID); err != nil {

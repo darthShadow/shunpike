@@ -29,7 +29,9 @@ const (
 // Logger nil discards logs. MaxDevicesPerAccount zero selects 32.
 // HoldTimeout must stay below protocol.NetmapRequestTimeout, and LeaseDuration,
 // in the whole seconds a netmap carries, must be more than twice HoldTimeout plus
-// one second.
+// one second. New does not check PresenceTTL against RefreshInterval: leave
+// margin above RefreshInterval (30 s by default), or healthy devices expire
+// between registration refreshes.
 type Options struct {
 	Store                Store
 	Regions              []protocol.Region

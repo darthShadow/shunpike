@@ -429,3 +429,50 @@ func TestAStartThatStraddlesADisableIsDiscarded(t *testing.T) {
 	until("the old engine to close", first.closed.Load)
 	until("a new engine", func() bool { return starts.Load() == 2 && c.State() == "active" })
 }
+
+// A failed start is forgotten with the demand it served, whichever way demand
+// ends and comes back, also when no tick saw it gone.
+func TestAFailedStartDoesNotOutliveItsDemand(t *testing.T) {
+	held := func(h *harness) { h.c.MarkHeld(true); h.c.Reconcile() }
+	committed := func(h *harness) { h.c.Committed() }
+	lapse := func(h *harness) { h.now = h.now.Add(CommittedTTL + time.Second) } // no tick
+	for _, tc := range []struct {
+		name             string
+		begin, end, back func(h *harness)
+	}{
+		{"visibility", held, func(h *harness) { h.c.MarkVisible(false) }, func(h *harness) { h.c.MarkVisible(true) }},
+		{"eligibility", committed, func(h *harness) { h.c.MarkEligible(false) }, func(h *harness) { h.c.MarkEligible(true) }},
+		{"passivity", held, func(h *harness) { h.c.MarkPassive(false) }, func(h *harness) { h.c.MarkPassive(true) }},
+		{"hold", held, func(h *harness) { h.c.MarkHeld(false) }, func(h *harness) { h.c.MarkHeld(true) }},
+		{"block", held, func(h *harness) { h.c.MarkBlocked(h.now.Add(time.Minute)) }, func(h *harness) { h.c.MarkBlocked(time.Time{}) }},
+		{"a later committed intent", committed, lapse, committed},
+		{"a later likely intent", committed, lapse, func(h *harness) { h.c.Likely(true) }},
+		{"a later route", committed, lapse, func(h *harness) { h.c.Open("a") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(ColdMisses)
+			h.failNext = errors.New("no sockets")
+			tc.begin(h)
+			if !h.c.StartFailed() {
+				t.Fatal("no failed start to forget")
+			}
+			// A start that demand's return begins must not show the old failure.
+			start, shown := h.c.cfg.Start, false
+			h.c.cfg.Start = func(ctx context.Context) (*fakeSession, error) {
+				shown = h.c.StartFailed()
+				return start(ctx)
+			}
+			tc.end(h)
+			if h.c.StartFailed() {
+				t.Fatal("the failure shows without demand")
+			}
+			tc.back(h)
+			if !h.c.Wants() {
+				t.Fatal("demand did not come back")
+			}
+			if shown || h.c.StartFailed() {
+				t.Fatal("demand that came back inherited the failure")
+			}
+		})
+	}
+}

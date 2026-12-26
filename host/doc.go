@@ -1,5 +1,5 @@
 // Package host embeds a shunpike coordinator, and the engine that serves the
-// direct paths, in a Go server.
+// direct paths, in a Go server. This package changes in v0.5; pin a version.
 //
 // Two pieces compose the server side:
 //

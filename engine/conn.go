@@ -84,7 +84,9 @@ func (c *Conn) AcceptStream(ctx context.Context) (*Stream, error) {
 
 // SendDatagram returns ErrNoDatagrams unless both ends enabled datagrams,
 // and a *DatagramTooLargeError for a datagram above the path's limit. quic-go
-// checks only the peer's support, so the engine checks this end's too.
+// checks only the peer's support, so the engine checks this end's too. Once 32
+// datagrams are queued, it waits with no context until a slot frees or the
+// connection closes, so call it off a fixed-rate loop.
 func (c *Conn) SendDatagram(b []byte) error {
 	if !c.datagrams {
 		return ErrNoDatagrams

@@ -349,8 +349,14 @@ func (c *Client) statusLocked() Status {
 	}
 	if sess, ok := c.warm.Session(); ok && sess.LocalNetworkDenied() {
 		st.Facts = append(st.Facts, FactLocalNetworkDenied)
-		slices.Sort(st.Facts)
 	}
+	if c.warm.StartFailed() {
+		st.Facts = append(st.Facts, FactEngineFailed)
+	}
+	if c.coord.registerFailed || c.coord.netmapFailed {
+		st.Facts = append(st.Facts, FactCoordinationFailed)
+	}
+	slices.Sort(st.Facts)
 	for _, a := range c.actions {
 		a.RouteIDs = append([]string(nil), a.RouteIDs...)
 		st.Actions = append(st.Actions, a)

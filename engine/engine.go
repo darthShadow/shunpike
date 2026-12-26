@@ -48,7 +48,9 @@ func NodePrivateFromBytes(b [32]byte) NodePrivate {
 // GenerateNodePrivate returns a new random node identity: 32 bytes from
 // crypto/rand, clamped by NodePrivateFromBytes. It has no error result because
 // crypto/rand.Read never returns an error and always fills its buffer: if the
-// system's random source fails, the program crashes instead.
+// system's random source fails, the program crashes instead. The returned
+// NodePrivate cannot be exported; for a persistent identity, generate and save
+// 32 random bytes yourself and pass them to NodePrivateFromBytes.
 func GenerateNodePrivate() NodePrivate {
 	var b [32]byte
 	_, _ = rand.Read(b[:])
@@ -406,6 +408,9 @@ func (e *Engine) RelayedDataSuppressed() int64 { return e.magic.DERPDataSuppress
 //
 // Handlers must finish and return once their connection's Draining channel
 // closes; a handler must not call Shutdown or Close, which wait for it.
+// Shutdown runs Close after ctx ends, and Close waits for every protocol
+// handler to return, so a handler that hangs and ignores cancellation makes
+// Shutdown outlast ctx.
 func (e *Engine) Shutdown(ctx context.Context) error {
 	e.mu.Lock()
 	if !e.draining {

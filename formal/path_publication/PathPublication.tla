@@ -82,7 +82,7 @@ Max(a, b) == IF a > b THEN a ELSE b
 \* never set (endpoint.go:205-206), so the model has no hold field.
 ZeroPub == [addr |-> NoAddr, disco |-> NoDisco, until |-> 0]
 
-\* The engine's record (directPath, engine/engine.go:181-186); lastPong is the wall time of the last
+\* The engine's record (directPath, engine/engine.go:183-188); lastPong is the wall time of the last
 \* direct push a pong made, or of a progress push that found no record; LiveConfirmations reports it. epoch and
 \* lg are ghosts: the rebind count and the lease generation the publication began in. stale is a ghost too: the
 \* publication came from a pong or an acknowledged packet whose send preceded the end of its silence window (before
@@ -486,7 +486,7 @@ PermitClose ==
     /\ win' = Invalidate
     /\ UNCHANGED <<now, closed, eDisco, rec, ttd, setp, todo, reb, epoch, lg, M, falseNone, vb, due>>
 
-\* Close takes applyMu (engine.go:455), so it cannot run inside SetPeers or Rebind.
+\* Close takes applyMu (engine.go:460), so it cannot run inside SetPeers or Rebind.
 EngClose ==
     /\ ~closed /\ ev < MaxEvents /\ setp = "idle" /\ reb = "idle"
     /\ closed' = TRUE /\ ev' = ev + 1

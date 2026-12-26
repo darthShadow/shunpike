@@ -62,7 +62,7 @@ Modeled as the code does it:
 - **Late replies.** A reply that arrives after the ping timeout renews only a trusted path (`refreshFromLatePongLocked`, `endpoint.go:3004-3027`). It is a pong for the current best address here, which the model allows whenever a pong may renew.
 - **Publication epoch.** A queued publication keeps the rebind count and the lease generation it began in, and the engine's record keeps them too.
 - **Endpoint lifecycle.** An instance is unborn, alive or removed. A send error or CallMeMaybe reaches a removed instance (a caller kept its pointer) and never an unborn one.
-- **Close.** `Engine.Close` takes `applyMu` (`engine/engine.go:455`) and sets `closed` under it (`:457`), so it cannot run inside `SetPeers` or `Rebind`. It releases `applyMu` (`:464`) before it waits for the protocol handlers (`:466`) and takes it again for the endpoint, adapter and socket closes (`:470-483`); neither span publishes or drops a record, and a `SetPeers` or `Rebind` between them returns at once on `closed`.
+- **Close.** `Engine.Close` takes `applyMu` (`engine/engine.go:460`) and sets `closed` under it (`:462`), so it cannot run inside `SetPeers` or `Rebind`. It releases `applyMu` (`:469`) before it waits for the protocol handlers (`:471`) and takes it again for the endpoint, adapter and socket closes (`:475-488`); neither span publishes or drops a record, and a `SetPeers` or `Rebind` between them returns at once on `closed`.
 
 Out of scope, and why:
 
@@ -100,9 +100,9 @@ Each action cites the code it stands for. `scripts/verify-formal.sh` reads this 
 | `RebindDrop2` | `engine/port.go:89-96` (second drop `:91`, `resetRTTLocked :92`) | engine `e.mu` |
 | `RebindEnd` | `engine/port.go:97-98` (`checkPort`, `ReSTUN`), `tailscale.com/wgengine/magicsock/magicsock.go:4121-4123` (`ReSTUN` takes the Conn lock) | Conn |
 | `SetPeersStart`, `SetPeersEnd` | `engine/peers.go:47-76` (`SetPeers`, `applyMu :73`), `:78-127` (`applyPeersLocked`: permit `:80-82`, key-change drop `:108-114`, removal drop `:116-124`, unlock `:127`), `:128-150` (the magicsock calls), `:172-176` (`Expire`), `:190-267` (`expiryLoop`: an ended permit calls `Expire` `:195-202`, an ended lease is a removal `:248-265`) | engine (`applyMu`, `e.mu`) |
-| `PermitClose` | `engine/permit.go:18-33` (`packetPermit`: the first read that finds the deadline passed latches it and wakes the expiry loop, whichever caller reads first: a reader, the expiry loop or the per-datagram check in packetconn.go, which reads it through `engine/engine.go:335` and touches no record) | none |
-| `EngClose` | `engine/engine.go:437-492` (`applyMu :455`, `closed = true :457`, `applyMu` released `:464`, handler wait `:466`, endpoint, adapter and socket closes `:470-483`) | engine (`applyMu`, `e.mu`) |
-| `OnPublish` | `engine/magicsock_options.go:39-44` (`DirectPathFunc`), `:89-110` (`directPathPublished`; `ProbeNow` runs only after a store, `:99-110`), `:140-146` (clear), `:148-158` (hold, defensive: not reachable under `DirectPathRecovery`), `:163-208` (store; a `FromProgress` push keeps `lastPong`); the record `engine/engine.go:181-186`; every store, hold and removal of the record goes through `engine/link.go:231-257` (`writePathLocked`, the only writer of the record map: its record write is the one the model's step makes, and the epoch, registration wake and watcher mark it adds under the same `e.mu` change no modeled state) | engine `e.mu` |
+| `PermitClose` | `engine/permit.go:18-33` (`packetPermit`: the first read that finds the deadline passed latches it and wakes the expiry loop, whichever caller reads first: a reader, the expiry loop or the per-datagram check in packetconn.go, which reads it through `engine/engine.go:337` and touches no record) | none |
+| `EngClose` | `engine/engine.go:442-497` (`applyMu :460`, `closed = true :462`, `applyMu` released `:469`, handler wait `:471`, endpoint, adapter and socket closes `:475-488`) | engine (`applyMu`, `e.mu`) |
+| `OnPublish` | `engine/magicsock_options.go:39-44` (`DirectPathFunc`), `:89-110` (`directPathPublished`; `ProbeNow` runs only after a store, `:99-110`), `:140-146` (clear), `:148-158` (hold, defensive: not reachable under `DirectPathRecovery`), `:163-208` (store; a `FromProgress` push keeps `lastPong`); the record `engine/engine.go:183-188`; every store, hold and removal of the record goes through `engine/link.go:231-257` (`writePathLocked`, the only writer of the record map: its record write is the one the model's step makes, and the epoch, registration wake and watcher mark it adds under the same `e.mu` change no modeled state) | engine `e.mu` |
 | `EngReadAtomic` | `engine/path.go:81-83,94-103` (`timely`, `liveDirectLocked`), `:132-176` (`Path`, `pathLocked`), `engine/link.go:327-358` (`linkLocked`, `readLink`: `Link`'s read takes `pathLocked`'s live-record test, with the same unlocked status read and recheck as `Path`), `engine/registration.go:73-92`, `engine/observed.go:57-70`; the one bound `PubTicks` stands for `ValidUntil` (`timely` reads it at `engine/path.go:81-83`, `deadline` at `:86-88`) | engine `e.mu` |
 
 The send path and the heartbeat publish with no path-state change (`tailscale.com/wgengine/magicsock/endpoint.go:1564,1859`), and a netmap mutation of a peer's endpoint list publishes after `setEndpointsLocked` (`tailscale.com/wgengine/magicsock/magicsock.go:4494`). The model covers them with `MsSendError` and `MsNewEndpoint`, which over-approximate: each publishes the clear once the path is untrusted, or nothing while it is trusted.
@@ -162,7 +162,7 @@ git log -1 -S'Fingerprint: <recorded fingerprint>' -- ':(top)formal/path_publica
 A resync records only the new fingerprint, in the one commit that changes the covered code and the model.
 
 Fork pin: v0.0.0-20261225181851-5dc38f57e8ad (fork commit 5dc38f57e)
-Fingerprint: 919c548abb28a3ed8eaa1b86e43201438e021a12b664256e8a5cf42fc8c6ecde
+Fingerprint: 8ef24f60bd6609045f48c49feaa169116b2993d633d3051c33cad34ce99f8712
 
 ## Resync
 

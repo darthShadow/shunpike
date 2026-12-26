@@ -2,8 +2,10 @@ package device
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/darthShadow/shunpike/device/internal/warm"
@@ -413,4 +415,163 @@ func TestAClientCreatedHiddenHoldsNothing(t *testing.T) {
 		t.Fatalf("a visible Client did not ask once: %+v", r.c.Status().Actions)
 	}
 	waitFor(t, func() bool { return r.sessionCount() == 1 })
+}
+
+// engine_failed is a Status fact from a failed engine start until an engine is
+// kept. It stays while a retry runs. A start that the Client replaced writes
+// nothing, and a new host, a lost host, the end of demand and Close clear it.
+func TestAFailedEngineStartIsAStatusFact(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, gate := newColdRig(t)
+		failStarts := func(err error) { r.mu.Lock(); r.launchErr = err; r.mu.Unlock() }
+		setHost := func(h Host) {
+			t.Helper()
+			if err := r.c.SetHost(h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		keyed := func(k byte) Host { h := testHost(); h.NodeKey[0] = k; return h }
+		want := func(failed bool, when string) Status {
+			t.Helper()
+			synctest.Wait()
+			st := r.c.Status()
+			if hasFact(st, "engine_failed") != failed {
+				t.Fatalf("%s: facts = %v, want engine_failed present: %t", when, st.Facts, failed)
+			}
+			return st
+		}
+		retry := func() { r.advance(warm.StartRetry + time.Second) }
+		// holdStarts holds every start that begins from now on until the returned
+		// channel closes.
+		holdStarts := func() chan struct{} {
+			held := make(chan struct{})
+			r.mu.Lock()
+			r.gate = held
+			r.mu.Unlock()
+			return held
+		}
+
+		r.c.SetKeepWarm(true)
+		r.wantStarting()
+		setHost(keyed(2))
+		failStarts(errors.New("no sockets"))
+		successor := holdStarts()
+		close(gate)
+		before := want(false, "a replaced start failed")
+		r.wantStarting() // with no retry wait after the replaced start
+		close(successor)
+		st := want(true, "a start failed")
+		if st.Generation <= before.Generation || st.Advice != before.Advice || st.AdviceReason != before.AdviceReason {
+			t.Fatalf("status %+v after %+v: want a new generation and the same advice", st, before)
+		}
+
+		held := holdStarts()
+		retry()
+		r.wantStarting()
+		shown := want(true, "a retry under way")
+		setHost(keyed(3))
+		// The engine is starting before and after, so only the fact has changed.
+		if st := want(false, "a new host"); st.Generation <= shown.Generation {
+			t.Fatalf("generation %d after %d: dropping the fact woke no watcher", st.Generation, shown.Generation)
+		}
+		successor = holdStarts()
+		close(held)
+		want(false, "the old host's retry failed")
+		r.wantStarting()
+		close(successor)
+		want(true, "the new host's start failed")
+
+		setHost(Host{})
+		want(false, "a lost host")
+		setHost(testHost())
+		retry()
+		want(true, "a start failed again")
+
+		r.c.SetKeepWarm(false)
+		want(false, "demand ended")
+		r.c.SetKeepWarm(true)
+		want(false, "demand is back and no start has failed since")
+		retry()
+		want(true, "the next start failed")
+
+		failStarts(nil)
+		retry()
+		if st := want(false, "an engine was kept"); st.Engine != "active" {
+			t.Fatalf("engine = %q, want active", st.Engine)
+		}
+
+		failStarts(errors.New("no sockets"))
+		setHost(keyed(4))
+		want(true, "the next host's start failed")
+		if err := r.c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		want(false, "the Client closed")
+	})
+}
+
+// A failed start belongs to the demand it served: demand that returns does not
+// show it again, and a watcher is woken when a regular route ends the demand.
+func TestAFailedStartIsForgottenWithItsDemand(t *testing.T) {
+	// begin leaves a Client whose engine start waits on gate and then fails.
+	begin := func(t *testing.T, demand func(*Client)) (r *rig, gate chan struct{}) {
+		t.Helper()
+		r, gate = newColdRig(t)
+		r.mu.Lock()
+		r.launchErr = errors.New("no sockets")
+		r.mu.Unlock()
+		demand(r.c)
+		r.wantStarting()
+		return r, gate
+	}
+	keepWarm := func(c *Client) { c.SetKeepWarm(true) }
+	want := func(t *testing.T, r *rig, failed bool, when string) Status {
+		t.Helper()
+		synctest.Wait()
+		st := r.c.Status()
+		if hasFact(st, FactEngineFailed) != failed {
+			t.Fatalf("%s: facts = %v, want %s present: %t", when, st.Facts, FactEngineFailed, failed)
+		}
+		return st
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"demand ends and returns between two ticks", func(t *testing.T) {
+			r, gate := begin(t, keepWarm)
+			close(gate)
+			want(t, r, true, "a start failed")
+			r.c.SetLocalRoute(true)
+			r.c.SetLocalRoute(false)
+			want(t, r, false, "demand is back")
+		}},
+		{"the start fails after its demand ended", func(t *testing.T) {
+			r, gate := begin(t, keepWarm)
+			r.c.SetLocalRoute(true)
+			close(gate)
+			synctest.Wait()
+			r.c.SetLocalRoute(false)
+			want(t, r, false, "demand is back")
+		}},
+		{"a regular route ends the demand", func(t *testing.T) {
+			r, gate := begin(t, func(c *Client) { c.NoteIntent(IntentCommitted) })
+			close(gate)
+			want(t, r, true, "a start failed")
+			if err := r.stage(Route{ID: "a", Regular: true}).Activate(); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			// What a watcher has been told, read without settling as Status does.
+			told, err := r.c.WaitChange(context.Background(), -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st := want(t, r, false, "playback is regular"); st.Generation != told {
+				t.Fatalf("generation %d told after Activate, %d once Status settled: the watcher was not woken", told, st.Generation)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { synctest.Test(t, tc.run) })
+	}
 }
