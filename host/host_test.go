@@ -269,6 +269,7 @@ func (f *fakeEngine) shutdowns() int {
 
 func (f *fakeEngine) PublicKey() protocol.NodeKey { return f.key }
 func (f *fakeEngine) LocalPort() uint16           { return 4242 }
+func (f *fakeEngine) LocalPort6() uint16          { return 4343 }
 
 func (f *fakeEngine) Registration() (protocol.Registration, error) {
 	select {
@@ -713,8 +714,8 @@ func TestStartDefaultsAndStatus(t *testing.T) {
 			Protocols:           []ProtocolBinding{{Protocol: engine.Protocol{Name: "app/1"}, Handler: func(*engine.Conn) {}}},
 		})
 		st := h.Status()
-		if !st.Ready || st.Label != "host" || st.NodeKey != f.key || st.LocalPort != 4242 || st.PublishErr != nil || st.LastPublish.IsZero() {
-			t.Errorf("Status = %+v, want a ready host labeled host with the engine's key and port", st)
+		if !st.Ready || st.Label != "host" || st.NodeKey != f.key || st.LocalPort != 4242 || st.LocalPort6 != 4343 || st.PublishErr != nil || st.LastPublish.IsZero() {
+			t.Errorf("Status = %+v, want a ready host labeled host with the engine's key and ports", st)
 		}
 		hosts := r.hosts()
 		if len(hosts) != 1 {

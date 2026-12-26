@@ -183,6 +183,70 @@ func TestFixedPortRefusesFallback(t *testing.T) {
 	}
 }
 
+// Another socket holds the fixed port on IPv6 alone, so the engine's IPv4
+// socket gets that port and its IPv6 socket another one. Once the port is free,
+// Rebind moves the IPv6 socket to it.
+func TestLocalPort6IsTheIPv6SocketPort(t *testing.T) {
+	loopback, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback: %v", err)
+	}
+	_ = loopback.Close()
+	// The port the holder gets on IPv6 can be busy on IPv4. New then refuses
+	// it, and the next attempt holds another one.
+	var holder net.PacketConn
+	var port uint16
+	var e *Engine
+	for attempt := 1; e == nil; attempt++ {
+		holder, err = net.ListenPacket("udp6", "[::]:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port = uint16(holder.LocalAddr().(*net.UDPAddr).Port)
+		e, err = New(t.Context(), Config{PrivateKey: NodePrivateFromBytes(key.NewNode().Raw32()), Port: port, StaticNetwork: true})
+		if err != nil {
+			_ = holder.Close()
+			if !errors.Is(err, ErrPortUnavailable) || attempt == 10 {
+				t.Fatalf("attempt %d, port %d: %v", attempt, port, err)
+			}
+		}
+	}
+	t.Cleanup(func() {
+		_ = holder.Close()
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	arrives := func(to uint16) {
+		t.Helper()
+		before := e.Counters().UDP6
+		c, err := net.DialUDP("udp6", nil, &net.UDPAddr{IP: net.IPv6loopback, Port: int(to)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		if _, err := c.Write(bytes.Repeat([]byte{0xc0}, 1200)); err != nil {
+			t.Fatal(err)
+		}
+		if !holdsWithin(5*time.Second, func() bool { return e.Counters().UDP6 > before }) {
+			t.Fatalf("a datagram to [::1]:%d did not arrive on the engine's IPv6 socket", to)
+		}
+	}
+	got := e.LocalPort6()
+	if got == 0 || got == e.LocalPort() {
+		t.Fatalf("LocalPort6=%d LocalPort=%d, want a port of its own", got, e.LocalPort())
+	}
+	arrives(got)
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.Rebind()
+	if got := e.LocalPort6(); got != port {
+		t.Fatalf("LocalPort6 after Rebind=%d, want %d", got, port)
+	}
+	arrives(port)
+}
+
 func TestNetnsBindingOff(t *testing.T) {
 	e := testEngine(t, Config{})
 	if netns.Listener(logger.Discard, e.monitor).Control != nil {

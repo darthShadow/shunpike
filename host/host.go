@@ -118,8 +118,12 @@ type Status struct {
 	Label string
 	// NodeKey is the engine's identity.
 	NodeKey protocol.NodeKey
-	// LocalPort is the engine's UDP port.
+	// LocalPort is the port of the engine's IPv4 UDP socket.
 	LocalPort uint16
+	// LocalPort6 is the port of the engine's IPv6 UDP socket, or 0 when it has
+	// none. An IPv6 address of this machine pairs with this port in
+	// [Host.SetAdvertisedEndpoints]. See [engine.Engine.LocalPort6].
+	LocalPort6 uint16
 	// PeerCount is the number of peers last installed in the engine.
 	PeerCount int
 	// LastPublish is the time of the last host entry write the store accepted.
@@ -134,6 +138,7 @@ type Status struct {
 type hostEngine interface {
 	PublicKey() protocol.NodeKey
 	LocalPort() uint16
+	LocalPort6() uint16
 	Registration() (protocol.Registration, error)
 	RegistrationChanged() <-chan struct{}
 	WatchLinks(ctx context.Context) <-chan engine.LinkEvent
@@ -480,6 +485,7 @@ func (h *Host) Status() Status {
 	until := h.liveUntil
 	h.mu.Unlock()
 	s.LocalPort = eng.LocalPort()
+	s.LocalPort6 = eng.LocalPort6()
 	s.Ready = ready && h.gate.open() && h.coord.now().Before(until)
 	return s
 }

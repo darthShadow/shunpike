@@ -77,7 +77,7 @@ type Signaling struct {
 	Dial     func(ctx context.Context, url string) (net.Conn, error)
 }
 
-// Config controls one engine. A zero Port requests an ephemeral UDP port.
+// Config controls one engine. A zero Port requests ephemeral IPv4 and IPv6 ports.
 // Nil RelayedDataAllowed denies all relayed data. The engine may call
 // RelayedDataAllowed while it holds its own locks, and while magicsock holds its
 // Conn lock, so it must not call the engine or magicsock. StaticNetwork
@@ -257,7 +257,7 @@ type Engine struct {
 }
 
 // New validates c and opens ordinary UDP sockets. It returns ErrPortUnavailable
-// if the configured fixed port is unavailable, releasing all partial resources.
+// if the fixed port is unavailable on IPv4, releasing all partial resources.
 func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -382,8 +382,15 @@ func (e *Engine) DiscoKey() protocol.DiscoKey {
 	return discoKey(e.disco.DiscoPublicKey())
 }
 
-// LocalPort returns the actual bound UDP port.
+// LocalPort returns the port the engine's IPv4 UDP socket is bound to.
 func (e *Engine) LocalPort() uint16 { return e.magic.LocalPort() }
+
+// LocalPort6 returns the port the engine's IPv6 UDP socket is bound to, or 0
+// when the engine has no IPv6 socket. IPv4 and IPv6 each have a socket and
+// their ports can differ, also with a fixed Config.Port, so an IPv6 address of
+// this machine pairs with this port. It is set when New returns, and a rebind
+// can change it.
+func (e *Engine) LocalPort6() uint16 { return e.magic.LocalPort6() }
 
 // RegistrationChanged returns a capacity-1 coalescing channel for one registration
 // reader. It fires when the registered endpoints or confirmations change.

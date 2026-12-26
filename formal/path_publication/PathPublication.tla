@@ -336,7 +336,7 @@ MsNewEndpoint(p, i, kind) ==
     /\ MutFrame
 
 \* SetPeers' calls into magicsock (peers.go:128-150), each under the Conn lock.
-MsRemovePeer(p) ==    \* RemovePeer -> stopAndReset (magicsock.go:3736-3770, peermap.go:233-238, endpoint.go:3271-3291, clear :3289)
+MsRemovePeer(p) ==    \* RemovePeer -> stopAndReset (magicsock.go:3739-3773, peermap.go:233-238, endpoint.go:3271-3291, clear :3289)
     LET i == cur[p]
         s == inst[p][i]
     IN /\ "remove" \in todo[p] /\ s.alive
@@ -344,7 +344,7 @@ MsRemovePeer(p) ==    \* RemovePeer -> stopAndReset (magicsock.go:3736-3770, pee
        /\ todo' = [todo EXCEPT ![p] = @ \ {"remove"}]
        /\ UNCHANGED <<now, E, setp, reb, epoch, lg, ev, cur, falseNone, vb, due>>
 
-MsSwapDisco(p) ==     \* SetNetworkMap -> updateFromNode -> changedActiveDiscoLocked (endpoint.go:2536-2547, :2578; magicsock.go:3608)
+MsSwapDisco(p) ==     \* SetNetworkMap -> updateFromNode -> changedActiveDiscoLocked (endpoint.go:2536-2547, :2578; magicsock.go:3611)
     LET i == cur[p]
         s == inst[p][i]
         ns == [s EXCEPT !.fresh = Max(EffFresh(s), now), !.lu = 0, !.trust = 0, !.disco = eDisco[p]]
@@ -353,7 +353,7 @@ MsSwapDisco(p) ==     \* SetNetworkMap -> updateFromNode -> changedActiveDiscoLo
        /\ todo' = [todo EXCEPT ![p] = @ \ {"swap"}]
        /\ UNCHANGED <<now, E, setp, reb, epoch, lg, ev, cur, falseNone, vb, due>>
 
-MsAddPeer(p) ==       \* SetNetworkMap creates the peer's replacement endpoint (upsertPeerLocked, magicsock.go:3570-3679)
+MsAddPeer(p) ==       \* SetNetworkMap creates the peer's replacement endpoint (upsertPeerLocked, magicsock.go:3573-3682)
     /\ "add" \in todo[p] /\ cur[p] = 1 /\ ~inst[p][1].alive /\ ~inst[p][2].alive
     /\ inst' = [inst EXCEPT ![p][2] = [FreshEp(eDisco[p]) EXCEPT !.fe = epoch]]
     /\ cur' = [cur EXCEPT ![p] = 2]
@@ -434,7 +434,7 @@ RebindDrop1 ==
 RebindReset(s) ==
     IF s.alive THEN [s EXCEPT !.fresh = EffFresh(s), !.lu = 0, !.trust = now, !.fe = epoch + 1] ELSE s
 
-\* resetEndpointStates walks the peer map (magicsock.go:4380-4386): an unborn or removed instance is not in it.
+\* resetEndpointStates walks the peer map (magicsock.go:4383-4389): an unborn or removed instance is not in it.
 RbPubs(p, i) ==
     IF inst[p][i].alive
     THEN PubsOf("rebindReset", inst[p][i], RebindReset(inst[p][i]))
@@ -443,10 +443,10 @@ RbInst(p, i) ==
     LET s == RebindReset(inst[p][i]) IN
     [s EXCEPT !.pubNZ = IF RbPubs(p, i) = <<>> THEN s.pubNZ ELSE RbPubs(p, i)[Len(RbPubs(p, i))].v.addr # NoAddr]
 
-\* Conn.Rebind resets every endpoint under the Conn lock (resetEndpointStates, magicsock.go:4380-4386).
+\* Conn.Rebind resets every endpoint under the Conn lock (resetEndpointStates, magicsock.go:4383-4389).
 \* Upstream's Conn.Rebind skips the reset when the IPv4 bind fails (it returns first, takes no Conn or
 \* endpoint lock and publishes nothing). With DirectPathRecovery it resets after a failed bind too
-\* (magicsock.go:4344-4376). ok is whether the bind succeeded; the red run for that early return sets
+\* (magicsock.go:4347-4379). ok is whether the bind succeeded; the red run for that early return sets
 \* this to ok.
 ResetsOnRebind(ok) == TRUE
 
@@ -473,7 +473,7 @@ RebindDrop2 ==
     /\ UNCHANGED <<now, closed, permit, eDisco, ttd, setp, todo, epoch, lg, ev, M, falseNone, vb, due>>
 
 \* Engine.Rebind's last step is ReSTUN (port.go:98, after checkPort :97). It takes
-\* the Conn lock (magicsock.go:4121-4123), so it waits for a Conn-locked mutator that has not
+\* the Conn lock (magicsock.go:4124-4126), so it waits for a Conn-locked mutator that has not
 \* published yet; Engine.Rebind returns after it. Nothing orders it before the second drop.
 RebindEnd ==
     /\ reb = "second" /\ ConnFree
@@ -486,7 +486,7 @@ PermitClose ==
     /\ win' = Invalidate
     /\ UNCHANGED <<now, closed, eDisco, rec, ttd, setp, todo, reb, epoch, lg, M, falseNone, vb, due>>
 
-\* Close takes applyMu (engine.go:460), so it cannot run inside SetPeers or Rebind.
+\* Close takes applyMu (engine.go:467), so it cannot run inside SetPeers or Rebind.
 EngClose ==
     /\ ~closed /\ ev < MaxEvents /\ setp = "idle" /\ reb = "idle"
     /\ closed' = TRUE /\ ev' = ev + 1

@@ -73,7 +73,7 @@ func parseOptions(args []string, getenv func(string) string, usage io.Writer) (o
 	fs.StringVar(&o.certFile, "tls-cert", "", "PEM certificate for the HTTPS listener and the direct QUIC path")
 	fs.StringVar(&o.keyFile, "tls-key", "", "PEM private key of --tls-cert")
 	fs.StringVar(&o.devToken, "dev-token", "", "dev token the example enrollment routes require (default $"+devTokenEnv+")")
-	fs.UintVar(&o.udpPort, "udp-port", 0, "UDP port of the direct path; 0 picks a free one")
+	fs.UintVar(&o.udpPort, "udp-port", 0, "requested UDP port for IPv4 and IPv6 (required on IPv4; IPv6 falls back to a free port); 0 picks a free port for each")
 	fs.StringVar(&o.advertise, "advertise-ip", "", "comma-separated IP addresses to announce for the direct path besides those the engine finds")
 	fs.DurationVar(&o.ttl, "credential-ttl", time.Hour, "lifetime of an issued credential")
 	if err := fs.Parse(args); err != nil {
@@ -173,9 +173,22 @@ func run(ctx context.Context, o options, logger *slog.Logger) error {
 		return fmt.Errorf("start host: %w", err)
 	}
 	if len(advertise) > 0 {
-		udp := h.Status().LocalPort
+		// Each address family has its own socket, so an address is announced
+		// with the port of its family's socket.
+		st := h.Status()
 		eps := make([]netip.AddrPort, len(advertise))
 		for i, ip := range advertise {
+			// A peer sends to an IPv4-mapped address from its IPv6 socket, so
+			// the address is announced as the IPv4 address it is.
+			ip = ip.Unmap()
+			udp := st.LocalPort
+			if !ip.Is4() {
+				if st.LocalPort6 == 0 {
+					_ = h.Close()
+					return fmt.Errorf("--advertise-ip %s: the host has no IPv6 UDP socket", ip)
+				}
+				udp = st.LocalPort6
+			}
 			eps[i] = netip.AddrPortFrom(ip, udp)
 		}
 		if err := h.SetAdvertisedEndpoints(eps); err != nil {

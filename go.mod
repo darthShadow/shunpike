@@ -61,6 +61,6 @@ require (
 
 replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.0.0-20261225150728-d0b6e09602ee
 
-replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261225181851-5dc38f57e8ad
+replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261226165144-cfed4e35ab90
 
 tool github.com/google/go-licenses/v2

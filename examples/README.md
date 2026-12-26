@@ -53,9 +53,11 @@ Once ready, the host prints its connection details on standard output and logs d
 origin=https://localhost:8443
 coordination_url=https://localhost:8443/direct
 tls_pin=<base64-spki-sha256>
-udp_port=<port>
+udp_port=<ipv4-port>
 ready
 ```
+
+`udp_port` is the IPv4 UDP socket's port. The host uses separate UDP sockets for IPv4 and IPv6, and IPv6 can bind a different port even when `--udp-port` is set.
 
 ## Run the Device
 
@@ -148,8 +150,8 @@ go run ./device \
 | `--tls-cert` | (required) | PEM leaf certificate for the HTTPS listener and the direct QUIC path. |
 | `--tls-key` | (required) | PEM private key for `--tls-cert`. |
 | `--dev-token` | `$SHUNPIKE_EXAMPLE_TOKEN` | Shared dev token required by `/enroll`, `/withdraw` and `/state`. |
-| `--udp-port` | `0` | UDP port for the direct path; `0` picks a free port. |
-| `--advertise-ip` | `""` | Comma-separated IP addresses to announce on the direct UDP port besides engine-discovered endpoints. |
+| `--udp-port` | `0` | Requested UDP port for IPv4 and IPv6; `0` picks a free port for each. Startup fails if IPv4 cannot bind a nonzero port; IPv6 falls back to another free port. |
+| `--advertise-ip` | `""` | Comma-separated IP addresses to announce besides engine-discovered endpoints, each with its address family's UDP port. An IPv6 address fails startup when the host has no IPv6 UDP socket. |
 | `--credential-ttl` | `1h` | Lifetime of issued device credentials; must be positive. |
 
 Routes served by `examples/host`:

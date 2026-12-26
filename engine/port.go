@@ -9,7 +9,7 @@ import (
 	"tailscale.com/tailcfg"
 )
 
-// ErrPortUnavailable means the requested fixed UDP port could not be bound.
+// ErrPortUnavailable means the requested fixed UDP port could not be bound on IPv4.
 var ErrPortUnavailable = errors.New("requested UDP port unavailable")
 
 func (e *Engine) checkPort(start bool) error {

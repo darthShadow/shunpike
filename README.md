@@ -92,7 +92,7 @@ A consumer module must add the same two `replace` lines to its own `go.mod`. Go 
 ```
 replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.0.0-20261225150728-d0b6e09602ee
 
-replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261225181851-5dc38f57e8ad
+replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261226165144-cfed4e35ab90
 ```
 
 With `Config.GSO` on Linux, the engine sends several packets in one call and the kernel splits them (UDP GSO). Some kernel versions can damage the packets they split: Linux 7.0.0 to 7.0.10, and builds 254 to 298 of the 6.12 kernel in CentOS Stream 10, RHEL 10 and their rebuilds. On these versions the engine keeps the kernel split off, and logs a warning if `Config.Logger` is set. It reads the release of the running kernel, and on Ubuntu the version in `/proc/version_signature`. A container shares its host's kernel, so it is covered. A virtual machine reports its own kernel, so a fault in the host's kernel is not detected.
