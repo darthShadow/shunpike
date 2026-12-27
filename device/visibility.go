@@ -15,8 +15,8 @@ import (
 //   - A new route epoch drops the old epoch's evidence, automatic speed checks,
 //     the playback reading and the udp_blocked hold on the engine. A route that
 //     stays open starts its slow-UDP rule again on the new network, and skips
-//     the one goodput window that spans the change. It keeps the epoch it opened
-//     on for failure evidence.
+//     the first report of its reads after the change, which spans it. It keeps
+//     the epoch it opened on for failure evidence.
 //   - Low power cancels a likely warm and suspends a SetKeepWarm hold, and
 //     nothing else: advice, a committed intent and the slow-UDP rule run as
 //     outside low power, and tests in flight stay.
@@ -40,7 +40,7 @@ func (c *Client) platformChanged(old, p Platform, netChanged bool, seq uint64) {
 			c.enroll.reset()
 			c.invalidatePlaybackLocked()
 			for _, rt := range c.routes {
-				rt.slowDone, rt.low, rt.skipWindow = false, nil, true
+				rt.skipRead = true
 			}
 			c.warm.MarkBlocked(time.Time{})
 		}

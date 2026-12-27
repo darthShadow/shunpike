@@ -38,7 +38,6 @@ type fakeSession struct {
 
 	mu         sync.Mutex
 	class      engine.PathClass
-	minRTT     time.Duration // what Path reports as the direct path's lowest round trip
 	readyCh    chan struct{}
 	readyOnce  sync.Once
 	entered    chan struct{} // one value per Ready call, up to its capacity
@@ -81,7 +80,7 @@ func (s *fakeSession) Close() error {
 func (s *fakeSession) Path(protocol.NodeKey) engine.PathStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return engine.PathStatus{Class: s.class, MinRTT: s.minRTT}
+	return engine.PathStatus{Class: s.class}
 }
 func (s *fakeSession) Ready(ctx context.Context, _ protocol.NodeKey) error {
 	select {
@@ -168,7 +167,6 @@ func (s *fakeSession) answerCoordination() {
 }
 
 func (s *fakeSession) setClass(c engine.PathClass) { s.mu.Lock(); s.class = c; s.mu.Unlock() }
-func (s *fakeSession) setMinRTT(d time.Duration)   { s.mu.Lock(); s.minRTT = d; s.mu.Unlock() }
 func (s *fakeSession) isClosed() bool              { s.mu.Lock(); defer s.mu.Unlock(); return s.closed }
 func (s *fakeSession) coordinated() int            { s.mu.Lock(); defer s.mu.Unlock(); return s.coordCalls }
 func (s *fakeSession) changes() int                { s.mu.Lock(); defer s.mu.Unlock(); return s.netChanges }
@@ -426,23 +424,16 @@ func (r *rig) ready() {
 	waitFor(r.t, func() bool { return r.sessionCount() > 0 && r.session(1).coordinated() > 0 })
 }
 
-// window delivers a completed goodput window of the open route id, as the
-// gateway's hook does for that generation of the route. Each window closes one
-// second of read time after the last one, in totals no real read backs: a test
-// that needs the reads since a window drives them with stream instead.
-func (r *rig) window(id string, kbps int64) {
+// seen returns how far the Client has been told of what the open route id read.
+func (r *rig) seen(id string) gateway.Totals {
+	r.t.Helper()
 	r.c.mu.Lock()
+	defer r.c.mu.Unlock()
 	rt := r.c.routes[id]
-	var serial uint64
-	var at gateway.Totals
-	if rt != nil {
-		serial, at = rt.serial, gateway.Totals{Read: rt.lastRead + time.Second}
-	}
-	r.c.mu.Unlock()
 	if rt == nil {
-		r.t.Fatalf("window: route %s is not open", id)
+		r.t.Fatalf("route %s is not open", id)
 	}
-	r.c.onWindow(gateway.RouteRef{ID: id, Serial: serial}, kbps, at)
+	return rt.last
 }
 
 // clockBody is an upstream body that delivers chunkBytes per read at kbps, each
@@ -468,8 +459,8 @@ func (b *clockBody) Read(p []byte) (int, error) {
 func (b *clockBody) Close() error { return nil }
 
 // stream serves a GET of u whose upstream body reads at kbps for d of read time.
-// Every window the gateway's meter closes on the way reaches the Client through
-// the real hook, with the meter's real totals.
+// Every report of the gateway's meter on the way reaches the Client through the
+// real hook, with the meter's real totals.
 func (r *rig) stream(u string, kbps int64, d time.Duration) {
 	r.t.Helper()
 	r.setUpstream(func(id int, req *http.Request) (*http.Response, error) {

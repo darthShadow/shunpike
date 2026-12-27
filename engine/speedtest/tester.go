@@ -11,11 +11,13 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
@@ -34,6 +36,9 @@ const (
 	// uploadSlack is how long after its decision, past one round trip, a server
 	// still reads an upload.
 	uploadSlack = drainTime
+	// defaultWatchRTT is the round trip a check that sends no ping is judged by
+	// until its download's reply gives one.
+	defaultWatchRTT = 250 * time.Millisecond
 
 	// A whole test, set-up included, ends within its ceiling.
 	checkCeiling = 10 * time.Second
@@ -280,8 +285,9 @@ func (s *session) close() {
 	}
 }
 
-// connect makes the test's transports. The direct route needs a direct path.
-func (s *session) connect() error {
+// connect makes the test's transports, one of them for pings unless withPings is
+// false. The direct route needs a direct path.
+func (s *session) connect(withPings bool) error {
 	t := s.t
 	if err := s.ctx.Err(); err != nil {
 		return err
@@ -290,11 +296,16 @@ func (s *session) connect() error {
 		if t.regular == nil {
 			return ErrUnsupported
 		}
-		ping, bulk := t.transport.Clone(), t.transport.Clone()
-		ping.MaxIdleConnsPerHost, ping.DisableKeepAlives = 1, false
+		bulk := t.transport.Clone()
 		bulk.DisableKeepAlives = true
-		s.base, s.ping, s.bulk = t.regular, ping, bulk
-		s.cleanup = append(s.cleanup, ping.CloseIdleConnections, bulk.CloseIdleConnections)
+		s.base, s.bulk = t.regular, bulk
+		s.cleanup = append(s.cleanup, bulk.CloseIdleConnections)
+		if withPings {
+			ping := t.transport.Clone()
+			ping.MaxIdleConnsPerHost, ping.DisableKeepAlives = 1, false
+			s.ping = ping
+			s.cleanup = append(s.cleanup, ping.CloseIdleConnections)
+		}
 		return nil
 	}
 
@@ -512,9 +523,30 @@ const (
 	endIdle
 )
 
+// traceRTT returns req with a trace of the time between the request leaving and
+// its reply starting. measured, called once the reply is in, gives that time to
+// found. It gives nothing when the transport traced neither end.
+func traceRTT(req *http.Request, found func(time.Duration)) (traced *http.Request, measured func()) {
+	base := time.Now()
+	// The two hooks run on the transport's own goroutines.
+	var wrote, first atomic.Int64
+	wrote.Store(-1)
+	first.Store(-1)
+	trace := &httptrace.ClientTrace{
+		WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.CompareAndSwap(-1, int64(time.Since(base))) },
+		GotFirstResponseByte: func() { first.CompareAndSwap(-1, int64(time.Since(base))) },
+	}
+	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), func() {
+		if w, f := wrote.Load(), first.Load(); w >= 0 && f >= 0 {
+			found(time.Duration(max(f-w, 0)))
+		}
+	}
+}
+
 // receive downloads until decided reports true, the byte cap, horizon from the
-// first byte or, when idle is above zero, idle without a byte.
-func (s *session) receive(q url.Values, horizon, idle time.Duration, decided func(*meter) bool) (*meter, ending, error) {
+// first byte or, when idle is above zero, idle without a byte. An onRTT that is
+// not nil gets the round trip of the reply before decided first runs.
+func (s *session) receive(q url.Values, horizon, idle time.Duration, decided func(*meter) bool, onRTT func(time.Duration)) (*meter, ending, error) {
 	m := new(meter)
 	ctx, cancel := context.WithCancelCause(s.ctx)
 	defer cancel(nil)
@@ -524,6 +556,10 @@ func (s *session) receive(q url.Values, horizon, idle time.Duration, decided fun
 	req, err := s.request(ctx, http.MethodGet, pathDown, q, nil)
 	if err != nil {
 		return m, 0, err
+	}
+	var measured func()
+	if onRTT != nil {
+		req, measured = traceRTT(req, onRTT)
 	}
 	sent := time.Now()
 	resp, err := s.do(s.bulk, req, http.StatusOK)
@@ -537,6 +573,9 @@ func (s *session) receive(q url.Values, horizon, idle time.Duration, decided fun
 		cancel(nil)
 		_ = resp.Body.Close()
 	}()
+	if measured != nil {
+		measured()
+	}
 	var quiet *time.Timer
 	defer func() {
 		if quiet != nil {
@@ -659,14 +698,21 @@ func rttQuery(rtt time.Duration) string {
 }
 
 func (s *session) check(dir Direction, need int64, legacy bool) (CheckResult, error) {
-	if err := s.connect(); err != nil {
+	// A Watcher's download check sends no ping, so that a slow direct route is
+	// answered sooner. It takes its round trip from the download's own reply.
+	withPings := !legacy || dir != Download
+	if err := s.connect(withPings); err != nil {
 		return CheckResult{}, err
+	}
+	q := url.Values{"mode": {modeCheck}, "need": {strconv.FormatInt(need, 10)}}
+	if !withPings {
+		out, err := s.checkDown(q, nil, need)
+		return out.named(need).check(), err
 	}
 	rtt, err := s.unloadedRTT()
 	if err != nil {
 		return CheckResult{}, err
 	}
-	q := url.Values{"mode": {modeCheck}, "need": {strconv.FormatInt(need, 10)}}
 	var j judge = legacyRule{newEvaluator(need, rtt)}
 	var report func(Progress)
 	if !legacy {
@@ -688,7 +734,7 @@ func (s *session) check(dir Direction, need int64, legacy bool) (CheckResult, er
 	loaded := s.loadedPings(id, report)
 	var out reply
 	if dir == Download {
-		out, err = s.checkDown(q, j)
+		out, err = s.checkDown(q, j, 0)
 	} else {
 		out, err = s.send(q, false, float64(need)*paceFactor, checkHorizon, rtt)
 	}
@@ -697,12 +743,21 @@ func (s *session) check(dir Direction, need int64, legacy bool) (CheckResult, er
 	return res, err
 }
 
-func (s *session) checkDown(q url.Values, j judge) (reply, error) {
+// checkDown downloads until j decides. A nil j is a Watcher's check of
+// watchNeed bit/s: it is judged as legacyRule judges, by the round trip of the
+// download's reply.
+func (s *session) checkDown(q url.Values, j judge, watchNeed int64) (reply, error) {
+	var onRTT func(time.Duration)
+	if j == nil {
+		// Set before the request leaves: a check can end with no reply to measure.
+		j = legacyRule{newEvaluator(watchNeed, defaultWatchRTT)}
+		onRTT = func(rtt time.Duration) { j = legacyRule{newEvaluator(watchNeed, rtt)} }
+	}
 	var out reply
 	m, why, err := s.receive(q, checkHorizon, 0, func(m *meter) (ok bool) {
 		out, ok = j.step(m)
 		return ok
-	})
+	}, onRTT)
 	if err != nil {
 		return reply{}, err
 	}
@@ -718,7 +773,7 @@ func (s *session) checkDown(q url.Values, j judge) (reply, error) {
 }
 
 func (s *session) full(dir Direction) (FullResult, error) {
-	if err := s.connect(); err != nil {
+	if err := s.connect(true); err != nil {
 		return FullResult{}, err
 	}
 	rtt, err := s.unloadedRTT()
@@ -754,7 +809,7 @@ func (s *session) fullDown(q url.Values, rule *eventRule) (FullResult, error) {
 	m, why, err := s.receive(q, fullHorizon, stallAfter, func(m *meter) bool {
 		_, ok := rule.step(m)
 		return ok // never true for a full test
-	})
+	}, nil)
 	if err != nil {
 		return FullResult{}, err
 	}

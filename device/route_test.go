@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/darthShadow/shunpike/device/internal/gateway"
@@ -296,19 +297,30 @@ func TestMisdirectedPassesToThePlayerAndAsksForTheRightAction(t *testing.T) {
 	})
 }
 
+// A route the automatic speed check cannot judge is not metered: the Client
+// hears nothing of what it reads.
 func TestPacedAndUnknownNeedRoutesAreNotJudged(t *testing.T) {
 	r := newRig(t, nil)
 	r.ready()
-	if _, err := r.c.openRoute(Route{ID: "paced", NeedKbps: 8000, Paced: true, Resources: []Resource{{Path: "/a"}}}); err != nil {
-		t.Fatal(err)
-	}
-	r.window("paced", 100)
-	if _, err := r.c.openRoute(Route{ID: "unknown", Resources: []Resource{{Path: "/b"}}}); err != nil {
-		t.Fatal(err)
-	}
-	r.window("unknown", 100)
-	if r.low("paced") || r.low("unknown") {
-		t.Fatalf("a slow window was held against a route that is not judged: paced %v, unknown %v", r.low("paced"), r.low("unknown"))
+	for _, tc := range []struct {
+		route   Route
+		metered bool
+	}{
+		{Route{ID: "paced", NeedKbps: 8000, Paced: true}, false},
+		{Route{ID: "unknown"}, false},
+		{Route{ID: "under", NeedKbps: policy.MinCheckKbps - 1}, false},
+		{Route{ID: "judged", NeedKbps: policy.MinCheckKbps}, true},
+		{Route{ID: "over", NeedKbps: policy.MaxCheckKbps + 1}, false},
+	} {
+		tc.route.Resources = []Resource{{Path: "/a"}}
+		urls, err := r.c.openRoute(tc.route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.stream(urls[0], 1000, time.Second)
+		if got := r.seen(tc.route.ID); (got != gateway.Totals{}) != tc.metered {
+			t.Errorf("route %s: the Client saw %+v, want metered %v", tc.route.ID, got, tc.metered)
+		}
 	}
 }
 
@@ -579,21 +591,26 @@ func TestMisdirectedProbeRaisesNoPlanAction(t *testing.T) {
 	}
 }
 
-// A route that survives a network change measures the new network: the window
-// that spans the change is discarded, the next one counts.
+// A route that survives a network change measures the new network: the reads
+// first reported after the change span it, and are dropped.
 func TestNetworkChangeRestartsTheSlowRuleOnOpenRoutes(t *testing.T) {
-	r := newRig(t, nil)
-	r.ready()
-	r.open("a", 8000)
-	SetPlatform(Platform{Foreground: true, RouteEpoch: 1, NetworkCost: NetworkCostUnmetered})
-	r.window("a", 1000)
-	if r.low("a") {
-		t.Fatal("the window that spans the change was held against the route")
-	}
-	r.window("a", 1000)
-	if !r.low("a") {
-		t.Fatal("the window after the change was not judged")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r, s := newWatchRig(t)
+		r.c.SetSpeedWatch(true, false)
+		r.open("a", 8000)
+		ref := r.ref("a")
+		SetPlatform(Platform{Foreground: true, RouteEpoch: 1, NetworkCost: NetworkCostUnmetered})
+		r.c.onRead(ref, gateway.Totals{Bytes: 1000, Read: 10 * time.Second})
+		settle(3 * time.Second)
+		if n := s.requests.Load(); n != 0 {
+			t.Fatalf("the reads that span the change were held against the route: %d requests", n)
+		}
+		r.c.onRead(ref, gateway.Totals{Bytes: 2000, Read: 20 * time.Second})
+		settle(3 * time.Second)
+		if n := s.downloads.Load(); n != 1 {
+			t.Fatalf("downloads = %d: the reads after the change were not judged", n)
+		}
+	})
 }
 
 type failingBody struct{}

@@ -33,28 +33,15 @@ type route struct {
 	origin     string
 	key        protocol.NodeKey
 	pin        string
-	epoch      int64         // the route epoch it opened on
-	failed     bool          // a failure action was raised for it
-	slowFailed bool          // the slow-UDP rule raised it: its reads are slow, not stalled
-	slowDone   bool          // the slow-UDP rule has ended for it
-	skipWindow bool          // the next goodput window spans a network change and proves nothing
-	low        *lowWindow    // the last goodput window below the need; nil once a window met it
-	window     time.Duration // the goodput window the gateway meters this route over
-	lastRead   time.Duration // the read total of the newest window seen; an older window is late
-	failedAt   time.Time     // an upstream request failed then and the path has not been seen direct since
-}
-
-// lowWindow is a goodput window that read below the route's need, with the
-// route's meter totals at the instant it closed.
-type lowWindow struct {
-	kbps int64
-	at   gateway.Totals
+	epoch      int64          // the route epoch it opened on
+	failed     bool           // a failure action was raised for it
+	slowFailed bool           // the slow-UDP rule raised it: its reads are slow, not stalled
+	skipRead   bool           // the next report of its reads spans a network change and proves nothing
+	last       gateway.Totals // the route's meter totals as far as they were seen
+	failedAt   time.Time      // an upstream request failed then and the path has not been seen direct since
 }
 
 func (rt *route) ref() gateway.RouteRef { return gateway.RouteRef{ID: rt.id, Serial: rt.serial} }
-
-// metered reports whether the route's goodput is counted.
-func (rt *route) metered() bool { return !rt.paced && !rt.oneShot }
 
 // stage is one StageRoute that has not been made live. The Client's lock guards
 // every field that StageRoute sets after it registers the stage.
@@ -71,7 +58,6 @@ type stage struct {
 	origin string
 	key    protocol.NodeKey
 	pin    string
-	window time.Duration
 	gs     *gateway.Staged
 	urls   []string
 	// discarded is set when the stage ended without going live; done, when it went
@@ -242,8 +228,9 @@ func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 		return nil, refuse()
 	}
 	c.hook("bind")
-	window := policy.SlowWindowFor(st.MinRTT)
-	gs, err := c.gw.Stage(gateway.Spec{ID: r.ID, Host: authority, Resources: gatewayResources(r.Resources), Headers: r.Headers, Meter: !r.Paced && !s.oneShot, Serial: serial, Window: window})
+	// Only a route the automatic speed check can judge is metered.
+	meter := !r.Paced && !s.oneShot && r.NeedKbps >= policy.MinCheckKbps && r.NeedKbps <= policy.MaxCheckKbps
+	gs, err := c.gw.Stage(gateway.Spec{ID: r.ID, Host: authority, Resources: gatewayResources(r.Resources), Headers: r.Headers, Meter: meter, Serial: serial})
 	if err != nil {
 		switch {
 		case errors.Is(err, gateway.ErrSuspended):
@@ -267,7 +254,7 @@ func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 	}
 	// The stage's life counts from here: the wait before it is bounded by the
 	// wait budget, and a stage that is still waiting has nothing to expire.
-	s.gs, s.urls, s.window, s.at = gs, gs.URLs, window, c.now()
+	s.gs, s.urls, s.at = gs, gs.URLs, c.now()
 	c.mu.Unlock()
 	return &Staged{c: c, s: s}, nil
 }
@@ -317,7 +304,7 @@ func (c *Client) activateLocked(s *stage, fx *effects) error {
 		return ErrNotReady
 	}
 	old := c.routes[id]
-	c.routes[id] = &route{id: id, serial: s.ref.Serial, warmKey: s.warmKey, need: s.need, paced: s.paced, oneShot: s.oneShot, origin: s.origin, key: s.key, pin: s.pin, epoch: c.state.Epoch(), window: s.window}
+	c.routes[id] = &route{id: id, serial: s.ref.Serial, warmKey: s.warmKey, need: s.need, paced: s.paced, oneShot: s.oneShot, origin: s.origin, key: s.key, pin: s.pin, epoch: c.state.Epoch()}
 	delete(c.regular, id)
 	delete(c.stages, s.ref.Serial)
 	s.done = true
@@ -689,71 +676,31 @@ func (c *Client) onFailed(ref gateway.RouteRef) {
 	}
 }
 
-// onWindow handles a completed goodput window of route id. at is the route's
-// meter totals as the window closed.
-//
-// A window below the need is kept as the route's low reading. A window that met
-// the need clears it and starts the slow-UDP rule again: the path has
-// recovered, and a later check must not judge it by the old reading. Clearing a
-// low reading also ends the route's watcher, so no check that started before the
-// recovery decides for the route. Each window goes to the automatic speed
-// check.
-func (c *Client) onWindow(ref gateway.RouteRef, kbps int64, at gateway.Totals) {
+// onRead handles what route ref has read from upstream: at is its meter totals
+// so far. What is new since the last report goes to the automatic speed check.
+func (c *Client) onRead(ref gateway.RouteRef, at gateway.Totals) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	rt := c.routeLocked(ref)
 	if c.closed || rt == nil {
 		return
 	}
-	// A hook runs on its request goroutine, so a window can arrive after a newer
-	// one. The read total orders them, and an older window proves nothing.
-	if at.Read <= rt.lastRead {
+	// A hook runs on its request goroutine, so a report can arrive after a newer
+	// one, whose totals already hold what it read.
+	if at.Bytes <= rt.last.Bytes {
 		return
 	}
-	rt.lastRead = at.Read
-	if rt.failed || rt.paced || rt.oneShot || rt.need <= 0 || c.strict || c.local {
+	bytes, waited := at.Bytes-rt.last.Bytes, at.Read-rt.last.Read
+	// Seen even when nothing judges it, so that a later report does not hold it.
+	rt.last = at
+	if rt.skipRead {
+		rt.skipRead = false
 		return
 	}
-	if rt.skipWindow {
-		rt.skipWindow = false
+	if rt.failed || rt.paced || rt.oneShot || rt.need < policy.MinCheckKbps || c.strict || c.local {
 		return
 	}
-	c.log.Debug("slow window", "route", rt.id, "window", rt.window, "kbps", kbps, "need", rt.need)
-	switch {
-	case kbps >= rt.need:
-		if rt.low != nil {
-			c.endWatchLocked(rt.serial)
-		}
-		rt.low, rt.slowDone = nil, false
-	case rt.slowDone:
-		return
-	// A window that read nothing is no evidence of the path's rate.
-	case kbps > 0:
-		rt.low = &lowWindow{kbps: kbps, at: at}
-	}
-	c.reportSpeedLocked(rt, kbps)
-	c.settleLocked()
-}
-
-// evidenceLocked returns what a check of the regular route is judged against for
-// route rt: the higher of its low window and the goodput of every direct read
-// since that window, once those reads add up to policy.MinSinceRead. It also
-// returns that goodput and the read time behind it, for the log. A check made
-// beside the direct reads understates Direct on a shared bottleneck, so the low
-// window keeps its protection; the maximum can only prevent a demotion. The
-// route must have a low reading.
-func (c *Client) evidenceLocked(rt *route) (evidence, since int64, read time.Duration) {
-	evidence = rt.low.kbps
-	now, ok := c.gw.Totals(rt.ref())
-	if !ok {
-		return evidence, 0, 0
-	}
-	read = now.Read - rt.low.at.Read
-	if read < policy.MinSinceRead {
-		return evidence, 0, read
-	}
-	since = int64(float64(now.Bytes-rt.low.at.Bytes) * 8 / read.Seconds() / 1000)
-	return max(evidence, since), since, read
+	c.reportSpeedLocked(rt, bytes, waited)
 }
 
 // tick reads the path, renews credentials and ends expired demand: a one-shot
@@ -791,19 +738,11 @@ func (c *Client) tick(now time.Time) {
 		}
 	}
 	if len(c.routes) > 0 {
-		st, direct := c.pathStatusLocked()
-		window := policy.SlowWindowFor(st.MinRTT)
+		_, direct := c.pathStatusLocked()
 		for id, rt := range c.routes {
 			switch {
 			case direct:
 				rt.failedAt = time.Time{}
-				// The minimum round trip only falls while the endpoint and socket stay
-				// the same, and a rebind or a new endpoint resets it, so a route that
-				// stays open follows the network it is on now.
-				if rt.metered() && rt.window != window {
-					rt.window = window
-					c.gw.SetWindow(rt.ref(), window)
-				}
 			case rt.failed:
 				// The player's retry reads of a failed route stall on a lost path as its
 				// first ones did: cancel them, and raise nothing again. A route the

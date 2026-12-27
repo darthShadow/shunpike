@@ -687,70 +687,6 @@ func TestStalledCountsOnlyTimeWaitingForUpstream(t *testing.T) {
 	}
 }
 
-func TestMeterWindows(t *testing.T) {
-	m := meter{window: 2 * time.Second}
-	if _, done := m.observe(1000, time.Second); done {
-		t.Fatal("window done after half its read time")
-	}
-	kbps, done := m.observe(1000, time.Second)
-	if !done || kbps != 8 {
-		t.Fatalf("window = %d kbps done=%v, want 8 kbps (2000 bytes over 2 s)", kbps, done)
-	}
-	if _, done := m.observe(1000, time.Second); done {
-		t.Fatal("the next window did not start empty")
-	}
-}
-
-// clockBody is a response body whose reads take fake time: each read that
-// returns data advances clock by cost.
-type clockBody struct {
-	r     io.Reader
-	clock *atomic.Int64
-	cost  time.Duration
-}
-
-func (b *clockBody) Read(p []byte) (int, error) {
-	n, err := b.r.Read(p)
-	if n > 0 {
-		b.clock.Add(int64(b.cost))
-	}
-	return n, err
-}
-
-func (b *clockBody) Close() error { return nil }
-
-// A player that ranges through a file sends many short requests, none of which
-// is long enough to fill a window by itself. The window must span them.
-func TestMeterWindowSpansShortRequests(t *testing.T) {
-	var clock atomic.Int64
-	clock.Store(int64(time.Hour))
-	up := &upstream{fn: func(r *http.Request) (*http.Response, error) {
-		body := &clockBody{r: bytes.NewReader(make([]byte, 1000)), clock: &clock, cost: 600 * time.Millisecond}
-		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: body, Request: r}, nil
-	}}
-	var got []int64
-	g := newGateway(t, up, func(c *Config) {
-		c.Now = func() time.Time { return time.Unix(0, clock.Load()) }
-		c.Window = 2 * time.Second
-		c.Hooks.Window = func(_ RouteRef, kbps int64, _ Totals) { got = append(got, kbps) }
-	})
-	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range 3 {
-		do(g, "GET", urls[0], nil)
-		if len(got) != 0 {
-			t.Fatalf("a window completed after %d requests, 1.8 s of read time", i+1)
-		}
-	}
-	do(g, "GET", urls[0], nil)
-	// 4000 bytes over 2.4 s of read time.
-	if len(got) != 1 || got[0] != 13 {
-		t.Fatalf("windows = %v, want one of 13 kbps", got)
-	}
-}
-
 // gatedBody serves two chunks of 1000 bytes, each read waiting for its release.
 type gatedBody struct {
 	entered chan<- struct{}
@@ -781,12 +717,10 @@ func TestMeterCountsOverlappingRequestsOnce(t *testing.T) {
 		body := &gatedBody{entered: entered, release: release[next.Add(1)-1]}
 		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: body, Request: r}, nil
 	}}
-	windows := make(chan int64, 4)
-	ats := make(chan Totals, 4)
+	reports := make(chan Totals, 8)
 	g := newGateway(t, up, func(c *Config) {
 		c.Now = func() time.Time { return time.Unix(0, clock.Load()) }
-		c.Window = 2 * time.Second
-		c.Hooks.Window = func(_ RouteRef, kbps int64, at Totals) { windows <- kbps; ats <- at }
+		c.Hooks.Read = func(_ RouteRef, at Totals) { reports <- at }
 	})
 	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
 	if err != nil {
@@ -797,78 +731,101 @@ func TestMeterCountsOverlappingRequestsOnce(t *testing.T) {
 		go func() { do(g, "GET", urls[0], nil); done <- struct{}{} }()
 		<-entered // one request at a time, so release[0] is the first to arrive
 	}
-	advance := func(d time.Duration) { clock.Add(int64(d)) }
 	step := func(i int) {
 		t.Helper()
 		release[i] <- struct{}{}
 		<-entered // the request's next read began
 	}
-	advance(time.Second)
+	clock.Add(int64(time.Second))
 	step(0)
 	step(1)
-	select {
-	case kbps := <-windows:
-		t.Fatalf("two overlapping 1 s reads completed a 2 s window at %d kbps", kbps)
-	default:
-	}
-	advance(time.Second)
+	clock.Add(int64(time.Second))
 	release[0] <- struct{}{}
-	<-done // the first handler ran its window hook before it returned
-	// 3000 bytes over 2 s of wall time.
-	select {
-	case kbps := <-windows:
-		if kbps != 12 {
-			t.Fatalf("window = %d kbps, want 12", kbps)
-		}
-	default:
-		t.Fatal("no window after 2 s of wall time")
-	}
-	// The window's totals count the overlapping reads' wall time once, and equal
-	// what Totals reports while no read has landed since.
-	at := <-ats
-	if want := (Totals{Bytes: 3000, Read: 2 * time.Second}); at != want {
-		t.Fatalf("window totals = %+v, want %+v", at, want)
-	}
-	if now, ok := g.Totals(RouteRef{ID: "p1"}); !ok || now != at {
-		t.Fatalf("Totals = %+v, %v, want the window's %+v", now, ok, at)
-	}
+	<-done
 	release[1] <- struct{}{}
 	<-done
-	select {
-	case kbps := <-windows:
-		t.Fatalf("a second window of %d kbps completed", kbps)
-	default:
+	var got []Totals
+	for len(reports) > 0 {
+		got = append(got, <-reports)
+	}
+	// The two requests waited 2 s of wall time together.
+	want := []Totals{{Bytes: 1000, Read: time.Second}, {Bytes: 3000, Read: 2 * time.Second}, {Bytes: 4000, Read: 2 * time.Second}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("reports = %+v, want %+v", got, want)
 	}
 }
 
-func TestMeteredRouteReportsWindows(t *testing.T) {
+// A metered route reports its totals as they grow: about every 100 ms of read
+// time or 256 KiB, and when a body ends. Time between requests is not read time.
+func TestMeterReportsAsBytesComeIn(t *testing.T) {
+	const ms = time.Millisecond
+	for _, row := range []struct {
+		name string
+		body pacedBody
+		gets int
+		want []Totals
+	}{
+		{"by read time", pacedBody{step: 40 * ms, reads: 10, chunk: 1000, end: io.EOF}, 1,
+			[]Totals{{3000, 120 * ms}, {6000, 240 * ms}, {9000, 360 * ms}, {10000, 400 * ms}}},
+		{"by bytes", pacedBody{step: ms, reads: 20, chunk: 32 << 10, end: io.EOF}, 1,
+			[]Totals{{256 << 10, 8 * ms}, {512 << 10, 16 * ms}, {640 << 10, 20 * ms}}},
+		{"short requests", pacedBody{step: 40 * ms, reads: 1, chunk: 1000, end: io.EOF}, 3,
+			[]Totals{{1000, 40 * ms}, {2000, 80 * ms}, {3000, 120 * ms}}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var clock atomic.Int64
+			clock.Store(int64(time.Hour))
+			up := &upstream{fn: func(r *http.Request) (*http.Response, error) {
+				body := row.body
+				body.clock = &clock
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: &body, Request: r}, nil
+			}}
+			var got []Totals
+			g := newGateway(t, up, func(c *Config) {
+				c.Now = func() time.Time { return time.Unix(0, clock.Load()) }
+				c.Hooks.Read = func(_ RouteRef, at Totals) { got = append(got, at) }
+			})
+			urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range row.gets {
+				do(g, "GET", urls[0], nil)
+				clock.Add(int64(time.Hour))
+			}
+			if !slices.Equal(got, row.want) {
+				t.Errorf("reports = %+v, want %+v", got, row.want)
+			}
+		})
+	}
+}
+
+func TestOnlyAMeteredRouteIsReported(t *testing.T) {
 	up := &upstream{fn: func(r *http.Request) (*http.Response, error) {
 		return reply(r, 200, strings.Repeat("a", 100000))
 	}}
-	var step atomic.Int64
-	var got []int64
+	reported := 0
 	g := newGateway(t, up, func(c *Config) {
-		// Every read of the body takes one second of fake time.
-		c.Now = func() time.Time { return time.Unix(0, step.Add(int64(500*time.Millisecond))) }
-		c.Window = time.Second
-		c.Hooks.Window = func(_ RouteRef, kbps int64, _ Totals) { got = append(got, kbps) }
+		c.Hooks.Read = func(RouteRef, Totals) { reported++ }
 	})
-	urls, err := open(g, Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
-	if err != nil {
-		t.Fatal(err)
+	get := func(g *Gateway, s Spec) int {
+		t.Helper()
+		urls, err := open(g, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return do(g, "GET", urls[0], nil).Code
 	}
-	do(g, "GET", urls[0], nil)
-	if len(got) == 0 {
-		t.Fatal("a metered route reported no window")
+	unmetered := Spec{ID: "p1", Host: "files.test", Resources: []Resource{{Path: "/files/42"}}}
+	metered := Spec{ID: "p2", Host: "files.test", Resources: []Resource{{Path: "/files/43"}}, Meter: true}
+	if get(g, unmetered); reported != 0 {
+		t.Fatal("a route opened without Meter was reported")
 	}
-	unmetered, err := open(g, Spec{ID: "p2", Host: "files.test", Resources: []Resource{{Path: "/files/43"}}})
-	if err != nil {
-		t.Fatal(err)
+	if get(g, metered); reported == 0 {
+		t.Fatal("a metered route was not reported")
 	}
-	before := len(got)
-	do(g, "GET", unmetered[0], nil)
-	if len(got) != before {
-		t.Fatal("a route opened without Meter reported a window")
+	if code := get(newGateway(t, up, nil), metered); code != http.StatusOK {
+		t.Fatalf("a metered route with no Read hook: status %d", code)
 	}
 }
 
@@ -897,66 +854,6 @@ func TestNoUpstreamFailureHonorsACanceledRequest(t *testing.T) {
 	}
 	if rec := do(g, "GET", urls[0], nil); rec.Code != http.StatusBadGateway || len(failed) != 1 || failed[0] != (RouteRef{ID: "p1", Serial: 7}) {
 		t.Fatalf("live request: status %d, failures %v; want 502 and one for p1 serial 7", rec.Code, failed)
-	}
-}
-
-// A route's window is read time the Client can change while the route is open: a
-// longer one extends the window now filling, a shorter one closes it at the next
-// read. A ref that names another generation of the route reaches nothing.
-func TestSetWindowResizesTheWindowNowFilling(t *testing.T) {
-	var clock atomic.Int64
-	clock.Store(int64(time.Hour))
-	up := &upstream{fn: func(r *http.Request) (*http.Response, error) {
-		body := &clockBody{r: bytes.NewReader(make([]byte, 1000)), clock: &clock, cost: 600 * time.Millisecond}
-		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: body, Request: r}, nil
-	}}
-	var got []int64
-	g := newGateway(t, up, func(c *Config) {
-		c.Now = func() time.Time { return time.Unix(0, clock.Load()) }
-		c.Window = 2 * time.Second
-		c.Hooks.Window = func(_ RouteRef, kbps int64, _ Totals) { got = append(got, kbps) }
-	})
-	urls, err := open(g, Spec{ID: "p1", Serial: 7, Host: "files.test", Resources: []Resource{{Path: "/files/42"}}, Meter: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ref, other := RouteRef{ID: "p1", Serial: 7}, RouteRef{ID: "p1", Serial: 8}
-	get := func(n int) {
-		for range n {
-			do(g, "GET", urls[0], nil)
-		}
-	}
-
-	if _, ok := g.Totals(other); ok {
-		t.Fatal("Totals answered for another generation of the route")
-	}
-	g.SetWindow(other, time.Millisecond) // reaches nothing
-	get(2)                               // 1.2 s of read time
-	if len(got) != 0 {
-		t.Fatalf("windows = %v after 1.2 s of a 2 s window", got)
-	}
-
-	g.SetWindow(ref, 3*time.Second)
-	get(2) // 2.4 s: a 2 s window would have closed at the fourth read
-	if len(got) != 0 {
-		t.Fatalf("windows = %v: the longer window did not extend the one filling", got)
-	}
-	get(1) // 3.0 s, 5000 bytes
-	if len(got) != 1 || got[0] != 13 {
-		t.Fatalf("windows = %v, want one of 13 kbps", got)
-	}
-
-	get(1)                                 // 0.6 s into the next window
-	g.SetWindow(ref, 500*time.Millisecond) // already full
-	if len(got) != 1 {
-		t.Fatalf("windows = %v: shrinking closed the window before a read", got)
-	}
-	get(1)
-	if len(got) != 2 {
-		t.Fatalf("windows = %v, want the shorter window to close at the next read", got)
-	}
-	if at, ok := g.Totals(ref); !ok || at.Bytes != 7000 || at.Read != 4200*time.Millisecond {
-		t.Fatalf("Totals = %+v, %v, want 7000 bytes over 4.2 s", at, ok)
 	}
 }
 

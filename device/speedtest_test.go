@@ -882,7 +882,8 @@ func newWatchRig(t *testing.T) (*rig, *speedServer) {
 	return r, s
 }
 
-// slow reads two low windows on the route of URL u, which needs 8000 kbps.
+// slow reads 3 s at 1000 kbps on the route of URL u, which needs 8000 kbps: far
+// enough behind for a check, or for a yes held from one.
 func (r *rig) slow(u string) {
 	r.t.Helper()
 	r.stream(u, 1000, 3*time.Second)
@@ -912,7 +913,7 @@ func TestSpeedWatchSwitchesOnlyOnceTheAppAsks(t *testing.T) {
 	})
 }
 
-// A regular route that is slow too ends the rule until a window meets the need.
+// A regular route that is slow too ends the rule until the route catches up.
 func TestSpeedWatchKeepsDirectWhenRegularIsSlowToo(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, s := newWatchRig(t)

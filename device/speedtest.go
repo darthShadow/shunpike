@@ -265,12 +265,14 @@ type routeWatch struct {
 }
 
 // SetSpeedWatch turns the automatic speed check on or off; it is off until this
-// call. While it is on, a direct route whose downloads stay below its NeedKbps
-// for two goodput windows in a row gets a check of the regular route. When that
-// check passes and Direct has not recovered meanwhile, the route leaves Direct:
-// ActionFallback with reason udp_slow, or ActionStop if strict mode came on
-// while the check ran. A strict Client judges no route's speed, so it starts no
-// check.
+// call. While it is on, the time each direct route's downloads fall behind its
+// NeedKbps is counted, and a route far enough behind gets a check of the regular
+// route; speedtest.Tester.Watch says when. When that check passes, a route still
+// that far behind leaves Direct, and one that is not leaves if it falls that far
+// behind again within a minute on the same path and network: ActionFallback with
+// reason udp_slow, or ActionStop if strict mode came on while the check ran. A
+// pass that goes unused for that minute expires, and the route can then be
+// checked again. A strict Client judges no route's speed, so it starts no check.
 // allowMetered lets the checks run on a metered or unknown network; without it
 // they run only on an unmetered one. A change of either argument cancels a
 // running check.
@@ -284,9 +286,10 @@ func (c *Client) SetSpeedWatch(enabled, allowMetered bool) {
 	c.dropAutoLocked()
 }
 
-// reportSpeedLocked gives a goodput window of route rt to the route's watcher,
-// and makes the watcher first when the route has none that counts.
-func (c *Client) reportSpeedLocked(rt *route, kbps int64) {
+// reportSpeedLocked gives what route rt read, and the time it waited for it, to
+// the route's watcher, and makes the watcher first when the route has none that
+// counts.
+func (c *Client) reportSpeedLocked(rt *route, bytes int64, waited time.Duration) {
 	if !c.speedWatch || rt.need < policy.MinCheckKbps {
 		return
 	}
@@ -305,7 +308,7 @@ func (c *Client) reportSpeedLocked(rt *route, kbps int64) {
 			return
 		}
 	}
-	sw.w.Report(kbps*1000, true)
+	sw.w.Report(bytes, waited)
 }
 
 // autoTesterLocked returns the automatic check's Tester, or nil when the host or
@@ -336,6 +339,11 @@ func (c *Client) autoTesterLocked() *speedtest.Tester {
 // the network cost or a suspended Client refuses it, or the route's need is out
 // of the test's range.
 func (c *Client) watchLocked(t *speedtest.Tester, rt *route) *routeWatch {
+	// Every read of an unwatched route comes here, so the refusal that lasts a
+	// whole metered network is met before anything is made.
+	if cost, _ := currentCost(); !c.watchMetered && cost != NetworkCostUnmetered {
+		return nil
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	id, _, err := c.startActiveLocked(c.watchMetered, cancel)
 	if err != nil {
@@ -362,7 +370,8 @@ func (c *Client) watchLocked(t *speedtest.Tester, rt *route) *routeWatch {
 
 // onSpeedResult applies a check of the regular route that sw's watcher ran. An
 // answer for a watcher that ended, a route that closed or failed, a passed route
-// epoch, a replaced direct path or a path that has recovered changes nothing.
+// epoch or a replaced direct path changes nothing, and neither does one that
+// does not tell the route to leave.
 func (c *Client) onSpeedResult(sw *routeWatch, res speedtest.WatchResult) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -371,7 +380,7 @@ func (c *Client) onSpeedResult(sw *routeWatch, res speedtest.WatchResult) {
 	}
 	rt := c.routeLocked(sw.ref)
 	// The platform's epoch can be ahead of the state's while SetPlatform delivers.
-	if rt == nil || sw.epoch != c.state.Epoch() || sw.epoch != currentPlatform().RouteEpoch || rt.failed || rt.slowDone || rt.low == nil {
+	if rt == nil || sw.epoch != c.state.Epoch() || sw.epoch != currentPlatform().RouteEpoch || rt.failed {
 		return
 	}
 	// The check ran beside one direct path. Its answer says nothing about a path
@@ -379,19 +388,15 @@ func (c *Client) onSpeedResult(sw *routeWatch, res speedtest.WatchResult) {
 	if sess, ok := c.warm.Session(); !ok || sess.Engine() != c.auto.engine || c.auto.engine.Link(c.host.NodeKey).Epoch != res.PathEpoch {
 		return
 	}
-	evidence, since, read := c.evidenceLocked(rt)
-	c.log.Debug("slow judgment", "route", rt.id, "regular", res.Regular.Verdict, "reason", res.Regular.Reason, "low_kbps", rt.low.kbps, "since_kbps", since, "since_read", read)
-	switch res.Regular.Verdict {
-	case speedtest.VerdictNo:
-		// The regular route is slow too, so the path is not at fault. A window
-		// that meets the need starts the rule again.
-		rt.slowDone = true
-	case speedtest.VerdictYes:
-		if evidence < rt.need {
-			rt.slowDone = true
-			c.failLocked(sw.ref, policy.SiteSlow, "")
-			c.settleLocked()
-		}
+	// A verdict of 0 is a yes held from an earlier check, which was logged then.
+	if res.Regular.Verdict != 0 {
+		c.log.Debug("slow judgment", "route", rt.id, "regular", res.Regular.Verdict, "reason", res.Regular.Reason, "behind", res.Behind, "leave", res.Leave)
+	} else if res.Leave {
+		c.log.Debug("slow leave", "route", rt.id, "behind", res.Behind)
+	}
+	if res.Leave {
+		c.failLocked(sw.ref, policy.SiteSlow, "")
+		c.settleLocked()
 	}
 }
 
@@ -407,8 +412,8 @@ func (c *Client) endWatchLocked(serial uint64) {
 	sw.cancel()
 }
 
-// dropAutoLocked ends every watcher and drops their Tester. A later low window
-// makes new ones.
+// dropAutoLocked ends every watcher and drops their Tester. A later read makes
+// new ones.
 func (c *Client) dropAutoLocked() {
 	for serial := range c.watches {
 		c.endWatchLocked(serial)

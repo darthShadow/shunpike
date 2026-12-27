@@ -1,7 +1,7 @@
 // Package policy holds the rules that decide which path an app should use: the
-// advice order, the network facts, the slow-UDP window and the outcome of a
-// failure. It has no clock, engine or lock of its own: the caller
-// serializes access and supplies the time, so every decision replays exactly.
+// advice order, the network facts and the outcome of a failure. It has no clock,
+// engine or lock of its own: the caller serializes access and supplies the time,
+// so every decision replays exactly.
 package policy
 
 import (
@@ -132,19 +132,6 @@ func (s *State) Facts(now time.Time) []Fact {
 
 // Forget drops f, for when what it was observed on is gone.
 func (s *State) Forget(f Fact) { delete(s.facts, f) }
-
-// SlowWindowFor returns the goodput window for a direct path whose lowest round
-// trip is rtt: SlowWindowRTTs round trips, within SlowWindow and MaxSlowWindow.
-// An unknown round trip (zero or less) gets SlowWindow.
-func SlowWindowFor(rtt time.Duration) time.Duration {
-	switch {
-	case rtt <= 0:
-		return SlowWindow
-	case rtt > MaxSlowWindow/SlowWindowRTTs:
-		return MaxSlowWindow
-	}
-	return max(SlowWindow, SlowWindowRTTs*rtt)
-}
 
 // Decide applies the advice rules in order. The first three rules end the
 // answer; strict mode ends it next, ahead of the credential rule because a

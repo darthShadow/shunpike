@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -272,91 +273,362 @@ func TestNewTesterRefusesUnsafeConfig(t *testing.T) {
 	}
 }
 
-func TestWatcherChecksOncePerSlowEpisode(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const need, slow = 1_000_000, 500_000
-		tester, err := NewTester(Config{RegularURL: "https://a.invalid"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = tester.Close() }()
+// watchNeed is the need of a route a watched test drives.
+const watchNeed = 1_000_000
 
-		var probes atomic.Int32
-		probe := func(context.Context) CheckResult {
-			probes.Add(1)
-			return CheckResult{Verdict: VerdictYes}
-		}
-		watch := func(onResult func(WatchResult)) (*Watcher, chan engine.LinkEvent) {
-			events := make(chan engine.LinkEvent)
-			ctx, cancel := context.WithCancel(t.Context())
-			w, err := tester.newWatcher(ctx, cancel, need, 1, events, probe, onResult)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return w, events
-		}
-		want := func(when string, n int32) {
-			t.Helper()
-			synctest.Wait()
-			if got := probes.Load(); got != n {
-				t.Fatalf("%s: %d checks, want %d", when, got, n)
-			}
-		}
+// watched is a Watcher that a test drives by Report and by path changes, inside
+// a bubble, and what came of it. Each check waits for the test's answer.
+type watched struct {
+	w       *Watcher
+	events  chan engine.LinkEvent
+	answers chan CheckResult
+	probes  atomic.Int32
+	results []WatchResult     // read after synctest.Wait
+	path    engine.PathStatus // what the Watcher reads of its path
+	reads   int               // how often it has read it
+	closeIn bool              // onResult closes the Watcher
+}
 
-		var got WatchResult
-		w, events := watch(func(r WatchResult) { got = r })
-		slowTwice := func(w *Watcher) {
-			w.Report(slow, true)
-			w.Report(slow, true)
+func watchTester(t *testing.T) *Tester {
+	t.Helper()
+	tester, err := NewTester(Config{RegularURL: "https://a.invalid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tester.Close() })
+	return tester
+}
+
+// watch makes a Watcher on tester of the direct path of epoch 1, of round trip
+// rtt.
+func watch(t *testing.T, tester *Tester, rtt time.Duration) *watched {
+	t.Helper()
+	h := &watched{events: make(chan engine.LinkEvent), answers: make(chan CheckResult)}
+	probe := func(ctx context.Context) CheckResult {
+		h.probes.Add(1)
+		select {
+		case res := <-h.answers:
+			return res
+		case <-ctx.Done():
+			return CheckResult{Verdict: VerdictUnknown}
 		}
-		w.Report(slow, true)
-		w.Report(slow, false) // the sender had nothing to send
-		w.Report(slow, true)
-		want("slow windows apart", 0)
-		w.Report(slow, true)
-		want("two slow windows", 1)
-		if got != (WatchResult{DirectBps: slow, Regular: CheckResult{Verdict: VerdictYes}, PathEpoch: 1}) {
-			t.Fatalf("onResult got %+v", got)
-		}
-
-		time.Sleep(watchCooldown + time.Second)
-		slowTwice(w)
-		want("the same episode", 1)
-		w.Report(need, false) // recovered
-		slowTwice(w)
-		want("a new episode", 2)
-
-		w.Report(need, true)
-		other, _ := watch(func(WatchResult) {})
-		slowTwice(w)
-		slowTwice(other)
-		want("inside the cooldown, from either watcher", 2)
-		time.Sleep(watchCooldown - time.Second)
-		w.Report(slow, true)
-		want("before the cooldown ends", 2)
-		time.Sleep(2 * time.Second)
-		w.Report(slow, true)
-		want("after the cooldown", 3)
-
-		time.Sleep(watchCooldown + time.Second)
-		events <- engine.LinkEvent{Epoch: 2}
-		synctest.Wait()
-		slowTwice(w)
-		want("a new path", 4)
-
-		time.Sleep(watchCooldown + time.Second)
-		var closed atomic.Bool
-		var last *Watcher
-		last, _ = watch(func(WatchResult) {
-			last.Close() // must not wait for itself
-			closed.Store(true)
-		})
-		slowTwice(last)
-		want("a third watcher", 5)
-		if !closed.Load() {
-			t.Fatal("Close from onResult did not return")
+	}
+	readPath := func() engine.PathStatus {
+		h.reads++
+		return h.path
+	}
+	link := engine.Link{Epoch: 1, Path: engine.PathStatus{Class: engine.PathDirect, MinRTT: rtt}}
+	ctx, cancel := context.WithCancel(t.Context())
+	w, err := tester.newWatcher(ctx, cancel, watchNeed, link, h.events, readPath, probe, func(r WatchResult) {
+		h.results = append(h.results, r)
+		if h.closeIn {
+			h.w.Close() // must not wait for itself
 		}
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.w = w
+	return h
+}
+
+// report gives the Watcher the d a route waited for percent of the need. At 0
+// it falls behind by d, at 100 it holds, and at 200 it catches up by d.
+func (h *watched) report(d time.Duration, percent int64) {
+	h.w.Report(watchNeed/8*int64(d)/int64(time.Second)*percent/100, d)
+}
+
+// answer ends the running check with v.
+func (h *watched) answer(v Verdict) {
+	h.answers <- CheckResult{Verdict: v}
+	synctest.Wait()
+}
+
+// want fails the test unless this many checks have started and results arrived.
+func (h *watched) want(t *testing.T, when string, probes int32, results int) {
+	t.Helper()
+	synctest.Wait()
+	if got := h.probes.Load(); got != probes || len(h.results) != results {
+		t.Fatalf("%s: %d checks and results %+v, want %d and %d", when, got, h.results, probes, results)
+	}
+}
+
+// pastCooldown lets a Tester check again.
+func pastCooldown() { time.Sleep(watchCooldown + time.Second) }
+
+func TestWatcherCountsTheTimeBehind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := watch(t, watchTester(t), 0)
+		h.report(400*time.Millisecond, 0)
+		// 600 ms of this is ramp. The other 1.8 s, at half the need, leave the
+		// route 900 ms behind.
+		h.report(2400*time.Millisecond, 50)
+		h.want(t, "under a second behind", 0, 0)
+		h.report(200*time.Millisecond, 0)
+		h.want(t, "over a second behind", 1, 0)
+
+		// The count stops at 1.5 s, so 700 ms of catching up leave 800 ms.
+		h.report(10*time.Second, 0)
+		h.report(700*time.Millisecond, 200)
+		h.answer(VerdictYes)
+		h.want(t, "a yes to a route that caught up", 1, 1)
+		if r := h.results[0]; r.Leave || r.Regular.Verdict != VerdictYes || r.PathEpoch != 1 || (r.Behind-800*time.Millisecond).Abs() > time.Millisecond {
+			t.Fatalf("result = %+v, want no leave, 800 ms behind", r)
+		}
+		h.report(100*time.Millisecond, 0)
+		h.want(t, "900 ms behind", 1, 1)
+		h.report(200*time.Millisecond, 0)
+		h.want(t, "behind again while the yes holds", 1, 2)
+		if r := h.results[1]; !r.Leave || r.Regular != (CheckResult{}) || r.PathEpoch != 1 || r.Behind < time.Second {
+			t.Fatalf("result = %+v, want a leave with no check", r)
+		}
+		pastCooldown()
+		h.report(time.Second, 0)
+		h.want(t, "the same slow spell", 1, 2)
+	})
+}
+
+func TestWatcherChecksOncePerSlowSpell(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tester := watchTester(t)
+		h := watch(t, tester, 0)
+		catchUp := func() { h.report(2*time.Second, 200) }
+		fallBehind := func() { h.report(1100*time.Millisecond, 0) }
+		h.report(time.Second, 0) // the ramp
+		fallBehind()
+		h.answer(VerdictYes)
+		h.want(t, "a yes to a route still behind", 1, 1)
+		if !h.results[0].Leave {
+			t.Fatalf("result = %+v, want a leave", h.results[0])
+		}
+		pastCooldown()
+		fallBehind()
+		h.want(t, "the same spell after a yes", 1, 1)
+
+		for i, v := range []CheckResult{{Verdict: VerdictUnknown, Reason: ReasonBusy}, {Verdict: VerdictNo}} {
+			catchUp()
+			fallBehind()
+			h.answers <- v
+			h.want(t, "a new spell", int32(2+i), 2+i)
+			pastCooldown()
+			fallBehind()
+			h.want(t, "the same spell", int32(2+i), 2+i)
+			if h.results[1+i].Leave {
+				t.Fatalf("result = %+v, want no leave", h.results[1+i])
+			}
+		}
+
+		// A route that catches up while its check runs has ended that spell.
+		catchUp()
+		fallBehind()
+		catchUp()
+		fallBehind()
+		h.answer(VerdictNo)
+		h.want(t, "a spell that ended during its check", 4, 4)
+		pastCooldown()
+		h.report(100*time.Millisecond, 0)
+		h.want(t, "the spell after it", 5, 4)
+
+		// One that is behind again when the yes arrives leaves, once.
+		catchUp()
+		fallBehind()
+		h.answer(VerdictYes)
+		pastCooldown()
+		h.report(100*time.Millisecond, 0)
+		h.want(t, "after a leave", 5, 5)
+		if !h.results[4].Leave {
+			t.Fatalf("result = %+v, want a leave", h.results[4])
+		}
+
+		// The pause between checks is the Tester's, whichever Watcher asks.
+		catchUp()
+		fallBehind()
+		h.answer(VerdictNo)
+		other := watch(t, tester, 0)
+		other.report(time.Second, 0)
+		other.report(1100*time.Millisecond, 0)
+		time.Sleep(watchCooldown - time.Second)
+		other.report(100*time.Millisecond, 0)
+		other.want(t, "inside the pause", 0, 0)
+		time.Sleep(2 * time.Second)
+		other.report(100*time.Millisecond, 0)
+		other.want(t, "after the pause", 1, 0)
+	})
+}
+
+func TestWatcherHeldYesLastsAMinute(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		gained  time.Duration // caught up by this much when the yes arrives
+		after   time.Duration
+		probes  int32
+		results int
+	}{
+		{"within it", 2 * time.Second, watchCooldown - time.Second, 1, 2},
+		{"past it", 2 * time.Second, watchCooldown + time.Second, 2, 1},
+		// The same slow spell is checked again once its yes has expired.
+		{"past it, never caught up in full", 200 * time.Millisecond, watchCooldown + time.Second, 2, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := watch(t, watchTester(t), 0)
+				h.report(time.Second, 0) // the ramp
+				h.report(1100*time.Millisecond, 0)
+				h.report(c.gained, 200) // under the limit again, so the yes is held
+				h.answer(VerdictYes)
+				time.Sleep(c.after)
+				h.report(1100*time.Millisecond, 0)
+				h.want(t, "the next slowdown", c.probes, c.results)
+			})
+		})
+	}
+}
+
+func TestWatcherStartsOverOnANewPath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := watch(t, watchTester(t), 0)
+		newPath := func(epoch uint64, rtt time.Duration) {
+			h.events <- engine.LinkEvent{Epoch: epoch, Path: engine.PathStatus{Class: engine.PathDirect, MinRTT: rtt}}
+			synctest.Wait()
+		}
+		slowFromStart := func() {
+			h.report(900*time.Millisecond, 0)
+			h.report(1200*time.Millisecond, 0)
+		}
+		slowFromStart()
+		h.want(t, "a slow path", 1, 0)
+		newPath(2, 0)
+		h.want(t, "its check is dropped with it", 1, 0)
+
+		pastCooldown()
+		h.report(900*time.Millisecond, 0)
+		h.want(t, "the new path ramps", 1, 0)
+		h.report(1200*time.Millisecond, 0)
+		h.want(t, "the new path is slow", 2, 0)
+		h.report(2*time.Second, 200)
+		h.answer(VerdictYes)
+		newPath(3, 0)
+		slowFromStart()
+		h.want(t, "a held yes is dropped with its path", 2, 1)
+
+		pastCooldown()
+		newPath(4, 400*time.Millisecond)
+		h.report(3*time.Second, 0)
+		h.want(t, "the new path's round trip sets its ramp", 2, 1)
+	})
+}
+
+// A held yes is of the path it was checked beside, even when the path changes
+// before it is delivered.
+func TestWatcherHeldYesKeepsItsPath(t *testing.T) {
+	// On one processor the delivery does not start before the path has changed.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	synctest.Test(t, func(t *testing.T) {
+		h := watch(t, watchTester(t), 0)
+		h.report(time.Second, 0) // the ramp
+		h.report(1100*time.Millisecond, 0)
+		h.report(2*time.Second, 200)
+		h.answer(VerdictYes)
+		h.report(1100*time.Millisecond, 0) // starts the delivery
+		h.w.moved(2, engine.PathStatus{Class: engine.PathDirect})
+		synctest.Wait()
+		for _, r := range h.results[1:] {
+			if r.PathEpoch != 1 {
+				t.Fatalf("result = %+v, of a path it was not checked beside", r)
+			}
+		}
+		pastCooldown()
+		h.report(time.Second, 0)
+		h.report(1100*time.Millisecond, 0)
+		synctest.Wait()
+		if got := h.probes.Load(); got != 2 {
+			t.Fatalf("%d checks on the new path, want a second one", got)
+		}
+	})
+}
+
+func TestWatcherFollowsThePathRoundTrip(t *testing.T) {
+	direct := engine.PathStatus{Class: engine.PathDirect, MinRTT: 400 * time.Millisecond}
+	t.Run("one known at the start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := watch(t, watchTester(t), direct.MinRTT)
+			h.path = direct
+			h.report(3*time.Second, 0)
+			h.report(200*time.Millisecond, 0) // the ramp is 3.2 s
+			h.report(1100*time.Millisecond, 0)
+			h.want(t, "under three round trips behind", 0, 0)
+			h.report(200*time.Millisecond, 0)
+			h.want(t, "over three round trips behind", 1, 0)
+		})
+	})
+	t.Run("one learned later and kept", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := watch(t, watchTester(t), 0)
+			h.path = direct
+			h.report(2500*time.Millisecond, 0)
+			h.report(700*time.Millisecond, 0)
+			h.report(1100*time.Millisecond, 0)
+			h.want(t, "judged by the round trip read since", 0, 0)
+			h.path = engine.PathStatus{Class: engine.PathNone}
+			h.report(300*time.Millisecond, 100)
+			h.report(50*time.Millisecond, 0)
+			h.want(t, "a path that is not direct for a moment", 0, 0)
+			h.report(100*time.Millisecond, 0)
+			h.want(t, "over three round trips behind", 1, 0)
+		})
+	})
+	t.Run("a shorter one is followed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := watch(t, watchTester(t), direct.MinRTT)
+			h.path = engine.PathStatus{Class: engine.PathDirect, MinRTT: 100 * time.Millisecond}
+			h.report(time.Second, 0) // the ramp
+			h.report(1100*time.Millisecond, 0)
+			h.want(t, "over a second behind on a round trip now short", 1, 0)
+		})
+	})
+	t.Run("a new path forgets it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := watch(t, watchTester(t), direct.MinRTT)
+			h.w.moved(2, engine.PathStatus{Class: engine.PathDirect})
+			h.report(time.Second, 0) // the ramp
+			h.report(1100*time.Millisecond, 0)
+			h.want(t, "over a second behind on a path with no round trip yet", 1, 0)
+		})
+	})
+	t.Run("read four times a second at most", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := watch(t, watchTester(t), 0)
+			for range 10 {
+				h.report(100*time.Millisecond, 100)
+			}
+			if h.reads != 3 {
+				t.Fatalf("%d reads of the path in 1 s of reports, want 3", h.reads)
+			}
+		})
+	})
+}
+
+func TestWatcherCloseFromOnResult(t *testing.T) {
+	for name, held := range map[string]bool{"a check's answer": false, "a held yes": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := watch(t, watchTester(t), 0)
+				h.report(time.Second, 0) // the ramp
+				h.report(1100*time.Millisecond, 0)
+				if held {
+					h.report(2*time.Second, 200)
+					h.answer(VerdictYes)
+					h.closeIn = true
+					h.report(1100*time.Millisecond, 0)
+					h.want(t, "the held yes", 1, 2)
+					return
+				}
+				h.closeIn = true
+				h.answer(VerdictYes)
+				h.want(t, "the answer", 1, 1)
+			})
+		})
+	}
 }
 
 // pace is how long the n bytes of one piece take to cross a link, on a
@@ -471,16 +743,23 @@ func linkTester(t *testing.T, h *server, maxBytes int64, down, up pace) *Tester 
 	return tester
 }
 
-// A Watcher's check keeps evaluator: a route that starts slowly and recovers is
-// fast enough to it, where Check settles on the slow start.
+// A Watcher's download check keeps evaluator: a route that starts slowly and
+// recovers is fast enough to it, where Check settles on the slow start. It sends
+// no ping, and judges by the round trip of the download's own reply.
 func TestWatchKeepsItsRule(t *testing.T) {
 	const need = 25_000_000
 	for name, c := range map[string]struct {
-		down pace
-		want Verdict
+		down          pace
+		delay         time.Duration // before the download's reply starts
+		want          Verdict
+		atLeast, upTo time.Duration // bounds on CheckResult.Duration, when upTo is set
 	}{
-		"slow, then fast": {changing(20_000_000, 450*time.Millisecond, 100_000_000), VerdictYes},
-		"just below":      {atRate(need / 100 * 95), VerdictUnknown},
+		"slow, then fast": {down: changing(20_000_000, 450*time.Millisecond, 100_000_000), want: VerdictYes},
+		"just below":      {down: atRate(need / 100 * 95), want: VerdictUnknown},
+		// A no waits for 1 s on a short round trip, and for 3.8 s on a long one.
+		"half, on a short round trip": {down: atRate(need / 2), want: VerdictNo, atLeast: time.Second, upTo: 2 * time.Second},
+		"half, on a long round trip":  {down: atRate(need / 2), delay: 400 * time.Millisecond, want: VerdictNo, atLeast: 3800 * time.Millisecond, upTo: 5 * time.Second},
+		"no reply":                    {delay: time.Minute, want: VerdictUnknown},
 	} {
 		t.Run(name, func(t *testing.T) {
 			// Watch starts goroutines that wait on the engine, so it runs outside
@@ -497,9 +776,35 @@ func TestWatchKeepsItsRule(t *testing.T) {
 			defer w.Close()
 			tester.ctx.Done() // made here, since Close closes it outside the bubble
 			synctest.Test(t, func(t *testing.T) {
-				dial = pacedDial(t, openHandler(), c.down, nil)
-				if got := w.probe(t.Context()); got.Verdict != c.want {
-					t.Errorf("the watcher's check = %+v, want verdict %d", got, c.want)
+				var pings, downs atomic.Int32
+				h := openHandler()
+				served := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case pathPing:
+						pings.Add(1)
+					case pathDown:
+						downs.Add(1)
+						select {
+						case <-time.After(c.delay):
+						case <-r.Context().Done():
+							return
+						}
+					}
+					h.ServeHTTP(w, r)
+				})
+				dial = pacedDial(t, served, c.down, nil)
+				got := w.probe(t.Context())
+				if got.Verdict != c.want || got.UnloadedRTT != 0 || got.LoadedRTT != 0 {
+					t.Errorf("the watcher's check = %+v, want verdict %d and no round trip", got, c.want)
+				}
+				if c.upTo > 0 && (got.Duration < c.atLeast || got.Duration > c.upTo) {
+					t.Errorf("the watcher's check took %v, want %v to %v", got.Duration, c.atLeast, c.upTo)
+				}
+				if c.down == nil && got.Reason != ReasonTimeout {
+					t.Errorf("the watcher's check = %+v, want a timeout", got)
+				}
+				if p, d := pings.Load(), downs.Load(); p != 0 || d != 1 {
+					t.Errorf("%d pings and %d downloads, want 0 and 1", p, d)
 				}
 			})
 		})

@@ -63,9 +63,9 @@ type Advice struct {
 type Route struct {
 	ID string // the app's name for it; actions carry it
 	// NeedKbps is the required throughput in kbps; 0 when unknown or unset. The
-	// slow-UDP rule compares a goodput window against it; a route with 0, a paced
-	// route or one with a one-shot resource (a probe) is not compared. The
-	// automatic speed check (SetSpeedWatch) tests no need below 100.
+	// automatic speed check (SetSpeedWatch) counts the time a route's downloads
+	// fall behind it. A route that needs under 100 or over 10,000,000, a paced
+	// route or one with a one-shot resource (a probe) is not judged.
 	NeedKbps int64
 	Paced    bool // the host paces delivery; the slow-UDP rule skips it
 	// Regular: the app carries this route on its own stack. Activating its stage

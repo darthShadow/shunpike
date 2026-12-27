@@ -29,28 +29,6 @@ const (
 	// ProgressWindow is how long a direct route's reads can make no progress on
 	// a path that is not direct before the watch cancels them.
 	ProgressWindow = time.Second
-	// SlowWindow is the read time over which goodput is compared with the need.
-	// It is the floor: a link with a long round trip gets a longer window (see
-	// SlowWindowFor).
-	//
-	// Two low windows in a row start the automatic speed check, so the pair is
-	// the time a slow Direct path runs before the rule can act, and a consumer's
-	// start buffer has to outlast it plus the check. The pair's 3 s were set
-	// from conformance cell 2 (slow UDP), tuning run 2026-12-13, on the 150 and
-	// 350 ms links.
-	SlowWindow = 1500 * time.Millisecond
-	// SlowWindowRTTs is how many round trips of the direct path a goodput window
-	// spans, once that is longer than SlowWindow. A cold QUIC connection needs a
-	// number of round trips to ramp, not a number of seconds. A starting value for
-	// the lab to set.
-	SlowWindowRTTs = 8
-	// MaxSlowWindow caps the window, and so the read time a slow Direct path plays
-	// before the rule can act. It binds above a 625 ms round trip. A starting
-	// value for the lab to set.
-	MaxSlowWindow = 5 * time.Second
-	// MinSinceRead is the least direct read time after a low window that counts
-	// as evidence the path recovered. A starting value for the lab to set.
-	MinSinceRead = time.Second
 	// DirectUnavailableCooldown is the lifetime of the direct_unavailable fact.
 	DirectUnavailableCooldown = time.Minute
 	// UDPBlockedExpiry is the lifetime of the udp_blocked fact.
@@ -68,4 +46,6 @@ const (
 	// MinCheckKbps is the least need the automatic speed check tests: a speed
 	// test server refuses a lower rate.
 	MinCheckKbps = 100
+	// MaxCheckKbps is the most need it tests: a speed test refuses a higher rate.
+	MaxCheckKbps = 10_000_000
 )

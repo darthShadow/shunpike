@@ -2,7 +2,6 @@ package policy
 
 import (
 	"fmt"
-	"math"
 	"testing"
 	"time"
 )
@@ -257,37 +256,5 @@ func TestOldEpochEvidenceWritesNothing(t *testing.T) {
 	s.SetEpoch(2)
 	if got := s.Facts(t0); len(got) != 0 {
 		t.Fatalf("a new epoch kept facts %v", got)
-	}
-}
-
-// The window is SlowWindowRTTs round trips, never below SlowWindow or above
-// MaxSlowWindow, and never shorter for a longer round trip.
-func TestSlowWindowFor(t *testing.T) {
-	for _, tc := range []struct {
-		rtt, want time.Duration
-	}{
-		{math.MinInt64, SlowWindow},
-		{-time.Second, SlowWindow},
-		{0, SlowWindow},
-		{40 * time.Millisecond, SlowWindow},
-		{150 * time.Millisecond, SlowWindow},
-		{187500 * time.Microsecond, SlowWindow}, // 8 round trips are exactly 1.5 s
-		{350 * time.Millisecond, 2800 * time.Millisecond},
-		{625 * time.Millisecond, MaxSlowWindow},
-		{626 * time.Millisecond, MaxSlowWindow},
-		{time.Hour, MaxSlowWindow},
-		{math.MaxInt64, MaxSlowWindow}, // no overflow in the multiplication
-	} {
-		if got := SlowWindowFor(tc.rtt); got != tc.want {
-			t.Errorf("SlowWindowFor(%s)=%s, want %s", tc.rtt, got, tc.want)
-		}
-	}
-	prev := SlowWindowFor(0)
-	for rtt := time.Duration(0); rtt <= 2*time.Second; rtt += time.Millisecond {
-		w := SlowWindowFor(rtt)
-		if w < SlowWindow || w > MaxSlowWindow || w < prev {
-			t.Fatalf("SlowWindowFor(%s)=%s after %s, want a value in [%s, %s] that does not fall", rtt, w, prev, SlowWindow, MaxSlowWindow)
-		}
-		prev = w
 	}
 }

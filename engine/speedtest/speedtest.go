@@ -168,16 +168,16 @@ type CheckResult struct {
 	RangeHighBps int64         // upper bound on EstimateAbout and EstimateRange; 0 otherwise
 	Bytes        int64         // payload bytes delivered at the measuring end
 	Duration     time.Duration // first byte to decision
-	UnloadedRTT  time.Duration // minimum of 3 unloaded pings
-	LoadedRTT    time.Duration // median of loaded pings (0 if unavailable)
+	UnloadedRTT  time.Duration // minimum of 3 unloaded pings; 0 on a Watcher's download check
+	LoadedRTT    time.Duration // median of loaded pings (0 if unavailable, and on a Watcher's download check)
 	PathEpoch    uint64        // direct link epoch (0 on RouteRegular)
 	RetryAfter   time.Duration // set when Reason == ReasonBusy
 }
 
 // FullResult is the speed a route keeps.
 type FullResult struct {
-	KeptBps     int64         // last-quarter rate
-	KeptSpan    time.Duration // window over which KeptBps held
+	KeptBps     int64         // rate over the last KeptSpan of the test
+	KeptSpan    time.Duration // a quarter of the test, at least 1 s or half of a short one
 	EarlyBps    int64         // first settled MSER rate (0 if never settled)
 	Slowed      bool          // true iff EarlyBps > 0 and KeptBps < 0.80 * EarlyBps
 	Bytes       int64         // payload bytes at stop

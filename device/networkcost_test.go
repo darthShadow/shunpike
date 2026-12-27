@@ -203,18 +203,17 @@ func TestSetPlatformOrderOvertakenMetered(t *testing.T) {
 	}
 }
 
-// A cost change ends a route's watcher, and the low windows that follow it make
-// a new one.
+// A cost change ends a route's watcher, and the reads that follow it make a new
+// one.
 func TestSpeedWatchReturnsAfterACostChange(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, s := newWatchRig(t)
 		r.c.SetSpeedWatch(true, false)
-		r.open("a", 8000)
-		r.window("a", 1000) // the route has its watcher
+		u := r.open("a", 8000)
+		r.stream(u, 1000, 2*time.Second) // the route has its watcher, not yet a second behind
 		setCost(NetworkCostUnknown)
 		setCost(NetworkCostUnmetered)
-		r.window("a", 1000)
-		r.window("a", 1000)
+		r.slow(u)
 		settle(3 * time.Second)
 		if n := s.downloads.Load(); n != 1 {
 			t.Fatalf("downloads = %d, want 1", n)

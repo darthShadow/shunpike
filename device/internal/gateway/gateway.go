@@ -81,10 +81,12 @@ var (
 type Hooks struct {
 	// Misdirected is called when upstream answers a route's request with 421.
 	Misdirected func(ref RouteRef)
-	// Window is called when a metered route completes a goodput window. at is
-	// the route's totals as the window closed, so a caller can order windows
-	// and tell reads that came after one from the window itself.
-	Window func(ref RouteRef, kbps int64, at Totals)
+	// Read reports what a metered route has read from upstream: at is the route's
+	// totals so far. It is called as the bytes come in, about every 100 ms of read
+	// time or 256 KiB, and when a body ends. Requests of a route run at once, so
+	// reports can arrive out of order, which the totals show, and one report can
+	// stand for several reads.
+	Read func(ref RouteRef, at Totals)
 	// Failed is called when an upstream request of a route fails with nobody
 	// having canceled it: no engine runs, the round trip fails, or the body read
 	// fails after the response began. A player that cancels, a Cancel and a
@@ -114,9 +116,7 @@ type Config struct {
 	Transport func() (http.RoundTripper, error)
 	Logger    *slog.Logger // nil discards
 	Now       func() time.Time
-	// Window is the read time of one goodput window; zero turns metering off.
-	Window time.Duration
-	Hooks  Hooks
+	Hooks     Hooks
 }
 
 // Spec describes one route.
@@ -124,11 +124,8 @@ type Spec struct {
 	ID        string
 	Host      string // the logical host: its authority becomes Host and :authority upstream
 	Resources []Resource
-	Meter     bool   // count goodput for this route
+	Meter     bool   // meter this route's upstream reads for Hooks.Read
 	Serial    uint64 // the caller's name for this generation of the route; hooks carry it
-	// Window is the read time of the route's goodput window; zero means
-	// Config.Window.
-	Window time.Duration
 	// Headers are sent upstream on every request of the route, in memory only; a
 	// resource's own Headers win over them. The player's Authorization, Cookie and
 	// any header of a name that the route or the matched resource injects are
@@ -251,9 +248,8 @@ func (g *Gateway) Stage(s Spec) (*Staged, error) {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	rt := &route{id: s.ID, serial: s.Serial, host: s.Host, token: hex.EncodeToString(b[:]), headers: hdr, resources: resources, requests: map[*request]struct{}{}}
-	window := cmp.Or(s.Window, g.cfg.Window)
-	if s.Meter && g.cfg.Window > 0 {
-		rt.meter = newRouteMeter(window)
+	if s.Meter && g.cfg.Hooks.Read != nil {
+		rt.meter = newRouteMeter()
 	}
 	g.mu.Lock()
 	if g.closed {
@@ -617,35 +613,6 @@ func (g *Gateway) Stalled(id string, now time.Time, window time.Duration) bool {
 	return false
 }
 
-// Totals returns the bytes and read time that route ref has metered, and false
-// when that generation of the route is not open or is not metered.
-func (g *Gateway) Totals(ref RouteRef) (Totals, bool) {
-	rt := g.meteredRoute(ref)
-	if rt == nil {
-		return Totals{}, false
-	}
-	return rt.meter.totals(), true
-}
-
-// SetWindow changes the goodput window of route ref. It does nothing when that
-// generation of the route is not open or is not metered.
-func (g *Gateway) SetWindow(ref RouteRef, d time.Duration) {
-	if rt := g.meteredRoute(ref); rt != nil {
-		rt.meter.setWindow(d)
-	}
-}
-
-// meteredRoute returns the open metered route that ref names, or nil. A route
-// opened again under the same ID has a new serial, so a stale ref reaches nothing.
-func (g *Gateway) meteredRoute(ref RouteRef) *route {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if rt := g.routes[ref.ID]; rt != nil && rt.serial == ref.Serial && rt.meter != nil {
-		return rt
-	}
-	return nil
-}
-
 // Has reports whether route id is open.
 func (g *Gateway) Has(id string) bool {
 	g.mu.Lock()
@@ -979,8 +946,8 @@ func (g *Gateway) stream(ctx context.Context, w http.ResponseWriter, rc *http.Re
 			readAt = g.now()
 		}
 		if rt.meter != nil {
-			if kbps, done, at := rt.meter.end(readAt, int64(n)); done && g.cfg.Hooks.Window != nil {
-				g.cfg.Hooks.Window(rt.ref(), kbps, at)
+			if at, due := rt.meter.end(readAt, int64(n), rerr == io.EOF); due {
+				g.cfg.Hooks.Read(rt.ref(), at)
 			}
 		}
 		if n > 0 {

@@ -75,7 +75,7 @@ type Client struct {
 	nextReq  int
 	nextAct  int
 	// speedWatch and watchMetered are the arguments of SetSpeedWatch. auto is the
-	// automatic check's Tester, nil until a window needs one, and watches its
+	// automatic check's Tester, nil until a read needs one, and watches its
 	// watchers by route serial.
 	speedWatch, watchMetered bool
 	auto                     *autoTester
@@ -207,8 +207,8 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 	}
 	c.state = policy.New()
 	c.gw = gateway.New(gateway.Config{
-		Transport: c.upstream, Logger: c.log, Now: c.now, Window: policy.SlowWindow,
-		Hooks: gateway.Hooks{Misdirected: c.onMisdirected, Window: c.onWindow, Failed: c.onFailed, Playback: c.onPlayback},
+		Transport: c.upstream, Logger: c.log, Now: c.now,
+		Hooks: gateway.Hooks{Misdirected: c.onMisdirected, Read: c.onRead, Failed: c.onFailed, Playback: c.onPlayback},
 	})
 	c.warm = warm.New(warm.Config[session]{
 		Start:   c.startSession,
