@@ -64,12 +64,16 @@ func enrollWait(n int) time.Duration {
 }
 
 // credOKLocked reports whether the credential counts for advice now.
+//
+// +checklocks:c.mu
 func (c *Client) credOKLocked(now time.Time) bool {
 	return c.cred.set && c.cred.counts && now.Before(c.cred.expires)
 }
 
 // requestCredentialLocked raises ActionCredential with a new request ID. It
 // supersedes any earlier request: an answer to that one is stale.
+//
+// +checklocks:c.mu
 func (c *Client) requestCredentialLocked(reason string) {
 	c.nextReq++
 	c.pending = &credRequest{id: "r" + strconv.Itoa(c.nextReq), reason: reason}
@@ -78,6 +82,8 @@ func (c *Client) requestCredentialLocked(reason string) {
 }
 
 // clearRequestLocked withdraws the outstanding request.
+//
+// +checklocks:c.mu
 func (c *Client) clearRequestLocked() {
 	c.pending = nil
 	c.dropActionsLocked(func(a Action) bool { return a.Kind == ActionCredential })
@@ -86,6 +92,8 @@ func (c *Client) clearRequestLocked() {
 // demandCredentialLocked asks for a credential when demand needs coordination
 // and none counts now, and none is outstanding or refused. It asks for nothing
 // while an enrollment back-off holds.
+//
+// +checklocks:c.mu
 func (c *Client) demandCredentialLocked() {
 	now := c.now()
 	if !c.host.Available || c.credOKLocked(now) || c.pending != nil || c.refused != "" || c.enroll.waiting(now) {
@@ -100,6 +108,8 @@ func (c *Client) demandCredentialLocked() {
 
 // answerLocked checks that requestID is the outstanding request. A request
 // that was superseded, withdrawn or never made is stale.
+//
+// +checklocks:c.mu
 func (c *Client) answerLocked(requestID string) error {
 	if c.closed {
 		return ErrClosed
@@ -132,6 +142,7 @@ func (c *Client) SetCredential(requestID string, h http.Header, expires time.Tim
 		c.search.evidence = time.Time{}
 	}
 	c.cred = credential{set: true, headers: h.Clone(), expires: expires, renewAt: now.Add(expires.Sub(now) / 2), valid: true, counts: true}
+	c.coord.gen++       // a status of a request that carried the replaced one changes nothing
 	c.refused = ""      // a credential the app made is no longer refused
 	c.enroll.defers = 0 // an enrollment that succeeded ends the run of deferrals
 	c.clearRequestLocked()
@@ -206,6 +217,8 @@ func (c *Client) RetryEnrollment() {
 // retryEnrollLocked raises the request a deferral waits for, once its back-off
 // has ended and demand still needs a credential. A renewal is raised by
 // renewLocked when it is due.
+//
+// +checklocks:c.mu
 func (c *Client) retryEnrollLocked(now time.Time) {
 	if !c.enroll.retry || c.enroll.waiting(now) {
 		return
@@ -242,14 +255,8 @@ func (c *Client) RotateKey(requestID string) error {
 	return nil
 }
 
-// headers supplies every header of every coordination request.
-func (c *Client) headers(ctx context.Context) (http.Header, error) {
-	h, _, err := c.headersGen(ctx)
-	return h, err
-}
-
-// headersGen supplies the headers of a signaling request with the coordination
-// generation they were read under. The request's status carries that
+// headersGen supplies the headers of a coordination request with the
+// coordination generation they were read under. The request's status carries that
 // generation back, so a status from before a new credential or host changes
 // nothing.
 func (c *Client) headersGen(context.Context) (http.Header, int64, error) {
@@ -274,6 +281,7 @@ func (c *Client) engineHeaders(host Host, priv [32]byte) func(context.Context) (
 	}
 }
 
+// +checklocks:c.mu
 func (c *Client) headersLocked() (http.Header, int64, error) {
 	if !c.cred.set || !c.cred.valid {
 		return nil, c.coord.gen, engine.ErrNoCredential
@@ -285,6 +293,8 @@ func (c *Client) headersLocked() (http.Header, int64, error) {
 // the app refused one: the refusal holds until SetHost, a RefreshHost that
 // changes the host's identity or availability, SetStrict, RetryEnrollment,
 // RotateKey or SetCredential ends it. A back-off after a deferral holds it too.
+//
+// +checklocks:c.mu
 func (c *Client) renewLocked(now time.Time) {
 	if c.cred.set && c.cred.valid && c.pending == nil && c.refused == "" && c.host.Available && !c.enroll.waiting(now) && !now.Before(c.cred.renewAt) {
 		c.requestCredentialLocked("renew")

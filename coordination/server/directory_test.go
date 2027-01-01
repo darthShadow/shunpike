@@ -418,6 +418,33 @@ func TestDirectoryHungReadDoesNotStopRefresh(t *testing.T) {
 	})
 }
 
+// A pass is over only when the reads in flight at its start have landed. One
+// that the next pass met again would go back to the store once more, and a read
+// slower than the refresh interval would never land.
+func TestDirectoryRefreshWaitsForEarlierReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		st := &directoryStore{Store: NewMemoryStore(), release: release}
+		directoryDevice(t, st, 1, time.Now().Add(time.Hour), time.Now())
+		d := NewDirectory(st, DirectoryOptions{Clock: time.Now})
+		d.Lookup(t.Context(), node(1))
+		synctest.Wait()
+		ended := make(chan struct{})
+		go func() { d.refresh(t.Context()); close(ended) }()
+		synctest.Wait()
+		select {
+		case <-ended:
+			t.Error("the pass ended while a read from before it was in flight")
+		default:
+		}
+		close(release)
+		<-ended
+		if got := d.Devices(); len(got) != 1 {
+			t.Fatalf("the read the pass waited for left %+v", got)
+		}
+	})
+}
+
 // TestDirectoryOverlappingReadsKeepNewest lands reads of one key in the order
 // that would put an older state over a newer one.
 func TestDirectoryOverlappingReadsKeepNewest(t *testing.T) {

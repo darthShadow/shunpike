@@ -688,6 +688,72 @@ func TestSignalingStatusFromBeforeANewCredentialChangesNothing(t *testing.T) {
 	}
 }
 
+// A 401 for the old credential that arrives after an ordinary renewal, with no
+// refusal before it, changes nothing, whether a signaling dial or a
+// coordination request carried the credential.
+func TestLate401ForARenewedCredentialChangesNothing(t *testing.T) {
+	cases := []struct {
+		name string
+		// send makes a request with the held credential and returns the arrival
+		// of its 401.
+		send func(*testing.T, *rig) func()
+	}{
+		{"signaling", func(t *testing.T, r *rig) func() {
+			r.mu.Lock()
+			a := r.launches[0]
+			r.mu.Unlock()
+			_, gen, err := a.headers(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func() { a.status(gen, "signal", 401, 0) }
+		}},
+		{"coordination", func(t *testing.T, r *rig) func() {
+			o := r.session(1).lastOpts()
+			_, tag, err := o.TaggedHeaders(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func() { o.Result(coordclient.Result{Op: "netmap", Code: 401, Err: errRefused, Tag: tag}) }
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.ready()
+			r.open("a", 0) // keeps the engine
+			late := tc.send(t, r)
+			r.advance(31 * time.Minute)
+			acts := r.find(ActionCredential)
+			if len(acts) != 1 || acts[0].Reason != "renew" {
+				t.Fatalf("actions = %+v", r.c.Status().Actions)
+			}
+			if err := r.c.SetCredential(acts[0].RequestID, http.Header{"X-Token": {"renewed"}}, r.now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+
+			late()
+			if acts := r.find(ActionCredential); len(acts) != 0 {
+				t.Errorf("the late 401 asked for a credential: %+v", acts)
+			}
+			if a := r.c.Advise(context.Background()); !a.Direct {
+				t.Errorf("advice = %+v", a)
+			}
+			h, _, err := r.session(1).lastOpts().TaggedHeaders(context.Background())
+			if err != nil || h.Get("X-Token") != "renewed" {
+				t.Errorf("headers = %v, %v; want the renewed credential", h, err)
+			}
+			if n := r.session(1).coordinated(); n != 1 {
+				t.Errorf("coordination started %d times, want 1", n)
+			}
+			tc.send(t, r)() // the 401 of a request with the renewed credential
+			if acts := r.find(ActionCredential); len(acts) != 1 || acts[0].Reason != "invalid_token" {
+				t.Errorf("a 401 for the credential in use: actions = %+v", r.c.Status().Actions)
+			}
+		})
+	}
+}
+
 // A Retry-After lengthens the one wait that follows it, not every later one.
 func TestRetryAfterLengthensOnlyTheNextWait(t *testing.T) {
 	gates := make(chan struct{})
@@ -1012,5 +1078,39 @@ func TestA401InsideTheBackoffWaitsForTheFloor(t *testing.T) {
 	got := r.find(ActionCredential)
 	if len(got) != 1 || got[0].RequestID == first[0].RequestID {
 		t.Fatalf("5 s after the deferral, want one new request: %+v", r.c.Status().Actions)
+	}
+}
+
+// A renewal leaves a run that has not answered yet alive: its first attempt
+// still counts when it succeeds, and backs off to try again when it fails.
+func TestARunNotYetAnsweredLivesThroughARenewal(t *testing.T) {
+	cases := []struct {
+		name    string
+		err     error
+		arrived func(*rig) bool
+	}{
+		{"succeeds", nil, func(r *rig) bool {
+			r.c.mu.Lock()
+			defer r.c.mu.Unlock()
+			return r.c.coord.ok
+		}},
+		{"fails", errRefused, func(r *rig) bool { return r.sleepCount() == 1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.holdCoord, r.coordErr = true, tc.err
+			if err := r.c.SetHost(testHost()); err != nil {
+				t.Fatal(err)
+			}
+			r.c.NoteIntent(IntentCommitted)
+			r.credential()
+			waitFor(t, func() bool { return r.sessionCount() == 1 })
+			r.open("a", 0) // keeps the engine
+			r.advance(31 * time.Minute)
+			r.credential()
+			r.session(1).answerCoordination()
+			waitFor(t, func() bool { return tc.arrived(r) })
+		})
 	}
 }

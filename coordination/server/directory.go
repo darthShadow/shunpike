@@ -44,6 +44,9 @@ type PeerEntry struct {
 	Expires   time.Time
 }
 
+// The fields of cacheEntry and directoryRead carry no lock mark: the checker
+// cannot name Directory.mu from them. The marks on Directory.lru, entries and
+// pending check those containers, not a value taken from them.
 type cacheEntry struct {
 	key       protocol.NodeKey
 	peer      *PeerEntry
@@ -55,7 +58,8 @@ type cacheEntry struct {
 type directoryRead struct {
 	key  protocol.NodeKey
 	done chan struct{} // closed once the read has landed or given up
-	// again marks a read whose key was invalidated, reloaded or refreshed.
+	// again marks a read whose key was invalidated, reloaded or refreshed, or
+	// that a refresh pass found in flight.
 	again bool
 	// recheck names the devices whose answer from this read may predate a write.
 	recheck []DeviceRef
@@ -65,11 +69,14 @@ type directoryRead struct {
 // Call Run to refresh held entries; Lookup and Devices also reject local expiry.
 // Changed has one reader and coalesces unread notifications.
 type Directory struct {
-	st      Store
-	o       DirectoryOptions
-	mu      sync.Mutex
-	lru     list.List
+	st Store
+	o  DirectoryOptions
+	mu sync.Mutex
+	// +checklocks:mu
+	lru list.List
+	// +checklocks:mu
 	entries map[protocol.NodeKey]*list.Element
+	// +checklocks:mu
 	pending map[protocol.NodeKey]*directoryRead
 	changed chan struct{}
 }
@@ -115,6 +122,8 @@ func (d *Directory) notify() {
 	default:
 	}
 }
+
+// +checklocks:d.mu
 func (d *Directory) remove(e *list.Element) {
 	c := e.Value.(*cacheEntry)
 	delete(d.entries, c.key)
@@ -123,6 +132,8 @@ func (d *Directory) remove(e *list.Element) {
 		d.notify()
 	}
 }
+
+// +checklocks:d.mu
 func (d *Directory) prune(now time.Time) {
 	for _, e := range d.entries {
 		c := e.Value.(*cacheEntry)
@@ -134,6 +145,8 @@ func (d *Directory) prune(now time.Time) {
 func peerEqual(a, b PeerEntry) bool {
 	return a.NodeKey == b.NodeKey && a.Ref == b.Ref && a.IsHost == b.IsHost && a.DiscoKey == b.DiscoKey && slices.Equal(a.Endpoints, b.Endpoints) && slices.Equal(a.Policy, b.Policy) && a.Expires.Equal(b.Expires)
 }
+
+// +checklocks:d.mu
 func (d *Directory) put(k protocol.NodeKey, p *PeerEntry, now time.Time) {
 	c := &cacheEntry{key: k, missUntil: now.Add(d.o.MissTTL)}
 	if p != nil {
@@ -194,6 +207,8 @@ func (d *Directory) Lookup(ctx context.Context, k protocol.NodeKey) (PeerEntry, 
 
 // start begins the read of k. It keeps ctx's values and has one timeout of its
 // own for every time it reads. d.mu is held and no read of k is in flight.
+//
+// +checklocks:d.mu
 func (d *Directory) start(ctx context.Context, k protocol.NodeKey) *directoryRead {
 	r := &directoryRead{key: k, done: make(chan struct{})}
 	d.pending[k] = r
@@ -339,10 +354,10 @@ func (d *Directory) InvalidateNonHost(k protocol.NodeKey) bool {
 
 // Recheck is for a caller that has just changed ref in the store. Each read in
 // flight that returns a device of ref reads again, and a refresh pass that is
-// already running leaves the entries held for ref as they are; the next pass
-// checks them. Recheck drops no entry and reads no store. A caller that must
-// remove what is held at once then reads Devices and calls Invalidate for each
-// key of ref that must go.
+// already running does not apply its own answer to the entries held for ref; it
+// reads their keys again. Recheck drops no entry and reads no store. A caller
+// that must remove what is held at once then reads Devices and calls Invalidate
+// for each key of ref that must go.
 func (d *Directory) Recheck(ref DeviceRef) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -352,7 +367,7 @@ func (d *Directory) Recheck(ref DeviceRef) {
 	for _, e := range d.entries {
 		if c := e.Value.(*cacheEntry); c.peer != nil && !c.peer.IsHost && c.peer.Ref == ref {
 			held := *c
-			e.Value = &held // a running refresh pass skips a replaced value
+			e.Value = &held // a running refresh pass tells this from a new answer by the shared peer
 		}
 	}
 }
@@ -364,17 +379,24 @@ func (d *Directory) Recheck(ref DeviceRef) {
 // Reload returns when it lands or when ctx ends. Use Invalidate to drop a key.
 func (d *Directory) Reload(ctx context.Context, k protocol.NodeKey) {
 	d.mu.Lock()
-	r := d.pending[k]
-	if r != nil {
-		r.again = true
-	} else {
-		r = d.start(ctx, k)
-	}
+	r := d.readAgain(ctx, k)
 	d.mu.Unlock()
 	select {
 	case <-ctx.Done():
 	case <-r.done:
 	}
+}
+
+// readAgain makes the read of k in flight read again, or starts one. d.mu is held.
+//
+// +checklocks:d.mu
+func (d *Directory) readAgain(ctx context.Context, k protocol.NodeKey) *directoryRead {
+	r := d.pending[k]
+	if r == nil {
+		return d.start(ctx, k)
+	}
+	r.again = true
+	return r
 }
 
 // Devices returns copies of held live device entries, sorted by node key.
@@ -403,8 +425,16 @@ type accountBatch struct {
 	err     error
 }
 
+// refresh is one pass over the held entries. The peers its successful reads
+// leave, once the reads it waits for have landed, are no older than its start.
 func (d *Directory) refresh(ctx context.Context) {
 	d.mu.Lock()
+	// A read in flight may hold an answer from before this pass.
+	var reads []*directoryRead
+	for _, r := range d.pending {
+		r.again = true
+		reads = append(reads, r)
+	}
 	held := make(map[protocol.NodeKey]*cacheEntry, len(d.entries))
 	accounts := make(map[AccountID]accountBatch)
 	needHosts := false
@@ -442,11 +472,18 @@ func (d *Directory) refresh(ctx context.Context) {
 		byHost[h.NodeKey] = h
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	now = d.o.Clock()
 	for k, old := range held {
 		e := d.entries[k]
-		if e == nil || e.Value.(*cacheEntry) != old {
+		if e == nil {
+			continue
+		}
+		if cur := e.Value.(*cacheEntry); cur != old {
+			// Every answer put stores its own peer, so a shared one was only
+			// rechecked and still shows what this pass noted.
+			if cur.peer != nil && cur.peer == old.peer {
+				reads = append(reads, d.readAgain(ctx, k))
+			}
 			continue
 		}
 		var p PeerEntry
@@ -478,12 +515,23 @@ func (d *Directory) refresh(ctx context.Context) {
 		}
 	}
 	d.prune(now)
+	d.mu.Unlock()
+	// Ending the pass after these reads also keeps the next one from making a
+	// read start over before it has landed, however short the interval.
+	for _, r := range reads {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.done:
+		}
+	}
 }
 
 // Run refreshes held devices in one batch per account and held hosts in one
-// scan every RefreshInterval. Each store read has a 2-second timeout, so one
-// that hangs does not stop later refreshes when the store honors its context.
-// Failed reads retain entries only until their own expiry.
+// scan every RefreshInterval. A pass also makes each read in flight at its start
+// read again, and it ends once those reads have. Each store read has a 2-second
+// timeout, so one that hangs does not stop later refreshes when the store honors
+// its context. Failed reads retain entries only until their own expiry.
 // Cancellation returns nil; it does not clear the cache or close Changed.
 func (d *Directory) Run(ctx context.Context) error {
 	ticker := time.NewTicker(d.o.RefreshInterval)

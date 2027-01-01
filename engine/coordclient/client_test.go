@@ -17,6 +17,8 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -281,6 +283,191 @@ func TestClientExpiresOn401(t *testing.T) {
 	}
 	s.deny.Store(true)
 	waitFor(t, "peer expiry after 401", 5*time.Second, func() bool { return !e.IsPeer(s.host) })
+}
+
+// pausingContext runs a hook once, at the client's next call of Err or of
+// Deadline, or as the netmap worker next starts a wait. The worker calls Err
+// before each request and Deadline inside one, before the request reads anything
+// that a refusal changes. A wait asks for Done.
+type pausingContext struct {
+	context.Context
+	err, deadline, wait atomic.Pointer[func()]
+}
+
+func (c *pausingContext) Err() error {
+	if hook := c.err.Swap(nil); hook != nil {
+		(*hook)()
+	}
+	return c.Context.Err()
+}
+
+func (c *pausingContext) Deadline() (time.Time, bool) {
+	if hook := c.deadline.Swap(nil); hook != nil {
+		(*hook)()
+	}
+	return c.Context.Deadline()
+}
+
+func (c *pausingContext) Done() <-chan struct{} {
+	if hook := c.wait.Load(); hook != nil && calledByNetmapWait() && c.wait.CompareAndSwap(hook, nil) {
+		(*hook)()
+	}
+	return c.Context.Done()
+}
+
+// calledByNetmapWait reports whether the netmap loop is on the stack with no
+// request under way, which is where it waits. The other callers of Done are the
+// register loop and the context package's work for a request.
+func calledByNetmapWait() bool {
+	pc := make([]uintptr, 16)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(2, pc)])
+	inLoop := false
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, ".(*client).exchange") {
+			return false
+		}
+		inLoop = inLoop || strings.HasSuffix(frame.Function, ".(*client).netmapLoop")
+		if !more {
+			return inLoop
+		}
+	}
+}
+
+// A refusal removes the peers. A netmap request that has not yet read the
+// refusal context then asks without a version: with one, the service may hold it
+// until the view changes. A refusal during a wait does not cut the wait short.
+func TestNetmapRequestAfterARefusalNamesNoVersion(t *testing.T) {
+	type request struct {
+		version string
+		at      time.Time
+	}
+	onErr := func(c *pausingContext) *atomic.Pointer[func()] { return &c.err }
+	onDeadline := func(c *pausingContext) *atomic.Pointer[func()] { return &c.deadline }
+	onWait := func(c *pausingContext) *atomic.Pointer[func()] { return &c.wait }
+	for _, row := range []struct {
+		name string
+		// After Run's first netmap, the netmap worker stops at the call that hook
+		// names, until the refusal has removed the peers.
+		hook func(*pausingContext) *atomic.Pointer[func()]
+		next int // the number of the netmap request that follows the refusal
+		// wait is the least time from the netmap request before that one to it.
+		wait time.Duration
+		// limited answers the second netmap request with a 429 asking for wait.
+		limited bool
+		// busy answers the request that follows the refusal with a 429.
+		busy bool
+	}{
+		{name: "before the first poll", hook: onErr, next: 2},
+		{name: "inside the next request", hook: onDeadline, next: 2},
+		{name: "during an idle wait", hook: onWait, next: 3, wait: time.Second},
+		{name: "during a 429 wait", hook: onWait, next: 3, wait: 2 * time.Second, limited: true},
+		{name: "before a 429 answer", hook: onWait, next: 3, busy: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			s := newStub(t)
+			// Too long a refresh to pass here: only a changed registration
+			// registers, so the test chooses when the refusal happens.
+			s.netmap.LeaseSeconds, s.netmap.RefreshSeconds = 600, 200
+			s.netmap.Version = protocol.NetmapVersion(s.netmap)
+			var refuse atomic.Bool
+			var mu sync.Mutex
+			var requests []request
+			reply := func(r *http.Request) (int, string) {
+				if r.URL.Path == "/registration" {
+					if refuse.Swap(false) {
+						return http.StatusForbidden, ""
+					}
+					return 0, ""
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				requests = append(requests, request{r.URL.Query().Get("version"), time.Now()})
+				if row.limited && len(requests) == 2 {
+					return http.StatusTooManyRequests, strconv.Itoa(int(row.wait / time.Second))
+				}
+				if row.busy && len(requests) == row.next {
+					return http.StatusTooManyRequests, ""
+				}
+				return 0, ""
+			}
+			s.reply.Store(&reply)
+			seen := func() []request {
+				mu.Lock()
+				defer mu.Unlock()
+				return slices.Clone(requests)
+			}
+			e := idleEngine(t)
+			advertise := func(endpoint string) {
+				t.Helper()
+				if err := e.SetAdvertisedEndpoints([]netip.AddrPort{netip.MustParseAddrPort(endpoint)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The engine's endpoints are settled before Run reads them.
+			advertise("203.0.113.9:50000")
+			waitFor(t, "the advertised endpoint", 10*time.Second, func() bool {
+				reg, err := e.Registration()
+				return err == nil && slices.Contains(reg.Endpoints, netip.MustParseAddrPort("203.0.113.9:50000"))
+			})
+
+			paused, resume := make(chan struct{}), make(chan struct{})
+			pause := func() {
+				close(paused)
+				select {
+				case <-resume:
+				case <-t.Context().Done():
+				}
+			}
+			ctx := &pausingContext{Context: t.Context()}
+			var reports atomic.Int32
+			result := func(r coordclient.Result) {
+				if r.Op == "netmap" && reports.Add(1) == 1 {
+					row.hook(ctx).Store(&pause)
+				}
+			}
+			if err := coordclient.Run(ctx, coordclient.Options{BaseURL: s.srv.URL, TLSConfig: tlsFor(s.srv), Result: result}, e); err != nil {
+				t.Fatal(err)
+			}
+			within(t, "the client's pause", paused)
+			refuse.Store(true)
+			advertise("203.0.113.10:50000")
+			waitFor(t, "peer expiry after the refusal", 10*time.Second, func() bool { return !e.IsPeer(s.host) })
+			before := seen()
+			if len(before) != row.next-1 {
+				t.Fatalf("setup: %d netmap requests when the peers expired, want %d", len(before), row.next-1)
+			}
+			last := before[len(before)-1].at
+			// A wait that the refusal cut short must still show as short.
+			if row.wait > 0 && time.Since(last) >= row.wait/2 {
+				t.Fatalf("setup: the peers expired %v into a wait of %v", time.Since(last), row.wait)
+			}
+			close(resume)
+
+			waitFor(t, "the netmap request after the refusal", 10*time.Second, func() bool { return len(seen()) >= row.next })
+			got := seen()[row.next-1]
+			if got.version != "" {
+				t.Fatalf("the netmap request after the refusal named version %q, want none", got.version)
+			}
+			if after := got.at.Sub(last); after < row.wait {
+				t.Errorf("the refusal cut the wait short: the next request came %v after the one before, want at least %v", after, row.wait)
+			}
+			answered := row.next // the number of the request that brings the peers back
+			if row.busy {
+				answered++
+				waitFor(t, "the request after the 429", 10*time.Second, func() bool { return len(seen()) >= answered })
+				if v := seen()[answered-1].version; v != "" {
+					t.Fatalf("with the peers still removed, a request after a 429 named version %q, want none", v)
+				}
+			}
+			waitFor(t, "return of the peers", 10*time.Second, func() bool { return e.IsPeer(s.host) })
+			waitFor(t, "the request after the peers returned", 10*time.Second, func() bool { return len(seen()) > answered })
+			if v := seen()[answered].version; v != s.netmap.Version {
+				t.Errorf("the request after the peers returned named version %q, want %q", v, s.netmap.Version)
+			}
+		})
+	}
 }
 
 func TestResultHookSeesFailuresBeforeExpiry(t *testing.T) {

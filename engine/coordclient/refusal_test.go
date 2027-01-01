@@ -1,10 +1,12 @@
 package coordclient_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -125,6 +127,8 @@ func TestRefusalOutlivesAnOlderAnswer(t *testing.T) {
 			t.Parallel()
 			s := newRefusingService(t, true, true)
 			e := refusedClient(t, s, code)
+			// One refusal only: a later one would remove peers that the held answer brought back.
+			s.refuse.Store(0)
 			close(s.resume)
 			// The client asks again only when it is done with the held answer.
 			within(t, "the third netmap request", s.third)
@@ -132,6 +136,126 @@ func TestRefusalOutlivesAnOlderAnswer(t *testing.T) {
 				t.Fatal("an answer that began before the refusal brought the peers back")
 			}
 		})
+	}
+}
+
+// refusingStub answers a request that carries the credential "old" with code, and
+// holds every netmap request that names a version until the client ends it, so a
+// run applies one netmap only. options names a run's credential and Result hook.
+func refusingStub(t *testing.T, code int) (*stub, func(credential string, result func(coordclient.Result)) coordclient.Options) {
+	t.Helper()
+	s := newStub(t)
+	answer := func(r *http.Request) (int, string) {
+		if r.Header.Get("Authorization") == "old" {
+			return code, ""
+		}
+		if r.URL.Query().Has("version") {
+			<-r.Context().Done()
+		}
+		return 0, ""
+	}
+	s.reply.Store(&answer)
+	return s, func(credential string, result func(coordclient.Result)) coordclient.Options {
+		headers := func(context.Context) (http.Header, error) {
+			return http.Header{"Authorization": {credential}}, nil
+		}
+		return coordclient.Options{BaseURL: s.srv.URL, TLSConfig: tlsFor(s.srv), Headers: headers, Result: result}
+	}
+}
+
+// TestRefusalLeavesASuccessorsPeers ends a run when it reports a refusal and
+// starts its successor on the same engine before the run goes on. The peers the
+// successor installs must stay.
+func TestRefusalLeavesASuccessorsPeers(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+			s, options := refusingStub(t, code)
+			e := idleEngine(t)
+			old, end := context.WithCancel(t.Context())
+			defer end()
+			var successor error
+			installed := false
+			// The hook runs after the run has read the refusal and before it removes the peers.
+			err := coordclient.Run(old, options("old", func(coordclient.Result) {
+				end()
+				successor = coordclient.Run(t.Context(), options("new", nil), e)
+				installed = e.IsPeer(s.host)
+			}), e)
+			if err == nil {
+				t.Fatal("setup: the refused run started")
+			}
+			if successor != nil {
+				t.Fatalf("setup: the successor did not start: %v", successor)
+			}
+			if !installed {
+				t.Fatal("setup: the successor installed no peer")
+			}
+			if !e.IsPeer(s.host) {
+				t.Fatal("the ended run removed the peers its successor installed")
+			}
+		})
+	}
+}
+
+// TestRefusalOfARunThatEndsOnItRemovesThePeers ends a run when it reports a
+// refusal and starts no successor. The engine still holds the peers of a run
+// before it, and the refusal must remove them.
+func TestRefusalOfARunThatEndsOnItRemovesThePeers(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+			s, options := refusingStub(t, code)
+			e := idleEngine(t)
+			first, endFirst := context.WithCancel(t.Context())
+			defer endFirst()
+			if err := coordclient.Run(first, options("new", nil), e); err != nil {
+				t.Fatal(err)
+			}
+			endFirst()
+			if !e.IsPeer(s.host) {
+				t.Fatal("setup: the first run installed no peer")
+			}
+			run, end := context.WithCancel(t.Context())
+			defer end()
+			if err := coordclient.Run(run, options("old", func(coordclient.Result) { end() }), e); err == nil {
+				t.Fatal("setup: the refused run started")
+			}
+			if e.IsPeer(s.host) {
+				t.Fatal("the refusal left the peers in place")
+			}
+		})
+	}
+}
+
+// TestResultCarriesTheTagOfItsHeader gives each request a header and a tag of
+// its own, and refuses the second. Both results must carry their request's tag.
+func TestResultCarriesTheTagOfItsHeader(t *testing.T) {
+	s := newStub(t)
+	answer := func(r *http.Request) (int, string) {
+		if r.URL.Path == "/netmap" {
+			return http.StatusUnauthorized, ""
+		}
+		return 0, ""
+	}
+	s.reply.Store(&answer)
+	calls := int64(0)
+	var tags []string
+	err := coordclient.Run(t.Context(), coordclient.Options{
+		BaseURL:   s.srv.URL,
+		TLSConfig: tlsFor(s.srv),
+		TaggedHeaders: func(context.Context) (http.Header, int64, error) {
+			calls++
+			return http.Header{"Authorization": {strconv.FormatInt(calls, 10)}}, calls, nil
+		},
+		Result: func(r coordclient.Result) { tags = append(tags, r.Op+" "+strconv.FormatInt(r.Tag, 10)) },
+	}, idleEngine(t))
+	if err == nil {
+		t.Fatal("setup: the refused run started")
+	}
+	sent := []string{"register " + s.seen("/registration")[0].Get("Authorization"), "netmap " + s.seen("/netmap")[0].Get("Authorization")}
+	if !slices.Equal(tags, sent) {
+		t.Fatalf("the results carry %q, and the requests carried %q", tags, sent)
 	}
 }
 

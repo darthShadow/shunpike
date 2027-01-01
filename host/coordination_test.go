@@ -701,6 +701,69 @@ func TestTwoCoordinators(t *testing.T) {
 	}
 }
 
+// TestOneRefreshDropsRemovedDevice removes a device on another replica and lets
+// one directory refresh meet what could keep it: a read from before the removal
+// that lands during the pass, and a Recheck during the pass. That pass, the
+// reads it needs and the sweep that follows leave nothing of the device.
+func TestOneRefreshDropsRemovedDevice(t *testing.T) {
+	ctx := context.Background()
+	phone := deviceRef("phone")
+	// olderRead starts a read of p's key shortly before the first refresh, removes
+	// the device while the read holds its answer, and lands it while the pass
+	// holds its own read, when the pass makes one.
+	olderRead := func(t *testing.T, r *rig, p server.Principal) {
+		t.Helper()
+		c2 := r.second(false)
+		time.Sleep(refreshInterval - refreshInterval/4)
+		read := r.st.holdAnswers("DeviceByNodeKey")
+		go r.c.ReloadLocal(ctx, p.NodeKey)
+		inFlight(t, read)
+		requireNoError(t, c2.Withdraw(ctx, phone))
+		pass := r.st.holdAnswers("ListDevices")
+		time.Sleep(refreshInterval / 4)
+		synctest.Wait()
+		read.open()
+		synctest.Wait()
+		pass.open()
+		synctest.Wait()
+		r.sync()
+		r.wantGone(p.NodeKey)
+	}
+	bubble(t, "older_read_of_a_held_key", func(t *testing.T, r *rig) {
+		olderRead(t, r, r.join(phone, 1))
+	})
+	// The pass holds no entry for the key, so it has no answer of its own.
+	bubble(t, "older_read_of_an_uncached_key", func(t *testing.T, r *rig) {
+		p := r.join(phone, 1)
+		r.c.InvalidateLocal(p.NodeKey)
+		synctest.Wait()
+		olderRead(t, r, p)
+	})
+	// A WithdrawIf that removes nothing rechecks the device, and a sweep pass
+	// runs before the read that settles the key has landed.
+	bubble(t, "recheck_and_an_early_sweep", func(t *testing.T, r *rig) {
+		c2 := r.second(false)
+		p := r.join(phone, 1)
+		requireNoError(t, c2.Withdraw(ctx, phone))
+		pass := r.st.holdAnswers("ListDevices")
+		time.Sleep(refreshInterval)
+		inFlight(t, pass)
+		removed, err := r.c.WithdrawIf(ctx, phone, p.NodeKey, policyOf(1))
+		requireNoError(t, err)
+		if removed {
+			t.Fatal("WithdrawIf removed an entry that was already gone")
+		}
+		read := r.st.holdAnswers("DeviceByNodeKey")
+		pass.open()
+		time.Sleep(sweepInterval)
+		synctest.Wait()
+		read.open()
+		synctest.Wait()
+		r.sync()
+		r.wantGone(p.NodeKey)
+	})
+}
+
 func TestSweep(t *testing.T) {
 	ctx := context.Background()
 	phone := deviceRef("phone")

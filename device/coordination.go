@@ -12,10 +12,14 @@ import (
 	"github.com/darthShadow/shunpike/engine/coordclient"
 )
 
-// coordState is the Client's coordination run. Each start or stop begins a new
-// generation, and a result or status from an older generation changes nothing.
+// coordState is the Client's coordination run. A result or status changes
+// nothing if its run ended, or if it is outside 2xx and has an old generation.
 type coordState struct {
-	gen        int64
+	// gen is what a request reads with its headers and its status brings back.
+	// A new credential and the end of a run each advance it. A run lives on
+	// through a new credential: since is gen as the current run started, so a
+	// lower one belongs to an ended run.
+	gen, since int64
 	cancel     context.CancelFunc
 	running    bool
 	ok         bool // the first registration and netmap of this run succeeded
@@ -45,8 +49,10 @@ func coordBackoff(attempt int, retryAfter time.Duration) time.Duration {
 	return max(wait, min(retryAfter, coordRetryCap))
 }
 
-// cancelCoordLocked ends the current coordination run. Its generation ends with
-// it: later statuses from the run change nothing.
+// cancelCoordLocked ends the current coordination run: later statuses from it
+// change nothing.
+//
+// +checklocks:c.mu
 func (c *Client) cancelCoordLocked() {
 	if c.coord.cancel != nil {
 		c.coord.cancel()
@@ -55,18 +61,21 @@ func (c *Client) cancelCoordLocked() {
 	c.coord.running, c.coord.ok = false, false
 	c.coord.registerFailed, c.coord.netmapFailed = false, false
 	c.coord.gen++
+	c.coord.since = c.coord.gen
 }
 
-// startCoordLocked starts coordination for sess in a new generation when the
-// Client can run it: an available host, a credential coordination may present,
+// startCoordLocked starts a new coordination run for sess when the Client can
+// run it: an available host, a credential coordination may present,
 // and no refusal that stopped it.
+//
+// +checklocks:c.mu
 func (c *Client) startCoordLocked(sess session) {
 	c.cancelCoordLocked()
 	c.coord.sess = sess
 	if c.closed || !c.host.Available || !c.cred.set || !c.cred.valid || c.coord.stopped {
 		return
 	}
-	gen := c.coord.gen
+	run := c.coord.since
 	ctx, cancel := context.WithCancel(context.Background())
 	c.coord.cancel, c.coord.running, c.coord.retryAfter = cancel, true, 0
 	host := ""
@@ -74,26 +83,27 @@ func (c *Client) startCoordLocked(sess session) {
 		host = u.Hostname()
 	}
 	opts := coordclient.Options{
-		BaseURL:   c.host.CoordinationURL,
-		TLSConfig: c.tlsFor(host),
-		Headers:   c.headers,
-		Logger:    c.log,
-		Result:    func(r coordclient.Result) { c.onCoordResult(gen, r) },
+		BaseURL:       c.host.CoordinationURL,
+		TLSConfig:     c.tlsFor(host),
+		TaggedHeaders: c.headersGen,
+		Logger:        c.log,
+		Result:        func(r coordclient.Result) { c.onCoordResult(run, r) },
 	}
-	c.wg.Go(func() { c.coordLoop(ctx, gen, sess, opts) })
+	c.wg.Go(func() { c.coordLoop(ctx, run, sess, opts) })
 }
 
 // coordLoop runs coordination until ctx ends. coordclient.Run returns once the
 // first registration and netmap succeed and keeps its workers until ctx ends;
 // when the first attempt fails it returns the error, and the loop tries again
-// after a back-off. A new credential or host cancels the run and starts a new
-// one with no wait.
-func (c *Client) coordLoop(ctx context.Context, gen int64, sess session, opts coordclient.Options) {
+// after a back-off. A new host cancels the run and starts a new one with no
+// wait, as does a credential that arrives when none is running; a renewal
+// leaves the run as it is.
+func (c *Client) coordLoop(ctx context.Context, run int64, sess session, opts coordclient.Options) {
 	for attempt := 1; ctx.Err() == nil; attempt++ {
 		err := sess.Coordinate(ctx, opts)
 		if err == nil {
 			c.mu.Lock()
-			if c.coord.gen == gen {
+			if c.coord.since == run {
 				c.coord.ok = true
 				if c.coord.up != sess {
 					c.coord.up = sess
@@ -110,6 +120,12 @@ func (c *Client) coordLoop(ctx context.Context, gen int64, sess session, opts co
 			break
 		}
 		c.mu.Lock()
+		// The run can be replaced after ctx was read. retryAfter then belongs to
+		// its successor.
+		if c.coord.since != run {
+			c.mu.Unlock()
+			break
+		}
 		wait := coordBackoff(attempt, c.coord.retryAfter)
 		c.coord.retryAfter = 0
 		c.mu.Unlock()
@@ -119,7 +135,7 @@ func (c *Client) coordLoop(ctx context.Context, gen int64, sess session, opts co
 		}
 	}
 	c.mu.Lock()
-	if c.coord.gen == gen {
+	if c.coord.since == run {
 		c.coord.running = false
 		c.settleLocked()
 	}
@@ -139,42 +155,52 @@ func (c *Client) ensureCoordination() {
 	c.mu.Unlock()
 }
 
-// onCoordResult handles one finished coordination request of generation gen. It
-// marks the request's kind as failed or working, and applies a status outside
-// 2xx. A request that got no answer has no status to apply.
+// onCoordResult handles one finished coordination request of a run, which gen
+// names: any generation of that run. It marks the request's kind as failed or
+// working, and applies a status outside 2xx. A request that got no answer has
+// no status to apply, and a status outside 2xx of a request whose credential has
+// been replaced since changes nothing.
 func (c *Client) onCoordResult(gen int64, r coordclient.Result) {
+	bad := r.Code != 0 && (r.Code < 200 || r.Code > 299)
 	c.mu.Lock()
-	if !c.closed && gen == c.coord.gen {
+	// An untagged result is taken as carrying the credential in use.
+	replaced := bad && r.Tag != 0 && r.Tag != c.coord.gen
+	if !c.closed && gen >= c.coord.since && !replaced {
 		switch r.Op {
 		case "register":
 			c.coord.registerFailed = r.Err != nil
 		case "netmap":
 			c.coord.netmapFailed = r.Err != nil
 		}
-		if r.Code != 0 && (r.Code < 200 || r.Code > 299) {
-			c.coordStatusLocked(gen, r.Op, r.Code, r.RetryAfter)
+		if bad {
+			c.coordStatusLocked(r.Op, r.Code, r.RetryAfter)
 		}
 	}
 	c.settleLocked()
 	c.mu.Unlock()
 }
 
-// onCoordStatus handles a signaling request answered outside 2xx. gen is the
-// coordination generation whose headers the request carried.
+// onCoordStatus handles a signaling request answered outside 2xx. gen is what
+// the request read with its headers: a status from before a new credential or
+// the end of a run changes nothing.
 func (c *Client) onCoordStatus(gen int64, op string, code int, retryAfter time.Duration) {
 	c.mu.Lock()
-	c.coordStatusLocked(gen, op, code, retryAfter)
+	if gen == c.coord.gen {
+		c.coordStatusLocked(op, code, retryAfter)
+	}
 	c.settleLocked()
 	c.mu.Unlock()
 }
 
-// coordStatusLocked applies one status of coordination generation gen. A 401 is
+// coordStatusLocked applies one status of the current run. A 401 is
 // HTTP's own meaning: the credential is no good, so coordination stops and a
 // new one is requested, unless an enrollment back-off holds the request. A
 // status the host listed in StopOn stops coordination and raises ActionRefused.
 // Every other status leaves coordclient's back-off to run.
-func (c *Client) coordStatusLocked(gen int64, op string, code int, retryAfter time.Duration) {
-	if c.closed || gen != c.coord.gen {
+//
+// +checklocks:c.mu
+func (c *Client) coordStatusLocked(op string, code int, retryAfter time.Duration) {
+	if c.closed {
 		return
 	}
 	// A status outside 2xx breaks the search's evidence: coord.ok stays true after
@@ -207,6 +233,8 @@ func (c *Client) coordStatusLocked(gen int64, op string, code int, retryAfter ti
 // engine is not ready within UDPProbeDelay of that moment, a STUN probe that
 // gets no reply writes udp_blocked and keeps the engine off until the fact
 // expires. A probe is never run when the engine became ready.
+//
+// +checklocks:c.mu
 func (c *Client) watchReadyLocked(sess session) {
 	if c.closed {
 		return
