@@ -14,27 +14,57 @@ import (
 	"github.com/quic-go/quic-go/qlogwriter"
 )
 
-// LossProfile selects LossBoth, LossNoLowerBounds, LossThreshold or LossOff.
-// Unknown profiles are refused by Policy.Validate. The values are the strings
-// the peer command's --loss flag takes.
+// LossProfile names how a connection's sender treats packet loss: LossAutomatic,
+// LossBoth, LossNoLowerBounds, LossThreshold or LossOff. An empty profile means
+// LossAutomatic, and Policy.Validate refuses any other string. The values are
+// the strings the peer command's --loss flag takes.
+//
+// Deprecated: leave Policy.Loss unset, which selects LossAutomatic. A later
+// release removes LossProfile.
 type LossProfile string
 
 // The values of LossProfile.
 const (
-	// LossBoth sets BBR's no-lower-bounds switch and its 5 percent loss threshold.
+	// LossAutomatic has BBR learn how much loss the path has, and set from that
+	// how fast it probes and how much loss it tolerates while probing, never less
+	// than 5 percent. It turns BBR's loss-driven lower bounds off. An unset
+	// Policy.Loss selects it.
+	LossAutomatic LossProfile = "automatic"
+	// LossBoth turns BBR's loss-driven lower bounds off and fixes its loss
+	// threshold at 5 percent.
+	//
+	// Deprecated: leave Policy.Loss unset, which selects LossAutomatic. A later
+	// release removes LossBoth.
 	LossBoth LossProfile = "both"
-	// LossNoLowerBounds sets only BBR's no-lower-bounds switch.
+	// LossNoLowerBounds turns BBR's loss-driven lower bounds off and keeps its
+	// 2 percent loss threshold.
+	//
+	// Deprecated: leave Policy.Loss unset, which selects LossAutomatic. A later
+	// release removes LossNoLowerBounds.
 	LossNoLowerBounds LossProfile = "no_lower"
-	// LossThreshold sets only BBR's 5 percent loss threshold.
+	// LossThreshold fixes BBR's loss threshold at 5 percent and keeps its
+	// loss-driven lower bounds.
+	//
+	// Deprecated: leave Policy.Loss unset, which selects LossAutomatic. A later
+	// release removes LossThreshold.
 	LossThreshold LossProfile = "loss_thresh"
-	// LossOff sets neither switch.
+	// LossOff keeps BBR's loss-driven lower bounds and its 2 percent loss
+	// threshold.
+	//
+	// Deprecated: leave Policy.Loss unset, which selects LossAutomatic. A later
+	// release removes LossOff.
 	LossOff LossProfile = "off"
 )
 
 // Policy sets the QUIC behavior of a connection. New refuses an invalid
 // accept Policy, and Dial refuses an invalid dial Policy.
 type Policy struct {
-	Loss                                               LossProfile
+	// Loss selects how the sender treats packet loss. Empty means
+	// LossAutomatic.
+	//
+	// Deprecated: leave Loss unset. A later release removes it.
+	Loss LossProfile
+
 	InitialStreamReceiveWindow, MaxStreamReceiveWindow uint64
 	ACKDecimation                                      bool
 	ScaledStreamGapLimit                               bool
@@ -65,32 +95,33 @@ type Policy struct {
 	QlogDir string
 }
 
-// DefaultDialPolicy returns BBRv3 with both loss switches, ACK decimation,
-// scaled gaps, a receive queue that waits when full, stream credit growing
-// from 4 MiB to 128 MiB, a 3 s keepalive and a 10 s idle timeout.
+// DefaultDialPolicy returns BBRv3 with the automatic loss limit, ACK
+// decimation, scaled gaps, a receive queue that waits when full, stream credit
+// growing from 4 MiB to 128 MiB, a 3 s keepalive and a 10 s idle timeout.
 func DefaultDialPolicy() Policy {
-	return Policy{Loss: LossBoth, InitialStreamReceiveWindow: 4 << 20, MaxStreamReceiveWindow: 128 << 20, ACKDecimation: true, ScaledStreamGapLimit: true, BlockReceiveQueue: true, KeepAlive: 3 * time.Second, IdleTimeout: 10 * time.Second}
+	return Policy{Loss: LossAutomatic, InitialStreamReceiveWindow: 4 << 20, MaxStreamReceiveWindow: 128 << 20, ACKDecimation: true, ScaledStreamGapLimit: true, BlockReceiveQueue: true, KeepAlive: 3 * time.Second, IdleTimeout: 10 * time.Second}
 }
 
-// DefaultAcceptPolicy returns both loss switches and scaled gaps, stream credit
-// growing from 4 MiB to 128 MiB, no ACK decimation, no keepalive and a 10 s
-// idle timeout: the dialer decides whether an idle connection stays open. A
-// peer at MaxConnsPerPeer connections can hold up to MaxConnsPerPeer times
-// 192 MiB of received stream data that handlers have not read, plus up to 256
-// unprocessed packets of 1,452 bytes per connection. This is flow-control
-// credit, not measured memory.
+// DefaultAcceptPolicy returns BBRv3 with the automatic loss limit and scaled
+// gaps, stream credit growing from 4 MiB to 128 MiB, no ACK decimation, no
+// keepalive and a 10 s idle timeout: the dialer decides whether an idle
+// connection stays open. A peer at MaxConnsPerPeer connections can hold up to
+// MaxConnsPerPeer times 192 MiB of received stream data that handlers have not
+// read, plus up to 256 unprocessed packets of 1,452 bytes per connection. This
+// is flow-control credit, not measured memory.
 func DefaultAcceptPolicy() Policy {
-	return Policy{Loss: LossBoth, InitialStreamReceiveWindow: 4 << 20, MaxStreamReceiveWindow: 128 << 20, ScaledStreamGapLimit: true, IdleTimeout: 10 * time.Second}
+	return Policy{Loss: LossAutomatic, InitialStreamReceiveWindow: 4 << 20, MaxStreamReceiveWindow: 128 << 20, ScaledStreamGapLimit: true, IdleTimeout: 10 * time.Second}
 }
 
-// Validate refuses unknown loss profiles, maximum credit outside 4-128 MiB
-// (except zero), initial credit inconsistent with the maximum, a
-// non-positive idle timeout, a negative keepalive and a keepalive that is not
-// shorter than the idle timeout. A zero MaxStreamReceiveWindow retains
-// quic-go's default credit; connection credit is 1.5 times stream credit.
+// Validate refuses a loss profile that is neither empty nor a LossProfile
+// value, maximum credit outside 4-128 MiB (except zero), initial credit
+// inconsistent with the maximum, a non-positive idle timeout, a negative
+// keepalive and a keepalive that is not shorter than the idle timeout. A zero
+// MaxStreamReceiveWindow retains quic-go's default credit; connection credit is
+// 1.5 times stream credit.
 func (p Policy) Validate() error {
 	switch p.Loss {
-	case LossBoth, LossNoLowerBounds, LossThreshold, LossOff:
+	case "", LossAutomatic, LossBoth, LossNoLowerBounds, LossThreshold, LossOff:
 	default:
 		return fmt.Errorf("unknown loss profile %q", p.Loss)
 	}
@@ -133,8 +164,14 @@ func (p Policy) quicConfig(allowBlockReceiveQueue bool) *quic.Config {
 		ScaledStreamGapLimit:   p.ScaledStreamGapLimit,
 		BlockReceiveQueue:      p.BlockReceiveQueue && allowBlockReceiveQueue,
 	}
-	c.BBRNoLowerBounds = p.Loss == LossBoth || p.Loss == LossNoLowerBounds
-	if p.Loss == LossBoth || p.Loss == LossThreshold {
+	switch p.Loss {
+	case "", LossAutomatic:
+		c.BBRNoLowerBounds, c.BBRLossThresholdPercent = true, quic.BBRLossThresholdAutomatic
+	case LossBoth:
+		c.BBRNoLowerBounds, c.BBRLossThresholdPercent = true, 5
+	case LossNoLowerBounds:
+		c.BBRNoLowerBounds = true
+	case LossThreshold:
 		c.BBRLossThresholdPercent = 5
 	}
 	if p.MaxStreamReceiveWindow != 0 {

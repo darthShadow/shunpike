@@ -70,7 +70,7 @@ func main() {
 	flag.StringVar(&o.pinFile, "quic-pin-file", "", "server writes its public pin; client reads the trusted pin")
 	flag.StringVar(&o.media, "media", "", "file served at /media with range support")
 	flag.StringVar(&o.path, "path", "/media", "range request path")
-	flag.StringVar(&o.loss, "loss", "both", "both, no_lower, loss_thresh, or off")
+	flag.StringVar(&o.loss, "loss", string(engine.LossAutomatic), "automatic, or the deprecated both, no_lower, loss_thresh or off")
 	flag.BoolVar(&o.gso, "gso", true, "send paced datagram trains together")
 	flag.BoolVar(&o.gso, "direct-gso", true, "alias for --gso")
 	flag.Uint64Var(&o.window, "window", 128<<20, "maximum client stream receive window in bytes")
@@ -103,9 +103,12 @@ func run(ctx context.Context, o options) error {
 			p.InitialStreamReceiveWindow = 0
 		}
 	}
-	p.Loss = engine.LossProfile(o.loss)
+	p.Loss = engine.LossProfile(o.loss) //nolint:staticcheck // --loss still takes the deprecated profiles until a later release removes them
 	if err := p.Validate(); err != nil {
 		return err
+	}
+	if o.loss != "" && o.loss != string(engine.LossAutomatic) {
+		fmt.Fprintf(os.Stderr, "warning: --loss %s is deprecated and a later release removes it; leave --loss unset\n", o.loss)
 	}
 	var scalar [32]byte
 	if o.private == "" {

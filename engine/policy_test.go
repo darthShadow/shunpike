@@ -13,7 +13,7 @@ import (
 
 func checkCommonPolicy(t *testing.T, c *quic.Config) {
 	t.Helper()
-	if c.CongestionControl != quic.CongestionControlBBRv3 || quic.CongestionControlName(c) != "bbr3" || !c.BBRNoLowerBounds || c.BBRLossThresholdPercent != 5 || !c.PMTUBlackHoleDetection || !c.ScaledStreamGapLimit || c.InitialPacketSize != 1200 || c.HandshakeIdleTimeout != 20*time.Second || c.MaxIdleTimeout != 10*time.Second {
+	if c.CongestionControl != quic.CongestionControlBBRv3 || quic.CongestionControlName(c) != "bbr3" || !c.BBRNoLowerBounds || c.BBRLossThresholdPercent != quic.BBRLossThresholdAutomatic || !c.PMTUBlackHoleDetection || !c.ScaledStreamGapLimit || c.InitialPacketSize != 1200 || c.HandshakeIdleTimeout != 20*time.Second || c.MaxIdleTimeout != 10*time.Second {
 		t.Fatalf("unexpected policy: %+v", c)
 	}
 }
@@ -23,8 +23,8 @@ func TestDialPolicyMatchesMeasuredArm(t *testing.T) {
 	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if p.KeepAlive != 3*time.Second || p.IdleTimeout != 10*time.Second || !p.BlockReceiveQueue || p.Datagrams || p.QlogDir != "" {
-		t.Fatalf("dial policy keepalive/idle/queue/datagrams/qlog: %+v", p)
+	if p.Loss != LossAutomatic || p.KeepAlive != 3*time.Second || p.IdleTimeout != 10*time.Second || !p.BlockReceiveQueue || p.Datagrams || p.QlogDir != "" {
+		t.Fatalf("dial policy loss/keepalive/idle/queue/datagrams/qlog: %+v", p)
 	}
 	c := p.quicConfig(true)
 	checkCommonPolicy(t, c)
@@ -38,8 +38,8 @@ func TestAcceptPolicyDefaults(t *testing.T) {
 	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if p.KeepAlive != 0 || p.IdleTimeout != 10*time.Second || p.BlockReceiveQueue || p.Datagrams || p.QlogDir != "" {
-		t.Fatalf("accept policy keepalive/idle/queue/datagrams/qlog: %+v", p)
+	if p.Loss != LossAutomatic || p.KeepAlive != 0 || p.IdleTimeout != 10*time.Second || p.BlockReceiveQueue || p.Datagrams || p.QlogDir != "" {
+		t.Fatalf("accept policy loss/keepalive/idle/queue/datagrams/qlog: %+v", p)
 	}
 	c := p.quicConfig(false)
 	checkCommonPolicy(t, c)
@@ -53,7 +53,7 @@ func TestLossProfiles(t *testing.T) {
 		loss      LossProfile
 		noLower   bool
 		threshold uint8
-	}{{LossBoth, true, 5}, {LossNoLowerBounds, true, 0}, {LossThreshold, false, 5}, {LossOff, false, 0}} {
+	}{{"", true, quic.BBRLossThresholdAutomatic}, {LossAutomatic, true, quic.BBRLossThresholdAutomatic}, {LossBoth, true, 5}, {LossNoLowerBounds, true, 0}, {LossThreshold, false, 5}, {LossOff, false, 0}} {
 		t.Run(string(row.loss), func(t *testing.T) {
 			p := DefaultAcceptPolicy()
 			p.Loss = row.loss

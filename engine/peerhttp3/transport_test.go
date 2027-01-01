@@ -301,7 +301,7 @@ func TestSetPolicyAppliesAtTheNextDial(t *testing.T) {
 	<-started
 
 	if err := tr.SetPolicy(engine.Policy{}); err == nil {
-		t.Fatal("SetPolicy accepted a policy with no loss profile")
+		t.Fatal("SetPolicy accepted the zero policy")
 	}
 	flipped := engine.DefaultDialPolicy()
 	flipped.ACKDecimation = false
@@ -359,7 +359,7 @@ func TestTransportClosesRequestBodyOnEarlyErrors(t *testing.T) {
 		tr   func() *Transport
 	}{
 		{"not https", "http://peer.invalid/up", func() *Transport { return &Transport{Policy: engine.DefaultDialPolicy(), Resolve: resolved} }},
-		{"invalid policy", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: engine.Policy{Loss: "bogus"}, Resolve: resolved} }},
+		{"invalid policy", "https://peer.invalid/up", func() *Transport { return &Transport{Resolve: resolved} }},
 		{"no resolver", "https://peer.invalid/up", func() *Transport { return &Transport{Policy: engine.DefaultDialPolicy()} }},
 		{"unresolved host", "https://peer.invalid/up", func() *Transport {
 			return &Transport{Policy: engine.DefaultDialPolicy(), Resolve: func(string) (protocol.NodeKey, string, bool) { return protocol.NodeKey{}, "", false }}
