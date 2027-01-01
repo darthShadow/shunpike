@@ -90,7 +90,7 @@ A clean run says nothing about these:
 
 - The other statistics: the round-trip times, the congestion window and the counters are single words or their own sums.
 - A call during a migration. The three are read one after another, so it can report the old path's size beside a zero pair. Nothing promises otherwise.
-- The fall to the smallest size on a black hole (`mtu_blackhole.go:53-68`), which stays on one path.
+- The fall to the smallest size on a black hole (`mtu_blackhole.go:53-68`), which stays on one path; `formal/mtu_recovery` models it.
 - Acknowledgments that cover several packets, packets declared lost and then acknowledged, and path probes, which publish nothing.
 
 ## Witnesses
