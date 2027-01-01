@@ -29,6 +29,8 @@ func validateRegions(rs []protocol.Region) error {
 
 // regionIDLocked reserves 1..len(STUNServers) for STUN. Protocol IDs use
 // sequential IDs above that range, including protocol region zero.
+//
+// +checklocks:e.mu
 func (e *Engine) regionIDLocked(id int) tailcfg.DERPRegionID {
 	if internal, ok := e.regionIDs[id]; ok {
 		return internal

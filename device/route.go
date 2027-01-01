@@ -18,6 +18,9 @@ import (
 )
 
 // route is the Client's record of an open direct route.
+//
+// Its fields carry no lock mark: the checker cannot name Client.mu from a
+// route. The mark on Client.routes checks the map, not a route taken from it.
 type route struct {
 	id     string
 	serial uint64 // names this generation of the route in gateway hooks
@@ -45,6 +48,9 @@ func (rt *route) ref() gateway.RouteRef { return gateway.RouteRef{ID: rt.id, Ser
 
 // stage is one StageRoute that has not been made live. The Client's lock guards
 // every field that StageRoute sets after it registers the stage.
+//
+// Its fields carry no lock mark for the same reason: the mark on Client.stages
+// checks the map, not a stage taken from it.
 type stage struct {
 	ref     gateway.RouteRef
 	warmKey string
@@ -209,9 +215,9 @@ func (c *Client) StageRoute(ctx context.Context, r Route) (*Staged, error) {
 		// wait that began in the mode it is in runs as it always did, and the end it
 		// gets is the one its budget would have given in the new mode, only sooner.
 		ready, ok := c.waitReady(ctx, func() bool {
-			return c.host.Available && !c.suspended && (!s.oneShot || !c.local) && c.refused == "" &&
-				!s.discarded && !c.state.Has(policy.UDPBlocked, c.now()) && (!s.listed || c.reopenListedLocked(r.ID)) &&
-				((!s.oneShot && !s.listed) || ((!c.local || local0) && c.strict == strict0))
+			return c.host.Available && !c.suspended && (!s.oneShot || !c.local) && c.refused == "" && // +checklocksignore: waitWithin and readyWhile call this under c.mu
+				!s.discarded && !c.state.Has(policy.UDPBlocked, c.now()) && (!s.listed || c.reopenListedLocked(r.ID)) && // +checklocksignore: waitWithin and readyWhile call this under c.mu
+				((!s.oneShot && !s.listed) || ((!c.local || local0) && c.strict == strict0)) // +checklocksignore: waitWithin and readyWhile call this under c.mu
 		})
 		if !ok {
 			return nil, refuse()
@@ -282,6 +288,8 @@ func (c *Client) activate(s *stage) error {
 // made, then makes the route live. Under the Client's lock it takes the gateway's
 // lock, in that order, to swap in the staged token; the old route of the same ID
 // loses its token there and its demand when fx runs.
+//
+// +checklocks:c.mu
 func (c *Client) activateLocked(s *stage, fx *effects) error {
 	if s.done || s.discarded {
 		return ErrNotReady
@@ -356,6 +364,8 @@ func (c *Client) discardStage(s *stage) {
 // to fx, which runs after the Client's lock drops: the controller calls back into
 // the Client. A stage whose StageRoute has not yet reached the gateway has none to
 // discard; StageRoute sees the mark and discards its own.
+//
+// +checklocks:c.mu
 func (c *Client) discardStageLocked(s *stage, fx *effects) {
 	if s.discarded || s.done {
 		return
@@ -376,6 +386,8 @@ func (c *Client) discardStageLocked(s *stage, fx *effects) {
 }
 
 // discardStagesLocked ends every stage, whatever its age.
+//
+// +checklocks:c.mu
 func (c *Client) discardStagesLocked(fx *effects) {
 	for _, s := range c.stages {
 		c.discardStageLocked(s, fx)
@@ -383,6 +395,8 @@ func (c *Client) discardStagesLocked(fx *effects) {
 }
 
 // reopenListedLocked reports whether a pending ActionReopen lists route id.
+//
+// +checklocks:c.mu
 func (c *Client) reopenListedLocked(id string) bool {
 	for _, a := range c.actions {
 		if a.Kind == ActionReopen && slices.Contains(a.RouteIDs, id) {
@@ -508,6 +522,8 @@ func (c *Client) SetRouteHeaders(ref RouteRef, h http.Header, resources []http.H
 
 // satisfyOpenLocked removes the fallback and stop actions that the open ref
 // raised.
+//
+// +checklocks:c.mu
 func (c *Client) satisfyOpenLocked(ref RouteRef) {
 	c.dropActionsLocked(func(a Action) bool {
 		return a.RouteID == ref.ID && a.serial == ref.Serial && (a.Kind == ActionFallback || a.Kind == ActionStop)
@@ -551,6 +567,8 @@ func (c *Client) DismissAction(actionID, routeID string) error {
 // satisfyRouteLocked removes the pending actions that name route id: its
 // fallback and stop, and its entry in a reopen request. It also takes
 // the route off the list that a suspension kept for the next reopen request.
+//
+// +checklocks:c.mu
 func (c *Client) satisfyRouteLocked(id string) {
 	c.dropReopenEntryLocked(id)
 	kept := c.actions[:0:0]
@@ -565,6 +583,8 @@ func (c *Client) satisfyRouteLocked(id string) {
 
 // dropReopenEntryLocked takes route id out of the reopen request and off the
 // list that a suspension kept for the next one.
+//
+// +checklocks:c.mu
 func (c *Client) dropReopenEntryLocked(id string) {
 	c.reopen = slices.DeleteFunc(c.reopen, func(r string) bool { return r == id })
 	reopened := c.actions[:0:0]
@@ -594,6 +614,8 @@ func (c *Client) dropReopenEntryLocked(id string) {
 // could satisfy the action. The action carries ref's serial, and only the live
 // route of that serial is marked failed, so a failed stage leaves the live route of
 // the same ID alone.
+//
+// +checklocks:c.mu
 func (c *Client) failLocked(ref gateway.RouteRef, site policy.Site, reason string) {
 	now := c.now()
 	// A path failure belongs to the epoch the route opened on: a failure of a
@@ -656,6 +678,8 @@ func (c *Client) onMisdirected(ref gateway.RouteRef) {
 
 // routeLocked returns the open route that ref names, or nil when that
 // generation of the route has ended.
+//
+// +checklocks:c.mu
 func (c *Client) routeLocked(ref gateway.RouteRef) *route {
 	if rt := c.routes[ref.ID]; rt != nil && rt.serial == ref.Serial {
 		return rt

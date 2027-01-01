@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Checks the fork pins in go.mod, their copy in README.md, and NOTICE.
+# Checks the fork pins in go.mod, their copy in README.md, and NOTICE, and runs the lock
+# checker over the module.
 #
 #   bash scripts/check-ci.sh
 #
@@ -135,3 +136,10 @@ bad=$(fork_imports examples ./...)
 [ -z "$bad" ] || fail "fork imports outside shunpike's own packages:
 $bad"
 printf 'examples import no fork package.\n'
+
+# checklocks reads the "+checklocks" comments on guarded fields and on functions that
+# need a lock held, and fails on an access without the lock. -test=false leaves test
+# files out, as tests set up and inspect guarded fields without the lock.
+# -inferred=false turns off the suggestions for further comments.
+go tool checklocks -test=false -inferred=false ./...
+printf 'checklocks passed.\n'

@@ -17,8 +17,10 @@ const renewalReadTimeout = 2 * time.Second
 
 // refLock serializes one device's store write and its local eviction.
 type refLock struct {
-	held  chan struct{} // holds one token while a caller owns the device
-	users int           // callers waiting or holding; guarded by Coordination.refMu
+	held chan struct{} // holds one token while a caller owns the device
+	// users carries no lock mark: the checker cannot name Coordination.refMu from
+	// a refLock.
+	users int // callers waiting or holding; guarded by Coordination.refMu
 }
 
 // lockRef waits for ref's lock, or for ctx to end, and returns the function that
@@ -157,9 +159,9 @@ func (c *Coordination) held(ref server.DeviceRef, k protocol.NodeKey) (server.Pe
 // evictDisplaced drops what this process holds for a device that a host write
 // under k removed from the store: a cached device or miss, a device or miss from
 // a read in flight, and the device streams. A cached host stays. A Host calls it
-// after each write of its entry, and with nothing to drop it closes no stream and
-// reads no store. The Host's peer sync never installs the Host's own key, so no
-// peers change here.
+// after each write of its entry that the store acknowledges, and with nothing to
+// drop it closes no stream and reads no store. The Host's peer sync never
+// installs the Host's own key, so no peers change here.
 func (c *Coordination) evictDisplaced(k protocol.NodeKey) {
 	if c.dir.InvalidateNonHost(k) && c.region != nil {
 		c.region.Disconnect(k)
@@ -242,10 +244,11 @@ func (c *Coordination) Withdraw(ctx context.Context, ref server.DeviceRef) error
 }
 
 // WithdrawIf removes ref's entry only while it holds k and policy, and evicts
-// k when it removed one. A store error evicts k, then returns the error. When it
-// removes nothing without an error, the reads in flight for ref read again and a
-// cached entry waits for the next refresh, because the key may hold a newer
-// policy. It takes ref's lock and bounds its store call as Enroll does.
+// k when it removed one. A store error evicts k, then returns the error. When
+// nothing is removed and no error occurs, k is not evicted, as it may hold a
+// newer policy: reads returning ref retry within their deadline and a refresh
+// already holding its entry rereads the key. It takes ref's lock and bounds its
+// store call as Enroll does.
 func (c *Coordination) WithdrawIf(ctx context.Context, ref server.DeviceRef, k protocol.NodeKey, policy []byte) (bool, error) {
 	unlock, err := c.lockRef(ctx, ref)
 	if err != nil {

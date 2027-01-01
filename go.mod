@@ -63,4 +63,7 @@ replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shu
 
 replace tailscale.com => github.com/darthShadow/tailscale v1.106.7-shunpike.4
 
-tool github.com/google/go-licenses/v2
+tool (
+	github.com/google/go-licenses/v2
+	gvisor.dev/gvisor/tools/checklocks/cmd/checklocks
+)

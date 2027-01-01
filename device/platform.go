@@ -16,13 +16,16 @@ import (
 // OS's switches, its network and the engine's interface getter are per
 // process, not per client.
 var plat = struct {
-	mu  sync.Mutex
+	mu sync.Mutex
+	// +checklocks:mu
 	cur Platform
 	// seq numbers the SetPlatform calls, so a Client can tell a call that a later
 	// one overtook. costGen rises on every call whose network cost is not
 	// unmetered: an active test is good only while it has not risen.
+	// +checklocks:mu
 	seq, costGen uint64
-	clients      map[*Client]struct{}
+	// +checklocks:mu
+	clients map[*Client]struct{}
 }{
 	// Until the glue pushes a state, the app is in the foreground.
 	cur:     Platform{Foreground: true},
@@ -43,7 +46,8 @@ var netHooks = struct {
 // snapshot is never changed after it is stored. interfaceGetterRegistered says
 // the getter is registered; plat.mu guards it.
 var (
-	interfaceSnapshot         atomic.Pointer[[]netmon.Interface]
+	interfaceSnapshot atomic.Pointer[[]netmon.Interface]
+	// +checklocks:plat.mu
 	interfaceGetterRegistered bool
 )
 
@@ -132,6 +136,8 @@ func equalInterface(a, b Interface) bool {
 // the first snapshot, and later snapshots replace what it returns through an
 // atomic pointer. Android's glue pushes the first one when the process starts,
 // before any engine does.
+//
+// +checklocks:plat.mu
 func installInterfaces(in []Interface) {
 	snap := interfaceList(in)
 	interfaceSnapshot.Store(&snap)

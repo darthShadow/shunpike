@@ -55,74 +55,112 @@ type Client struct {
 	// done closes when the first Close has stopped everything.
 	done chan struct{}
 
-	mu      sync.Mutex
-	closed  bool
-	gen     int64
+	mu sync.Mutex
+	// +checklocks:mu
+	closed bool
+	// +checklocks:mu
+	gen int64
+	// +checklocks:mu
 	changed chan struct{}
-	last    Status
-	priv    [32]byte
-	key     engine.NodePrivate
-	host    Host
+	// +checklocks:mu
+	last Status
+	// +checklocks:mu
+	priv [32]byte
+	// +checklocks:mu
+	key engine.NodePrivate
+	// +checklocks:mu
+	host Host
 	// launched is the host description whose knobs the running or starting
 	// engine has.
+	// +checklocks:mu
 	launched Host
-	strict   bool
-	local    bool
-	cred     credential
-	pending  *credRequest
-	refused  string
-	enroll   enrollBackoff
-	nextReq  int
-	nextAct  int
+	// +checklocks:mu
+	strict bool
+	// +checklocks:mu
+	local bool
+	// +checklocks:mu
+	cred credential
+	// +checklocks:mu
+	pending *credRequest
+	// +checklocks:mu
+	refused string
+	// +checklocks:mu
+	enroll enrollBackoff
+	// +checklocks:mu
+	nextReq int
+	// +checklocks:mu
+	nextAct int
 	// speedWatch and watchMetered are the arguments of SetSpeedWatch. auto is the
 	// automatic check's Tester, nil until a read needs one, and watches its
 	// watchers by route serial.
+	// +checklocks:mu
 	speedWatch, watchMetered bool
-	auto                     *autoTester
-	watches                  map[uint64]*routeWatch
+	// +checklocks:mu
+	auto *autoTester
+	// +checklocks:mu
+	watches map[uint64]*routeWatch
 	// routeSerial numbers the routes the Client opens, so a gateway hook that a
 	// retired route raised late is not taken for the route that replaced it.
 	routeSerial atomic.Uint64
-	actions     []Action
-	state       *policy.State
-	routes      map[string]*route
+	// +checklocks:mu
+	actions []Action
+	// +checklocks:mu
+	state *policy.State
+	// +checklocks:mu
+	routes map[string]*route
 	// stages are the routes that StageRoute made and Activate has not yet made live,
 	// by serial. regular maps the ID of each Regular open to its serial: such an open
 	// serves nothing, so suspension, metering and reopen never see it.
-	stages  map[uint64]*stage
+	// +checklocks:mu
+	stages map[uint64]*stage
+	// +checklocks:mu
 	regular map[string]uint64
 	// suspended is set while the gateway is shut down for the background;
 	// reopen lists the routes it closed.
+	// +checklocks:mu
 	suspended bool
-	reopen    []string
+	// +checklocks:mu
+	reopen []string
 	// suspensions counts the times the Client became suspended, so that a test
 	// tells that one ended it though the app is back.
+	// +checklocks:mu
 	suspensions uint64
 	// playback is the reading PlaybackSpeed answers from, and playbackFloor the
 	// earliest start of a request that may set one; see
 	// invalidatePlaybackLocked.
-	playback      playbackSample
+	// +checklocks:mu
+	playback playbackSample
+	// +checklocks:mu
 	playbackFloor time.Time
 	// backgroundActive is this Client's claim that the app still has work for it
 	// in the background; it keeps the Client visible while the app is away.
+	// +checklocks:mu
 	backgroundActive bool
-	keepWarm         bool // the app asked for the engine to be kept running; see SetKeepWarm
-	coord            coordState
+	// +checklocks:mu
+	keepWarm bool // the app asked for the engine to be kept running; see SetKeepWarm
+	// +checklocks:mu
+	coord coordState
 	// search is the Client's record of its search for a direct path; see
 	// observeSearchLocked.
+	// +checklocks:mu
 	search pathSearch
 	// platSeq is the number of the latest SetPlatform call whose state the Client
 	// took, and costGen the highest cost generation it has seen. active holds the
 	// cancel function of every running active test, by the key nextActive minted;
 	// see startActiveLocked.
+	// +checklocks:mu
 	platSeq, costGen uint64
-	active           map[uint64]activeTest
-	nextActive       uint64
+	// +checklocks:mu
+	active map[uint64]activeTest
+	// +checklocks:mu
+	nextActive uint64
 	// wake is closed and replaced by wakeLocked, to wake a wait on a change that
 	// leaves Status as it was: searchableLocked changing (a Client with
 	// backgroundActive set while the app leaves the foreground), a suspension and
 	// the end of a stage. canSearch is the last searchableLocked value seen.
-	wake      chan struct{}
+	// +checklocks:mu
+	wake chan struct{}
+	// +checklocks:mu
 	canSearch bool
 }
 
@@ -205,7 +243,7 @@ func newClient(cfg Config, o clientOptions) (*Client, error) {
 	if c.probe == nil {
 		c.probe = probeBlocked
 	}
-	c.state = policy.New()
+	c.state = policy.New() // +checklocksignore: c is not shared yet
 	c.gw = gateway.New(gateway.Config{
 		Transport: c.upstream, Logger: c.log, Now: c.now,
 		Hooks: gateway.Hooks{Misdirected: c.onMisdirected, Read: c.onRead, Failed: c.onFailed, Playback: c.onPlayback},
@@ -316,6 +354,8 @@ func (c *Client) NodeKey() []byte {
 }
 
 // pubKeyLocked returns the public key in its nodekey: form.
+//
+// +checklocks:c.mu
 func (c *Client) pubKeyLocked() string { return c.key.Public().String() }
 
 // Status returns the Client's state and its pending actions.
@@ -329,6 +369,8 @@ func (c *Client) Status() Status {
 }
 
 // statusLocked computes Status with a zero Generation.
+//
+// +checklocks:c.mu
 func (c *Client) statusLocked() Status {
 	now := c.now()
 	p := currentPlatform()
@@ -378,12 +420,16 @@ func (c *Client) settleNow() {
 // available, no Local route is active, no credential refusal holds, and
 // coordination was not stopped by a status the host lists in StopOn. Committed
 // demand and credential requests that intents make read it.
+//
+// +checklocks:c.mu
 func (c *Client) eligibleLocked() bool {
 	return c.host.Available && !c.local && c.refused == "" && !c.coord.stopped
 }
 
 // passiveLocked reports whether demand that is only likely may run the engine:
 // the Client is eligible, low power is off and no udp_blocked fact is live.
+//
+// +checklocks:c.mu
 func (c *Client) passiveLocked() bool {
 	return c.eligibleLocked() && !currentPlatform().LowPower && !c.state.Has(policy.UDPBlocked, c.now())
 }
@@ -396,6 +442,8 @@ func (c *Client) passiveLocked() bool {
 // a new credential, as after a switch from Direct only or a 401. A Client in an
 // enrollment back-off with no request out is not searchable: no path can come
 // before the back-off ends.
+//
+// +checklocks:c.mu
 func (c *Client) searchableLocked(now time.Time) bool {
 	if !c.eligibleLocked() || c.strict || !currentPlatform().Foreground {
 		return false
@@ -421,6 +469,8 @@ func (c *Client) searchableLocked(now time.Time) bool {
 // saw it lapse (SetCredential). A search that has had PathSearchBound of
 // evidence writes the memo for the route epoch. A confirmed direct path ends the
 // memo.
+//
+// +checklocks:c.mu
 func (c *Client) observeSearchLocked(now time.Time) {
 	if c.pathDirectLocked() {
 		c.state.ClearMiss()
@@ -453,6 +503,8 @@ func (c *Client) observeSearchLocked(now time.Time) {
 // settleLocked raises the generation and wakes waiters when anything in Status
 // changed since the last call. Every method that changes state calls it before
 // it unlocks.
+//
+// +checklocks:c.mu
 func (c *Client) settleLocked() {
 	c.endStaleWatchesLocked()
 	now := c.now()
@@ -476,6 +528,8 @@ func (c *Client) settleLocked() {
 // wakeLocked wakes every wait that selects on c.wake. A wait reads c.wake in the
 // same critical section as the state it waits on, so a change after that read
 // closes the channel the wait holds.
+//
+// +checklocks:c.mu
 func (c *Client) wakeLocked() {
 	close(c.wake)
 	c.wake = make(chan struct{})
@@ -571,6 +625,8 @@ type activeTest struct {
 //
 // The Client calls cancel under its lock: it must neither block nor take it, as a
 // context.CancelFunc does not.
+//
+// +checklocks:c.mu
 func (c *Client) startActiveLocked(allowMetered bool, cancel func()) (id, costGen uint64, err error) {
 	if c.closed {
 		return 0, 0, ErrClosed
@@ -590,6 +646,8 @@ func (c *Client) startActiveLocked(allowMetered bool, cancel func()) (id, costGe
 // countsLocked reports whether the result of test id counts: the Client has not
 // cancelled it, and, unless it may use paid data, no network cost other than
 // unmetered was set since it started, delivered to this Client yet or not.
+//
+// +checklocks:c.mu
 func (c *Client) countsLocked(id uint64) bool {
 	a, ok := c.active[id]
 	if !ok {
@@ -601,6 +659,8 @@ func (c *Client) countsLocked(id uint64) bool {
 
 // endActiveLocked drops the registration of a finished test and reports whether
 // its result counts.
+//
+// +checklocks:c.mu
 func (c *Client) endActiveLocked(id uint64) bool {
 	counts := c.countsLocked(id)
 	delete(c.active, id)
@@ -609,6 +669,8 @@ func (c *Client) endActiveLocked(id uint64) bool {
 
 // cancelActiveLocked cancels and drops every test that started on a cost
 // generation below gen and may not use paid data.
+//
+// +checklocks:c.mu
 func (c *Client) cancelActiveLocked(gen uint64) {
 	for id, a := range c.active {
 		if !a.allowMetered && a.costGen < gen {
@@ -619,6 +681,8 @@ func (c *Client) cancelActiveLocked(gen uint64) {
 }
 
 // cancelAllActiveLocked cancels and drops every test.
+//
+// +checklocks:c.mu
 func (c *Client) cancelAllActiveLocked() {
 	for id, a := range c.active {
 		delete(c.active, id)
@@ -627,12 +691,16 @@ func (c *Client) cancelAllActiveLocked() {
 }
 
 // nextActionID returns a new action ID.
+//
+// +checklocks:c.mu
 func (c *Client) nextActionID() string {
 	c.nextAct++
 	return "a" + strconv.Itoa(c.nextAct)
 }
 
 // addActionLocked adds a to the pending actions.
+//
+// +checklocks:c.mu
 func (c *Client) addActionLocked(a Action) {
 	a.ID = c.nextActionID()
 	a.Generation = c.gen + 1
@@ -640,6 +708,8 @@ func (c *Client) addActionLocked(a Action) {
 }
 
 // dropActionsLocked removes every pending action that match selects.
+//
+// +checklocks:c.mu
 func (c *Client) dropActionsLocked(match func(Action) bool) {
 	kept := c.actions[:0]
 	for _, a := range c.actions {

@@ -82,6 +82,9 @@ type RegionStats struct {
 }
 
 type regionPair struct{ a, b protocol.NodeKey }
+
+// regionPairBudget is one pair's shared envelope. Its fields carry no lock
+// mark: the checker cannot name Region.mu from them.
 type regionPairBudget struct {
 	budget  protocol.Budget
 	expires time.Time
@@ -100,13 +103,18 @@ type Region struct {
 	deliveryConn   net.Conn
 	deliveryDone   chan struct{}
 	mu             sync.Mutex
-	closed         bool
-	all            map[*regionConn]struct{}
-	connections    map[protocol.NodeKey]*regionConn
-	pairs          map[regionPair]*regionPairBudget
-	stats          RegionStats
-	closeOnce      sync.Once
-	closeErr       error
+	// +checklocks:mu
+	closed bool
+	// +checklocks:mu
+	all map[*regionConn]struct{}
+	// +checklocks:mu
+	connections map[protocol.NodeKey]*regionConn
+	// +checklocks:mu
+	pairs map[regionPair]*regionPairBudget
+	// +checklocks:mu
+	stats     RegionStats
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewRegion validates dependencies and constructs one private, authenticated
@@ -180,21 +188,24 @@ func regionProtocolKey(k key.NodePublic) protocol.NodeKey {
 
 type regionConn struct {
 	net.Conn
-	r       *Region
-	ctx     context.Context
-	cancel  context.CancelFunc
-	p       server.Principal
-	local   bool
+	r      *Region
+	ctx    context.Context
+	cancel context.CancelFunc
+	p      server.Principal
+	local  bool
+	// +checklocks:r.mu
 	source  protocol.NodeKey
 	pending []byte
 	// windowAt and carried follow the connection byte window of this stream: carried
 	// holds the peers whose pairs carried a frame since windowAt. Both are used
 	// under Region.mu and only when LocalConnectionBytesPerPair is set.
+	// +checklocks:r.mu
 	windowAt int64
-	carried  map[protocol.NodeKey]struct{}
-	budget   protocol.Budget
-	limits   protocol.BudgetLimits
-	failure  error
+	// +checklocks:r.mu
+	carried map[protocol.NodeKey]struct{}
+	budget  protocol.Budget
+	limits  protocol.BudgetLimits
+	failure error
 }
 
 // Serve authenticates a device and blocks until transport closure, cancellation
@@ -330,6 +341,8 @@ func (r *Region) pair(ctx context.Context, src, dst protocol.NodeKey) (server.Pe
 
 // pairBudget is called under mu after authorization; it never allocates state
 // for an unknown pair. Both directions and replacement connections share it.
+//
+// +checklocks:r.mu
 func (r *Region) pairBudget(a, b server.PeerEntry, now time.Time) *protocol.Budget {
 	id := regionPair{a.NodeKey, b.NodeKey}
 	if bytes.Compare(id.a[:], id.b[:]) > 0 {
@@ -354,6 +367,8 @@ func (r *Region) pairBudget(a, b server.PeerEntry, now time.Time) *protocol.Budg
 // this stream, and starts a new window when the last one has passed. It is called
 // under Region.mu for every frame of the local stream, so it keeps pace with the
 // window protocol.CheckFrame keeps for the same frames.
+//
+// +checklocks:c.r.mu
 func (c *regionConn) carry(peer protocol.NodeKey, counted bool, nowMillis int64) {
 	if c.carried == nil || nowMillis-c.windowAt >= protocol.ConnectionWindowMillis {
 		c.carried = make(map[protocol.NodeKey]struct{})
@@ -388,7 +403,7 @@ func (c *regionConn) Read(p []byte) (int, error) {
 		if _, err := io.ReadFull(c.Conn, body); err != nil {
 			return 0, err
 		}
-		first := c.source.IsZero()
+		first := c.source.IsZero() // +checklocksignore: only this reading goroutine writes source
 		info := ""
 		var source protocol.NodeKey
 		if first && ft == byte(derp.FrameClientInfo) && len(body) >= minClientInfoBytes {
@@ -407,7 +422,7 @@ func (c *regionConn) Read(p []byte) (int, error) {
 		if ft == byte(derp.FrameSendPacket) && !first {
 			var dst protocol.NodeKey
 			copy(dst[:], body[:frameKeyBytes])
-			a, b, live = c.r.pair(c.ctx, c.source, dst)
+			a, b, live = c.r.pair(c.ctx, c.source, dst) // +checklocksignore: only this reading goroutine writes source
 		}
 		r := c.r
 		r.mu.Lock()
@@ -415,7 +430,7 @@ func (c *regionConn) Read(p []byte) (int, error) {
 		budget := protocol.Budget{Limits: c.limits, Pair: &c.budget, Connection: &c.budget}
 		if c.local && r.o.LocalConnectionBytesPerPair > 0 {
 			c.carry(b.NodeKey, live && ft == byte(derp.FrameSendPacket) && !first, now.UnixMilli())
-			budget.ConnectionLimit = func() int { return r.o.LocalConnectionBytesPerPair * len(c.carried) }
+			budget.ConnectionLimit = func() int { return r.o.LocalConnectionBytesPerPair * len(c.carried) } // +checklocksignore: CheckFrame calls this at once, under r.mu
 		}
 		if live && ft == byte(derp.FrameSendPacket) && !first {
 			budget.Pair = r.pairBudget(a, b, now)

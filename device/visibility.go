@@ -92,6 +92,8 @@ func (c *Client) SetBackgroundActive(active bool) {
 // running speed test and automatic check ends, and the return starts the engine
 // as a committed intent would, so it is already starting when the app opens the
 // listed routes.
+//
+// +checklocks:c.mu
 func (c *Client) visibilityLocked(foreground bool, fx *effects) {
 	visible := foreground || c.backgroundActive
 	switch {

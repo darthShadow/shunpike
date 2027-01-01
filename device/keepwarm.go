@@ -26,6 +26,8 @@ func (c *Client) SetKeepWarm(on bool) {
 // holdAppliesLocked reports whether the keep-warm hold applies now: it is on,
 // the Client is visible, and the passive gate holds (eligible, low power off, no
 // live udp_blocked fact).
+//
+// +checklocks:c.mu
 func (c *Client) holdAppliesLocked() bool {
 	return c.keepWarm && !c.suspended && c.passiveLocked()
 }

@@ -177,7 +177,8 @@ func (c *Client) speedTransport(h Host, allowMetered bool) *http.Transport {
 }
 
 var socketBinder struct {
-	mu   sync.RWMutex
+	mu sync.RWMutex
+	// +checklocks:mu
 	bind func(fd int) error
 }
 
@@ -289,6 +290,8 @@ func (c *Client) SetSpeedWatch(enabled, allowMetered bool) {
 // reportSpeedLocked gives what route rt read, and the time it waited for it, to
 // the route's watcher, and makes the watcher first when the route has none that
 // counts.
+//
+// +checklocks:c.mu
 func (c *Client) reportSpeedLocked(rt *route, bytes int64, waited time.Duration) {
 	if !c.speedWatch || rt.need < policy.MinCheckKbps {
 		return
@@ -314,6 +317,8 @@ func (c *Client) reportSpeedLocked(rt *route, bytes int64, waited time.Duration)
 // autoTesterLocked returns the automatic check's Tester, or nil when the host or
 // the engine cannot carry one. A new engine drops the old Tester and its
 // watchers.
+//
+// +checklocks:c.mu
 func (c *Client) autoTesterLocked() *speedtest.Tester {
 	sess, ok := c.warm.Session()
 	if !ok || !c.host.Available || c.host.SpeedTestURL == "" {
@@ -338,6 +343,8 @@ func (c *Client) autoTesterLocked() *speedtest.Tester {
 // watchLocked makes and registers the watcher of route rt, or returns nil when
 // the network cost or a suspended Client refuses it, or the route's need is out
 // of the test's range.
+//
+// +checklocks:c.mu
 func (c *Client) watchLocked(t *speedtest.Tester, rt *route) *routeWatch {
 	// Every read of an unwatched route comes here, so the refusal that lasts a
 	// whole metered network is met before anything is made.
@@ -402,6 +409,8 @@ func (c *Client) onSpeedResult(sw *routeWatch, res speedtest.WatchResult) {
 
 // endWatchLocked ends the watcher of the route of serial and its running check,
 // if the route has one.
+//
+// +checklocks:c.mu
 func (c *Client) endWatchLocked(serial uint64) {
 	sw, ok := c.watches[serial]
 	if !ok {
@@ -414,6 +423,8 @@ func (c *Client) endWatchLocked(serial uint64) {
 
 // dropAutoLocked ends every watcher and drops their Tester. A later read makes
 // new ones.
+//
+// +checklocks:c.mu
 func (c *Client) dropAutoLocked() {
 	for serial := range c.watches {
 		c.endWatchLocked(serial)
@@ -423,6 +434,8 @@ func (c *Client) dropAutoLocked() {
 
 // endStaleWatchesLocked ends the watcher of every route that closed or whose
 // route epoch has passed.
+//
+// +checklocks:c.mu
 func (c *Client) endStaleWatchesLocked() {
 	for serial, sw := range c.watches {
 		if c.routeLocked(sw.ref) == nil || sw.epoch != c.state.Epoch() {
@@ -484,6 +497,8 @@ func (c *Client) onPlayback(ref gateway.RouteRef, bps int64, reqStart, at time.T
 
 // directLinkLocked returns the running engine's link to the host, and whether it
 // is a direct path.
+//
+// +checklocks:c.mu
 func (c *Client) directLinkLocked() (engine.Link, bool) {
 	sess, ok := c.warm.Session()
 	if !ok || sess.Engine() == nil {
@@ -495,6 +510,8 @@ func (c *Client) directLinkLocked() (engine.Link, bool) {
 
 // invalidatePlaybackLocked drops the playback reading, and refuses one from a
 // request that has begun by now: what it reads is partly of what just ended.
+//
+// +checklocks:c.mu
 func (c *Client) invalidatePlaybackLocked() {
 	c.playback, c.playbackFloor = playbackSample{}, c.now()
 }

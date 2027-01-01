@@ -12,6 +12,8 @@ import (
 
 // pathDirectLocked reports whether the engine runs and the host's path is
 // confirmed direct.
+//
+// +checklocks:c.mu
 func (c *Client) pathDirectLocked() bool {
 	_, direct := c.pathStatusLocked()
 	return direct
@@ -20,6 +22,8 @@ func (c *Client) pathDirectLocked() bool {
 // pathStatusLocked returns the host's path as the engine reports it, and whether
 // the engine runs and that path is confirmed direct. The status is zero when no
 // engine runs or the host is unavailable.
+//
+// +checklocks:c.mu
 func (c *Client) pathStatusLocked() (engine.PathStatus, bool) {
 	sess, ok := c.warm.Session()
 	if !ok || !c.host.Available {
@@ -30,6 +34,8 @@ func (c *Client) pathStatusLocked() (engine.PathStatus, bool) {
 }
 
 // inputsLocked gathers what the advice rules read from the Client's state.
+//
+// +checklocks:c.mu
 func (c *Client) inputsLocked(now time.Time) policy.Inputs {
 	return policy.Inputs{
 		HostAvailable: c.host.Available,
@@ -42,6 +48,8 @@ func (c *Client) inputsLocked(now time.Time) policy.Inputs {
 }
 
 // decideLocked applies the advice rules to the Client's current state.
+//
+// +checklocks:c.mu
 func (c *Client) decideLocked() policy.Decision {
 	now := c.now()
 	return c.state.Decide(c.inputsLocked(now), now)
@@ -85,6 +93,8 @@ func (c *Client) Advise(ctx context.Context) Advice {
 
 // adviceLocked turns a decision into the app's answer: a strict client that is
 // not Direct and has no Local route is told to stop.
+//
+// +checklocks:c.mu
 func (c *Client) adviceLocked(d policy.Decision) Advice {
 	return Advice{Direct: d.Direct, RequireHTTP11: d.RequireHTTP11, Reason: d.Reason, Stop: c.strict && !d.Direct && !c.local}
 }
@@ -96,7 +106,7 @@ func (c *Client) adviceLocked(d policy.Decision) Advice {
 // Client is suspended, when a udp_blocked fact is live and when it closes.
 func (c *Client) waitStrictStart(parent context.Context) {
 	c.waitPath(parent, policy.StrictStartBudget, true, func() bool {
-		return c.decideLocked().Wait && !c.suspended && !c.state.Has(policy.UDPBlocked, c.now())
+		return c.decideLocked().Wait && !c.suspended && !c.state.Has(policy.UDPBlocked, c.now()) // +checklocksignore: waitWithin and readyWhile call this under c.mu
 	})
 }
 

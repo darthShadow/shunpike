@@ -102,19 +102,26 @@ type packetConn struct {
 	// mu is a leaf lock. Nothing holding it calls magicsock, takes Engine.mu, or
 	// takes subscribing, except relayedDataAllowed, which the host keeps free of
 	// engine calls.
-	mu               sync.Mutex
-	peers            map[key.NodePublic]conn.Endpoint
-	reverse          map[conn.Endpoint]net.Addr
-	relayed          map[key.NodePublic]peerRelayed
-	counts           Counters
+	mu sync.Mutex
+	// +checklocks:mu
+	peers map[key.NodePublic]conn.Endpoint
+	// +checklocks:mu
+	reverse map[conn.Endpoint]net.Addr
+	// +checklocks:mu
+	relayed map[key.NodePublic]peerRelayed
+	// +checklocks:mu
+	counts Counters
+	// +checklocks:mu
 	receiveDatagrams uint64
-	gso              bool
+	// +checklocks:mu
+	gso bool
 
-	readErrors    chan error
-	closed        chan struct{}
-	isClosed      atomic.Bool
-	once          sync.Once
-	workers       sync.WaitGroup
+	readErrors chan error
+	closed     chan struct{}
+	isClosed   atomic.Bool
+	once       sync.Once
+	workers    sync.WaitGroup
+	// +checklocks:mu
 	writeDeadline time.Time
 	pool          sync.Pool
 

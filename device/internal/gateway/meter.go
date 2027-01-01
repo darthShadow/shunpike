@@ -24,11 +24,16 @@ type Totals struct {
 // while at least one request of the route waits on upstream, so requests that
 // overlap count once, and the time between requests counts not at all.
 type routeMeter struct {
-	mu      sync.Mutex
-	total   Totals        // every byte, and the read time up to the last of them
-	emitted Totals        // total as of the last report
-	waiting int           // requests inside an upstream body read
-	mark    time.Time     // the last instant read time was accrued up to
+	mu sync.Mutex
+	// +checklocks:mu
+	total Totals // every byte, and the read time up to the last of them
+	// +checklocks:mu
+	emitted Totals // total as of the last report
+	// +checklocks:mu
+	waiting int // requests inside an upstream body read
+	// +checklocks:mu
+	mark time.Time // the last instant read time was accrued up to
+	// +checklocks:mu
 	pending time.Duration // read time accrued since the last byte
 }
 
@@ -66,6 +71,8 @@ func (r *routeMeter) end(now time.Time, n int64, eof bool) (Totals, bool) {
 // accrue adds the time since the last mark to the pending read time when a
 // read is open. A now that is behind the mark, because its caller read the
 // clock before another request took the lock, adds nothing.
+//
+// +checklocks:r.mu
 func (r *routeMeter) accrue(now time.Time) {
 	if !now.After(r.mark) {
 		return

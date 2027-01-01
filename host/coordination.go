@@ -96,14 +96,18 @@ type Coordination struct {
 	// Region.Disconnect. No store call runs under it. It is a channel rather than
 	// a sync.Mutex so that a goroutine waiting for it is durably blocked, which
 	// testing/synctest can observe.
+	// mutation carries no lock mark: the checker follows only mutexes.
 	mutation chan struct{}
 
 	refMu sync.Mutex
-	refs  map[server.DeviceRef]*refLock
+	// +checklocks:refMu
+	refs map[server.DeviceRef]*refLock
 
-	mu     sync.Mutex // guards closed and host
+	mu sync.Mutex // guards closed and host
+	// +checklocks:mu
 	closed bool
-	host   *attachment
+	// +checklocks:mu
+	host *attachment
 
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -266,6 +270,8 @@ type attachment struct {
 	// Directory.Changed.
 	changed chan struct{}
 	// stopping is set by beginStop, under Coordination.mu.
+	// It carries no lock mark: the checker cannot name Coordination.mu from an
+	// attachment.
 	stopping bool
 	// life ends when the Host closes the signaling streams of a stop, and at
 	// detach. A /signal request carries it: a request still admitting when life

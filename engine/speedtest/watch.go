@@ -281,6 +281,8 @@ func (w *Watcher) deliver(res WatchResult) {
 
 // call gives res to onResult. The caller holds t.mu, which call lets go of
 // while onResult runs.
+//
+// +checklocks:w.t.mu
 func (w *Watcher) call(res WatchResult) {
 	w.calling = goroutineID()
 	w.t.mu.Unlock()

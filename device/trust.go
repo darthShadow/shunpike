@@ -8,7 +8,8 @@ import (
 )
 
 var trust struct {
-	mu     sync.RWMutex
+	mu sync.RWMutex
+	// +checklocks:mu
 	verify func(host string, chainDER []byte) error
 }
 

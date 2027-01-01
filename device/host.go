@@ -210,6 +210,8 @@ func (c *Client) setHost(h Host, refresh bool) error {
 // applyKnobsLocked gives the running engine's transport the current host's
 // knobs when they differ from the ones it has. SetPolicy runs under c.mu, so the
 // latest host's knobs are the ones that stay.
+//
+// +checklocks:c.mu
 func (c *Client) applyKnobsLocked() {
 	sess, ok := c.warm.Session()
 	if !ok || !c.host.Available || sameKnobs(c.launched, c.host) {
