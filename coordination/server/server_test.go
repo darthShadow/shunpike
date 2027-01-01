@@ -47,10 +47,13 @@ func enroll(t *testing.T, s *Server, account string, n byte, expiry time.Time) P
 	requireNoError(t, err)
 	return p
 }
+
+// hostOwner is the owner under which these tests claim label.
+func hostOwner(label string) HostOwner { return HostOwner("owner of " + label) }
 func addHost(t *testing.T, st Store, n byte, expiry, now time.Time) HostEntry {
 	t.Helper()
 	h := HostEntry{Label: fmt.Sprintf("host-%d", n), NodeKey: node(n), DiscoKey: disco(n), Endpoints: []netip.AddrPort{endpoint(n)}, PresenceExpires: expiry}
-	requireNoError(t, st.PutHost(context.Background(), h, now))
+	requireNoError(t, st.ClaimHost(context.Background(), h, "", hostOwner(h.Label), now))
 	return h
 }
 func snapshot(t *testing.T, s *Server, p Principal) protocol.Netmap {
@@ -208,7 +211,7 @@ func TestNetmapLongPoll(t *testing.T) {
 		held = holdNetmap(s, t.Context(), p, m.Version)
 		assertHeld(t, held)
 		h.Endpoints = []netip.AddrPort{endpoint(99)}
-		requireNoError(t, s.PutHost(t.Context(), h))
+		requireNoError(t, s.PutHost(t.Context(), h, hostOwner(h.Label)))
 		got = awaitNetmap(t, held)
 		if got.Version == m.Version {
 			t.Fatal("host change did not change version")
@@ -221,7 +224,7 @@ func TestNetmapLongPoll(t *testing.T) {
 		held = holdNetmap(s, t.Context(), p, got.Version)
 		assertHeld(t, held)
 		h.Endpoints = []netip.AddrPort{endpoint(98)}
-		requireNoError(t, st.PutHost(t.Context(), h, time.Now()))
+		requireNoError(t, st.PutHost(t.Context(), h, hostOwner(h.Label), time.Now()))
 		advance(5 * time.Second)
 		got = awaitNetmap(t, held)
 		if got.Hosts[0].Endpoints[0] != endpoint(98) {
@@ -241,7 +244,7 @@ func TestPutHostWakesOnlyOnChange(t *testing.T) {
 		m := snapshot(t, s, p)
 		held := holdNetmap(s, t.Context(), p, m.Version)
 		assertHeld(t, held)
-		requireNoError(t, s.PutHost(t.Context(), h))
+		requireNoError(t, s.ClaimHost(t.Context(), h, "", hostOwner(h.Label)))
 		if got := awaitNetmap(t, held); len(got.Hosts) != 1 {
 			t.Fatalf("new host did not wake with the host: %+v", got)
 		}
@@ -249,7 +252,7 @@ func TestPutHostWakesOnlyOnChange(t *testing.T) {
 		held = holdNetmap(s, t.Context(), p, m.Version)
 		assertHeld(t, held)
 		for range 2 {
-			requireNoError(t, s.PutHost(t.Context(), h))
+			requireNoError(t, s.PutHost(t.Context(), h, hostOwner(h.Label)))
 			assertHeld(t, held)
 			advance(10 * time.Second)
 		}
@@ -268,7 +271,7 @@ func TestPutHostWakesOnlyOnChange(t *testing.T) {
 			held = holdNetmap(s, t.Context(), p, m.Version)
 			assertHeld(t, held)
 			change(&h)
-			requireNoError(t, s.PutHost(t.Context(), h))
+			requireNoError(t, s.PutHost(t.Context(), h, hostOwner(h.Label)))
 			if got := awaitNetmap(t, held); got.Version == m.Version {
 				t.Fatalf("%s change did not change the view", name)
 			}
@@ -316,7 +319,7 @@ func TestSetConfirmation(t *testing.T) {
 			requireNoError(t, s.Register(t.Context(), p, registration(1)))
 			h := addHost(t, st, 100, time.Now().Add(time.Hour), time.Now())
 			c := protocol.Confirmation{Peer: p.NodeKey, DiscoKey: disco(1), Endpoint: tc.endpoint}
-			if err := s.SetConfirmation(t.Context(), h.Label, c); !errors.Is(err, protocol.ErrInvalid) {
+			if err := s.SetConfirmation(t.Context(), h.Label, hostOwner(h.Label), c); !errors.Is(err, protocol.ErrInvalid) {
 				t.Errorf("SetConfirmation error = %v, want protocol.ErrInvalid", err)
 			}
 			requireNoError(t, snapshot(t, s, p).Validate())
@@ -338,13 +341,13 @@ func TestConfirmationWakesHeldNetmap(t *testing.T) {
 	<-st.read
 	c := protocol.Confirmation{Peer: p.NodeKey, DiscoKey: disco(1), Endpoint: endpoint(1)}
 	start := time.Now()
-	requireNoError(t, s.SetConfirmation(t.Context(), h.Label, c))
+	requireNoError(t, s.SetConfirmation(t.Context(), h.Label, hostOwner(h.Label), c))
 	got := awaitNetmap(t, held)
 	if time.Since(start) >= time.Second || len(got.Hosts) != 1 || got.Hosts[0].Confirmation == nil || *got.Hosts[0].Confirmation != c {
 		t.Fatalf("confirmation wake: %+v", got)
 	}
 	c.DiscoKey = disco(2)
-	requireNoError(t, s.SetConfirmation(t.Context(), h.Label, c))
+	requireNoError(t, s.SetConfirmation(t.Context(), h.Label, hostOwner(h.Label), c))
 	got = snapshot(t, s, p)
 	if got.Hosts[0].Confirmation != nil {
 		t.Fatal("old disco key confirmation visible")
@@ -358,7 +361,7 @@ func TestConfirmationRenewalNoWake(t *testing.T) {
 		requireNoError(t, s.Register(t.Context(), p, registration(1)))
 		h := addHost(t, st, 100, time.Now().Add(time.Hour), time.Now())
 		c := protocol.Confirmation{Peer: p.NodeKey, DiscoKey: disco(1), Endpoint: endpoint(1)}
-		requireNoError(t, s.SetConfirmation(t.Context(), h.Label, c))
+		requireNoError(t, s.SetConfirmation(t.Context(), h.Label, hostOwner(h.Label), c))
 		version := snapshot(t, s, p).Version
 		for range 12 {
 			held := holdNetmap(s, t.Context(), p, version)
@@ -368,7 +371,7 @@ func TestConfirmationRenewalNoWake(t *testing.T) {
 			awaitNetmap(t, held)
 			held = holdNetmap(s, t.Context(), p, version)
 			assertHeld(t, held)
-			requireNoError(t, s.SetConfirmation(t.Context(), h.Label, c))
+			requireNoError(t, s.SetConfirmation(t.Context(), h.Label, hostOwner(h.Label), c))
 			assertHeld(t, held)
 			advance(25 * time.Second)
 			got := awaitNetmap(t, held)
@@ -387,12 +390,12 @@ func TestConfirmationRenewalNoWake(t *testing.T) {
 		if snapshot(t, s, p).Hosts[0].Confirmation != nil {
 			t.Fatal("confirmation remained at expiry")
 		}
-		requireNoError(t, s.SetConfirmation(t.Context(), h.Label, c))
+		requireNoError(t, s.SetConfirmation(t.Context(), h.Label, hostOwner(h.Label), c))
 		m := snapshot(t, s, p)
 		held := holdNetmap(s, t.Context(), p, m.Version)
 		assertHeld(t, held)
 		c.Endpoint = endpoint(2)
-		requireNoError(t, s.SetConfirmation(t.Context(), h.Label, c))
+		requireNoError(t, s.SetConfirmation(t.Context(), h.Label, hostOwner(h.Label), c))
 		got := awaitNetmap(t, held)
 		if got.Hosts[0].Confirmation == nil || got.Hosts[0].Confirmation.Endpoint != c.Endpoint {
 			t.Fatal("endpoint change did not wake with new identity")
@@ -641,7 +644,7 @@ func TestNetmapDecodesAfterTwoLabelsClaimOneKey(t *testing.T) {
 	p := enroll(t, s, "a", 1, time.Now().Add(time.Hour))
 	requireNoError(t, s.Register(t.Context(), p, registration(1)))
 	for _, label := range []string{"old", "new"} {
-		requireNoError(t, s.PutHost(t.Context(), HostEntry{Label: label, NodeKey: node(100), DiscoKey: disco(100), Endpoints: []netip.AddrPort{endpoint(100)}}))
+		requireNoError(t, s.ClaimHost(t.Context(), HostEntry{Label: label, NodeKey: node(100), DiscoKey: disco(100), Endpoints: []netip.AddrPort{endpoint(100)}}, "", hostOwner(label)))
 	}
 	body, err := json.Marshal(snapshot(t, s, p))
 	requireNoError(t, err)
@@ -649,5 +652,32 @@ func TestNetmapDecodesAfterTwoLabelsClaimOneKey(t *testing.T) {
 	requireNoError(t, err)
 	if len(m.Hosts) != 1 || m.Hosts[0].Label != "new" {
 		t.Fatalf("hosts=%+v, want only the last label", m.Hosts)
+	}
+}
+
+// The store suite cannot see the memory store's records.
+func TestMemoryStoreForgetsIdleOwners(t *testing.T) {
+	st := NewMemoryStore()
+	m := st.(*memoryStore)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := directoryDevice(t, st, 1, now.Add(4*HostOwnerRetention), now)
+	c := protocol.Confirmation{Peer: d.NodeKey, DiscoKey: disco(1), Endpoint: endpoint(1)}
+	lapsed := addHost(t, st, 100, now.Add(time.Minute), now)
+	deleted := addHost(t, st, 101, now.Add(time.Minute), now)
+	live := addHost(t, st, 102, now.Add(2*HostOwnerRetention), now)
+	for _, h := range []HostEntry{lapsed, deleted, live} {
+		requireNoError(t, st.PutConfirmation(t.Context(), h.Label, hostOwner(h.Label), d.Ref, &c, h.PresenceExpires, now))
+	}
+	requireNoError(t, st.DeleteHost(t.Context(), deleted.Label, hostOwner(deleted.Label)))
+	// A read that names no label forgets the idle ones and keeps the live one.
+	_, err := st.Hosts(t.Context(), now.Add(time.Minute+HostOwnerRetention))
+	requireNoError(t, err)
+	if _, ok := m.owners[live.Label]; !ok || len(m.owners) != 1 || len(m.hosts) != 1 || len(m.confirmations[d.Ref]) != 1 {
+		t.Fatalf("idle owners remain or the live one went: %d owners, %d hosts, %d confirmations", len(m.owners), len(m.hosts), len(m.confirmations[d.Ref]))
+	}
+	_, err = st.Hosts(t.Context(), now.Add(3*HostOwnerRetention))
+	requireNoError(t, err)
+	if len(m.owners) != 0 || len(m.hosts) != 0 || len(m.confirmations) != 0 {
+		t.Fatalf("idle owners remain: %d owners, %d hosts, %d devices with confirmations", len(m.owners), len(m.hosts), len(m.confirmations))
 	}
 }

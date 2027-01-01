@@ -45,6 +45,8 @@ type Options struct {
 	ReconcileInterval    time.Duration
 }
 
+// netmapWaiters is what Server.waiters holds for one device. Its fields carry
+// no lock mark: the checker cannot name Server.mu from them.
 type netmapWaiters struct {
 	changed chan struct{}
 	readers int
@@ -53,8 +55,9 @@ type netmapWaiters struct {
 // Server coordinates enrolled devices and live hosts over a shared Store.
 // Run observes external host writes; Wake and WakeAll support external notices.
 type Server struct {
-	o              Options
-	mu             sync.Mutex
+	o  Options
+	mu sync.Mutex
+	// +checklocks:mu
 	waiters        map[DeviceRef]*netmapWaiters
 	confirmationMu sync.Mutex
 }
@@ -299,16 +302,69 @@ func (s *Server) Netmap(ctx context.Context, p Principal, sinceVersion string) (
 	return s.view(ctx, p)
 }
 
-// PutHost validates and renews a host's presence for PresenceTTL. It wakes all held
-// netmaps only when the stored host is new or its node key, disco key, endpoints
-// or origin differ, or another label holds its node key; an unchanged entry renews
-// presence without a wake. The caller publishes the host again on change and
-// refresh.
+// HostOwner returns the owner of label, or "" when the store holds none
+// ([Store.HostOwner]).
+func (s *Server) HostOwner(ctx context.Context, label string) (HostOwner, error) {
+	owner, err := s.o.Store.HostOwner(ctx, label, s.o.Clock())
+	if err != nil {
+		return "", fmt.Errorf("read host owner: %w", err)
+	}
+	return owner, nil
+}
+
+// ClaimHost validates h, claims h.Label for owner in place of prev and lists h
+// for PresenceTTL ([Store.ClaimHost]), then wakes all held netmaps. Read prev
+// with [Server.HostOwner] and mint owner with [NewHostOwner]; repeating a claim
+// with the same owner changes nothing. An owner that is empty, or a prev that no
+// longer holds the label, returns an error wrapping ErrStaleHost.
 //
-// A live host key has one label: the write removes another label's entry for
-// h.NodeKey ([Store]). A warning is logged when the read before the write shows
-// that label. A replaced host that still runs takes the key back at its next
-// write.
+// A caller that reads the hosts to decide whether to claim reads prev first. A
+// host that claims between the two reads then makes this claim fail, and keeps
+// its label.
+//
+// The claim takes h.NodeKey from another label and from an enrolled device, as
+// [Server.PutHost] does.
+func (s *Server) ClaimHost(ctx context.Context, h HostEntry, prev, owner HostOwner) error {
+	if err := s.validateHost(h); err != nil {
+		return err
+	}
+	if owner == "" {
+		return fmt.Errorf("claim host: %w", ErrStaleHost)
+	}
+	now := s.o.Clock()
+	// The read is for the warning alone, so a claim goes on without it.
+	if hosts, err := s.o.Store.Hosts(ctx, now); err == nil {
+		s.warnKeyElsewhere(ctx, h, hosts)
+	}
+	h.PresenceExpires = now.Add(s.o.PresenceTTL)
+	if err := s.o.Store.ClaimHost(ctx, h, prev, owner, now); err != nil {
+		return fmt.Errorf("claim host: %w", err)
+	}
+	// A claim also drops the earlier owner's confirmations, which the entry does
+	// not show.
+	s.WakeAll()
+	return nil
+}
+
+// PutHost validates and renews a host's presence for PresenceTTL while owner
+// holds h.Label ([Store.PutHost]). The caller claims the label once with
+// [Server.ClaimHost], then publishes the host again on change and refresh.
+//
+// An empty owner returns an error wrapping ErrStaleHost before store access, and
+// the store returns one for an owner that another claim or a release has
+// replaced. With no record of the label, as after HostOwnerRetention or a loss
+// of its records, the store returns an error wrapping ErrHostUnclaimed.
+//
+// It wakes all held netmaps only when the stored host is new or its node key,
+// disco key, endpoints or origin differ, or another label holds its node key; an
+// unchanged entry renews presence without a wake. That is judged on the hosts as
+// read before the write.
+//
+// A host key has one label: the write removes another label's entry for
+// h.NodeKey, live or lapsed ([Store]). A live host loses its label's owner with
+// its entry, so its next write is refused as above; a lapsed one keeps it. A
+// warning is logged when the read before the write lists the key under another
+// label, whether or not the store then accepts the write.
 //
 // The write removes a device enrolled under h.NodeKey ([Store]). Register and
 // Netmap then return ErrUnauthorized for it, and it cannot enroll the key again
@@ -316,29 +372,20 @@ func (s *Server) Netmap(ctx context.Context, p Principal, sinceVersion string) (
 // applies the write to both: [Directory.InvalidateNonHost], then a disconnect of
 // the key's region connections. A Directory refresh drops the cached device
 // later, but closes no stream.
-func (s *Server) PutHost(ctx context.Context, h HostEntry) error {
-	home := 0
-	if len(s.o.Regions) > 0 {
-		home = s.o.Regions[0].ID
-	}
-	m := protocol.Netmap{LeaseSeconds: int(s.o.LeaseDuration / time.Second), RefreshSeconds: int(s.o.RefreshInterval / time.Second), Regions: s.o.Regions, Hosts: []protocol.Host{{Label: h.Label, NodeKey: h.NodeKey, DiscoKey: h.DiscoKey, Endpoints: h.Endpoints, HomeRegion: home, Origin: h.Origin}}}
-	if err := m.Validate(); err != nil {
+func (s *Server) PutHost(ctx context.Context, h HostEntry, owner HostOwner) error {
+	if err := s.validateHost(h); err != nil {
 		return err
 	}
-	now := s.o.Clock()
-	hosts, err := s.o.Store.Hosts(ctx, now)
-	if err != nil {
-		return fmt.Errorf("read hosts: %w", err)
+	if owner == "" {
+		return fmt.Errorf("put host: %w", ErrStaleHost)
 	}
-	unchanged := slices.ContainsFunc(hosts, func(old HostEntry) bool {
-		return old.Label == h.Label && old.NodeKey == h.NodeKey && old.DiscoKey == h.DiscoKey && old.Origin == h.Origin && slices.Equal(old.Endpoints, h.Endpoints)
-	})
-	if i := slices.IndexFunc(hosts, func(old HostEntry) bool { return old.Label != h.Label && old.NodeKey == h.NodeKey }); i >= 0 {
-		s.o.Logger.WarnContext(ctx, "host key moves to another label", slog.String("label", h.Label), slog.String("replaced", hosts[i].Label))
-		unchanged = false
+	now := s.o.Clock()
+	unchanged, err := s.hostUnchanged(ctx, h, now)
+	if err != nil {
+		return err
 	}
 	h.PresenceExpires = now.Add(s.o.PresenceTTL)
-	if err := s.o.Store.PutHost(ctx, h, now); err != nil {
+	if err := s.o.Store.PutHost(ctx, h, owner, now); err != nil {
 		return fmt.Errorf("put host: %w", err)
 	}
 	if !unchanged {
@@ -347,21 +394,68 @@ func (s *Server) PutHost(ctx context.Context, h HostEntry) error {
 	return nil
 }
 
-// DeleteHost removes a host and wakes all held netmaps after storage succeeds.
-func (s *Server) DeleteHost(ctx context.Context, label string) error {
-	if err := s.o.Store.DeleteHost(ctx, label); err != nil {
+// validateHost checks h as a netmap will carry it.
+func (s *Server) validateHost(h HostEntry) error {
+	home := 0
+	if len(s.o.Regions) > 0 {
+		home = s.o.Regions[0].ID
+	}
+	m := protocol.Netmap{LeaseSeconds: int(s.o.LeaseDuration / time.Second), RefreshSeconds: int(s.o.RefreshInterval / time.Second), Regions: s.o.Regions, Hosts: []protocol.Host{{Label: h.Label, NodeKey: h.NodeKey, DiscoKey: h.DiscoKey, Endpoints: h.Endpoints, HomeRegion: home, Origin: h.Origin}}}
+	return m.Validate()
+}
+
+// hostUnchanged reports whether writing h at now leaves the host view as it is.
+// A key listed under another label changes the view, and is logged.
+func (s *Server) hostUnchanged(ctx context.Context, h HostEntry, now time.Time) (bool, error) {
+	hosts, err := s.o.Store.Hosts(ctx, now)
+	if err != nil {
+		return false, fmt.Errorf("read hosts: %w", err)
+	}
+	if s.warnKeyElsewhere(ctx, h, hosts) {
+		return false, nil
+	}
+	return slices.ContainsFunc(hosts, func(old HostEntry) bool {
+		return old.Label == h.Label && old.NodeKey == h.NodeKey && old.DiscoKey == h.DiscoKey && old.Origin == h.Origin && slices.Equal(old.Endpoints, h.Endpoints)
+	}), nil
+}
+
+// warnKeyElsewhere reports whether hosts list h.NodeKey under a label other than
+// h.Label, and logs a warning when they do.
+func (s *Server) warnKeyElsewhere(ctx context.Context, h HostEntry, hosts []HostEntry) bool {
+	i := slices.IndexFunc(hosts, func(old HostEntry) bool { return old.Label != h.Label && old.NodeKey == h.NodeKey })
+	if i < 0 {
+		return false
+	}
+	s.o.Logger.WarnContext(ctx, "host key is listed under another label", slog.String("label", h.Label), slog.String("other", hosts[i].Label))
+	return true
+}
+
+// DeleteHost removes owner's host and releases its label ([Store.DeleteHost]),
+// then wakes all held netmaps. An owner that is empty or no longer holds the
+// label returns an error wrapping ErrStaleHost and removes nothing.
+func (s *Server) DeleteHost(ctx context.Context, label string, owner HostOwner) error {
+	if owner == "" {
+		return fmt.Errorf("delete host: %w", ErrStaleHost)
+	}
+	if err := s.o.Store.DeleteHost(ctx, label, owner); err != nil {
 		return fmt.Errorf("delete host: %w", err)
 	}
 	s.WakeAll()
 	return nil
 }
 
-// SetConfirmation stores a host's confirmation of c.Peer until now + PresenceTTL.
-// Equal live identity renews its deadline without a wake or version change.
-// Invalid c returns an error wrapping protocol.ErrInvalid before store access or wake.
-func (s *Server) SetConfirmation(ctx context.Context, hostLabel string, c protocol.Confirmation) error {
+// SetConfirmation stores a host's confirmation of c.Peer until now + PresenceTTL
+// while owner holds hostLabel. Equal live identity renews its deadline without a
+// wake or version change. Invalid c returns an error wrapping protocol.ErrInvalid
+// before store access or wake. An empty owner returns an error wrapping
+// ErrStaleHost before store access; otherwise the store's owner errors apply
+// ([Store.PutConfirmation]).
+func (s *Server) SetConfirmation(ctx context.Context, hostLabel string, owner HostOwner, c protocol.Confirmation) error {
 	if err := c.Validate(); err != nil {
 		return err
+	}
+	if owner == "" {
+		return fmt.Errorf("store confirmation: %w", ErrStaleHost)
 	}
 	s.confirmationMu.Lock()
 	defer s.confirmationMu.Unlock()
@@ -375,7 +469,7 @@ func (s *Server) SetConfirmation(ctx context.Context, hostLabel string, c protoc
 		return fmt.Errorf("read confirmation: %w", err)
 	}
 	old, exists := cs[hostLabel]
-	if err := s.o.Store.PutConfirmation(ctx, hostLabel, d.Ref, &c, now.Add(s.o.PresenceTTL), now); err != nil {
+	if err := s.o.Store.PutConfirmation(ctx, hostLabel, owner, d.Ref, &c, now.Add(s.o.PresenceTTL), now); err != nil {
 		return fmt.Errorf("store confirmation: %w", err)
 	}
 	if !exists || old != c {
@@ -384,9 +478,14 @@ func (s *Server) SetConfirmation(ctx context.Context, hostLabel string, c protoc
 	return nil
 }
 
-// ClearConfirmation removes this host's confirmation and wakes the device.
-// A missing device returns ErrNotFound; no enrollment is recreated.
-func (s *Server) ClearConfirmation(ctx context.Context, hostLabel string, device protocol.NodeKey) error {
+// ClearConfirmation removes this host's confirmation and wakes the device, while
+// owner holds hostLabel ([Store.PutConfirmation]). An empty owner returns an
+// error wrapping ErrStaleHost before store access. A missing device returns
+// ErrNotFound; no enrollment is recreated.
+func (s *Server) ClearConfirmation(ctx context.Context, hostLabel string, owner HostOwner, device protocol.NodeKey) error {
+	if owner == "" {
+		return fmt.Errorf("clear confirmation: %w", ErrStaleHost)
+	}
 	s.confirmationMu.Lock()
 	defer s.confirmationMu.Unlock()
 	now := s.o.Clock()
@@ -394,7 +493,7 @@ func (s *Server) ClearConfirmation(ctx context.Context, hostLabel string, device
 	if err != nil {
 		return fmt.Errorf("confirmation device: %w", err)
 	}
-	if err := s.o.Store.PutConfirmation(ctx, hostLabel, d.Ref, nil, time.Time{}, now); err != nil {
+	if err := s.o.Store.PutConfirmation(ctx, hostLabel, owner, d.Ref, nil, time.Time{}, now); err != nil {
 		return fmt.Errorf("clear confirmation: %w", err)
 	}
 	s.Wake(d.Ref)

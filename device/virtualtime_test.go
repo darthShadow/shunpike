@@ -626,15 +626,19 @@ func (vc *vcoord) deviceSignaling(ref server.DeviceRef, self protocol.NodeKey) *
 // devices back to the engine as peers. It stops with the test.
 func (vc *vcoord) serveHost(t *testing.T, hostEng *engine.Engine) {
 	t.Helper()
+	owner := server.NewHostOwner()
+	if err := vc.srv.ClaimHost(vc.ctx, server.HostEntry{Label: "host", NodeKey: hostEng.PublicKey(), DiscoKey: hostEng.DiscoKey()}, "", owner); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(vc.ctx)
 	publish := func() {
 		reg, err := hostEng.Registration()
 		if err != nil {
 			return
 		}
-		_ = vc.srv.PutHost(ctx, server.HostEntry{Label: "host", NodeKey: hostEng.PublicKey(), DiscoKey: hostEng.DiscoKey(), Endpoints: reg.Endpoints})
+		_ = vc.srv.PutHost(ctx, server.HostEntry{Label: "host", NodeKey: hostEng.PublicKey(), DiscoKey: hostEng.DiscoKey(), Endpoints: reg.Endpoints}, owner)
 		for _, c := range reg.Confirmations {
-			_ = vc.srv.SetConfirmation(ctx, "host", c)
+			_ = vc.srv.SetConfirmation(ctx, "host", owner, c)
 		}
 	}
 	feed := func() {

@@ -406,7 +406,7 @@ func TestDirectoryHungReadDoesNotStopRefresh(t *testing.T) {
 		advance(15 * time.Second) // the pass at 10 s hangs in both reads
 		st.setHung(false)
 		deleteDirectoryDevice(t, st, entry.Ref)
-		requireNoError(t, st.DeleteHost(t.Context(), h.Label))
+		requireNoError(t, st.DeleteHost(t.Context(), h.Label, hostOwner(h.Label)))
 		advance(10 * time.Second)
 		synctest.Wait()
 		if got := d.Devices(); len(got) != 0 {

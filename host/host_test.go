@@ -28,20 +28,40 @@ import (
 const hostTTL = 12 * time.Second
 
 // hostStore wraps a store and counts, orders, holds and fails a Host's operations
-// (Hosts, PutHost, DeleteHost and PutConfirmation) and the directory's
-// DeviceByNodeKey. The rest pass through.
+// (HostOwner, ClaimHost, Hosts, PutHost, DeleteHost and PutConfirmation) and the
+// directory's DeviceByNodeKey. The rest pass through. The host records, meaning
+// owners, entries and confirmations, are kept apart so that a test can lose them.
 type hostStore struct {
 	server.Store
-	mu    sync.Mutex
-	calls map[string]int
-	holds map[string]*gate
-	blind map[string]bool // a held call ignores the cancellation of its context
-	fails map[string]error
-	trail []string // "Op" when a call starts, "Op:done" when it returns
+	mu      sync.Mutex
+	records server.Store // the backend of the host records
+	calls   map[string]int
+	holds   map[string]*gate
+	blind   map[string]bool // a held call ignores the cancellation of its context
+	replies map[string]*gate
+	fails   map[string]error
+	losses  map[string]error
+	hooks   map[string]func()
+	trail   []string      // "Op" when a call starts, "Op:done" when it returns
+	delayed *func() error // takes the claim delayClaim holds back
 }
 
 func newHostStore(inner server.Store) *hostStore {
-	return &hostStore{Store: inner, calls: map[string]int{}, holds: map[string]*gate{}, blind: map[string]bool{}, fails: map[string]error{}}
+	return &hostStore{Store: inner, records: inner, calls: map[string]int{}, holds: map[string]*gate{}, blind: map[string]bool{},
+		replies: map[string]*gate{}, fails: map[string]error{}, losses: map[string]error{}, hooks: map[string]func(){}}
+}
+
+func (s *hostStore) backend() server.Store {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.records
+}
+
+// wipe loses every host record, as a store does that restarts without saved data.
+func (s *hostStore) wipe() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records = server.NewMemoryStore()
 }
 
 func (s *hostStore) count(op string) int {
@@ -67,6 +87,16 @@ func (s *hostStore) hold(op string, blind bool) *gate {
 	return g
 }
 
+// holdReply makes each later call of op apply and then wait at the returned gate
+// before it answers, whatever its context does.
+func (s *hostStore) holdReply(op string) *gate {
+	g := newGate()
+	s.mu.Lock()
+	s.replies[op] = g
+	s.mu.Unlock()
+	return g
+}
+
 // failWith makes each later call of op return err without applying; nil clears it.
 func (s *hostStore) failWith(op string, err error) {
 	s.mu.Lock()
@@ -78,12 +108,53 @@ func (s *hostStore) failWith(op string, err error) {
 	}
 }
 
+// loseReply makes each later call of op apply and then return err; nil clears it.
+func (s *hostStore) loseReply(op string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		delete(s.losses, op)
+	} else {
+		s.losses[op] = err
+	}
+}
+
+// on runs fn once, at the next trail entry named at: "Op" runs it before the call
+// applies and "Op:done" after it. fn runs on the caller's goroutine.
+func (s *hostStore) on(at string, fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hooks[at] = fn
+}
+
+// delayClaim makes the next claim fail without applying. The returned func then
+// applies it, as a store does with a request that arrives late.
+func (s *hostStore) delayClaim() (arrive func() error) {
+	late := new(func() error)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.delayed = late
+	return func() error { return (*late)() }
+}
+
+// mark adds at to the trail and runs its hook.
+func (s *hostStore) mark(at string) {
+	s.mu.Lock()
+	s.trail = append(s.trail, at)
+	fn := s.hooks[at]
+	delete(s.hooks, at)
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (s *hostStore) enter(ctx context.Context, op string) (context.Context, error) {
 	s.mu.Lock()
 	s.calls[op]++
-	s.trail = append(s.trail, op)
 	g, blind, err := s.holds[op], s.blind[op], s.fails[op]
 	s.mu.Unlock()
+	s.mark(op)
 	if err != nil {
 		return ctx, err
 	}
@@ -106,57 +177,103 @@ func (s *hostStore) enter(ctx context.Context, op string) (context.Context, erro
 	return ctx, nil
 }
 
-func (s *hostStore) leave(op string) {
+// leave ends a call of op that applied: it holds the reply at holdReply's gate and
+// puts loseReply's error in *err.
+func (s *hostStore) leave(op string, err *error) {
 	s.mu.Lock()
-	s.trail = append(s.trail, op+":done")
+	g := s.replies[op]
 	s.mu.Unlock()
+	if g != nil {
+		select {
+		case g.arrived <- struct{}{}:
+		default:
+		}
+		<-g.release
+	}
+	s.mu.Lock()
+	lost := s.losses[op]
+	s.mu.Unlock()
+	if lost != nil {
+		*err = lost
+	}
+	s.mark(op + ":done")
 }
 
 // DeviceByNodeKey reads before it waits, so a held call returns what the store
 // held when it arrived.
-func (s *hostStore) DeviceByNodeKey(ctx context.Context, k protocol.NodeKey, now time.Time) (server.Device, error) {
+func (s *hostStore) DeviceByNodeKey(ctx context.Context, k protocol.NodeKey, now time.Time) (d server.Device, err error) {
 	d, readErr := s.Store.DeviceByNodeKey(ctx, k, now)
 	if _, err := s.enter(ctx, "DeviceByNodeKey"); err != nil {
 		return server.Device{}, err
 	}
-	defer s.leave("DeviceByNodeKey")
+	defer s.leave("DeviceByNodeKey", &err)
 	return d, readErr
 }
 
-func (s *hostStore) Hosts(ctx context.Context, now time.Time) ([]server.HostEntry, error) {
-	ctx, err := s.enter(ctx, "Hosts")
+func (s *hostStore) HostOwner(ctx context.Context, label string, now time.Time) (owner server.HostOwner, err error) {
+	ctx, err = s.enter(ctx, "HostOwner")
+	if err != nil {
+		return "", err
+	}
+	defer s.leave("HostOwner", &err)
+	return s.backend().HostOwner(ctx, label, now)
+}
+
+func (s *hostStore) ClaimHost(ctx context.Context, h server.HostEntry, prev, owner server.HostOwner, now time.Time) (err error) {
+	ctx, err = s.enter(ctx, "ClaimHost")
+	if err != nil {
+		return err
+	}
+	defer s.leave("ClaimHost", &err)
+	s.mu.Lock()
+	late := s.delayed
+	s.delayed = nil
+	s.mu.Unlock()
+	if late != nil {
+		*late = func() error { return s.backend().ClaimHost(context.Background(), h, prev, owner, now) }
+		return server.ErrUnavailable
+	}
+	return s.backend().ClaimHost(ctx, h, prev, owner, now)
+}
+
+func (s *hostStore) Hosts(ctx context.Context, now time.Time) (hosts []server.HostEntry, err error) {
+	ctx, err = s.enter(ctx, "Hosts")
 	if err != nil {
 		return nil, err
 	}
-	defer s.leave("Hosts")
-	return s.Store.Hosts(ctx, now)
+	defer s.leave("Hosts", &err)
+	return s.backend().Hosts(ctx, now)
 }
 
-func (s *hostStore) PutHost(ctx context.Context, h server.HostEntry, now time.Time) error {
-	ctx, err := s.enter(ctx, "PutHost")
+func (s *hostStore) PutHost(ctx context.Context, h server.HostEntry, owner server.HostOwner, now time.Time) (err error) {
+	ctx, err = s.enter(ctx, "PutHost")
 	if err != nil {
 		return err
 	}
-	defer s.leave("PutHost")
-	return s.Store.PutHost(ctx, h, now)
+	defer s.leave("PutHost", &err)
+	return s.backend().PutHost(ctx, h, owner, now)
 }
 
-func (s *hostStore) DeleteHost(ctx context.Context, label string) error {
-	ctx, err := s.enter(ctx, "DeleteHost")
+func (s *hostStore) DeleteHost(ctx context.Context, label string, owner server.HostOwner) (err error) {
+	ctx, err = s.enter(ctx, "DeleteHost")
 	if err != nil {
 		return err
 	}
-	defer s.leave("DeleteHost")
-	return s.Store.DeleteHost(ctx, label)
+	defer s.leave("DeleteHost", &err)
+	return s.backend().DeleteHost(ctx, label, owner)
 }
 
-func (s *hostStore) PutConfirmation(ctx context.Context, hostLabel string, ref server.DeviceRef, c *protocol.Confirmation, expires, now time.Time) error {
-	ctx, err := s.enter(ctx, "PutConfirmation")
+func (s *hostStore) PutConfirmation(ctx context.Context, hostLabel string, owner server.HostOwner, ref server.DeviceRef, c *protocol.Confirmation, expires, now time.Time) (err error) {
+	ctx, err = s.enter(ctx, "PutConfirmation")
 	if err != nil {
 		return err
 	}
-	defer s.leave("PutConfirmation")
-	return s.Store.PutConfirmation(ctx, hostLabel, ref, c, expires, now)
+	defer s.leave("PutConfirmation", &err)
+	return s.backend().PutConfirmation(ctx, hostLabel, owner, ref, c, expires, now)
+}
+
+func (s *hostStore) Confirmations(ctx context.Context, ref server.DeviceRef, now time.Time) (map[string]protocol.Confirmation, error) {
+	return s.backend().Confirmations(ctx, ref, now)
 }
 
 // nopCloser is the mounted server of a fake engine.
@@ -401,9 +518,42 @@ func (r *hostRig) start(cfg Config) (*Host, *fakeEngine) {
 // hosts reads the live host entries straight from the store.
 func (r *hostRig) hosts() []server.HostEntry {
 	r.t.Helper()
-	hs, err := r.mem.Hosts(context.Background(), time.Now())
+	hs, err := r.st.backend().Hosts(context.Background(), time.Now())
 	requireNoError(r.t, err)
 	return hs
+}
+
+// otherKey is the node key of the host that takeOver lists.
+var otherKey = node(100)
+
+// claimAs claims the default label for owner with another host's entry under key,
+// over whatever owner the store records. It is safe in a store hook.
+func (r *hostRig) claimAs(key protocol.NodeKey, owner server.HostOwner) {
+	ctx := context.Background()
+	records := r.st.backend()
+	prev, err := records.HostOwner(ctx, defaultLabel, time.Now())
+	if err != nil {
+		r.t.Error(err)
+	}
+	e := server.HostEntry{Label: defaultLabel, NodeKey: key, DiscoKey: disco(100), PresenceExpires: time.Now().Add(time.Hour)}
+	if err := records.ClaimHost(ctx, e, prev, owner, time.Now()); err != nil {
+		r.t.Error(err)
+	}
+}
+
+// takeOver claims the default label for another host and returns its new owner.
+func (r *hostRig) takeOver() server.HostOwner {
+	owner := server.NewHostOwner()
+	r.claimAs(otherKey, owner)
+	return owner
+}
+
+// requireOtherHost requires that the only entry is the one takeOver listed.
+func (r *hostRig) requireOtherHost() {
+	r.t.Helper()
+	if hs := r.hosts(); len(hs) != 1 || hs[0].NodeKey != otherKey {
+		r.t.Errorf("host entries = %v, want only the other host's", hs)
+	}
 }
 
 // stream opens a signaling stream for p, as Serve does for an accepted
@@ -435,10 +585,10 @@ func (r *hostRig) hasStream(k protocol.NodeKey) bool {
 	return slices.Contains(r.c.region.StreamKeys(), k)
 }
 
-func TestDialLocalWaitsForFirstPutHost(t *testing.T) {
+func TestDialLocalWaitsForFirstEntry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newHostRig(t, hostTTL)
-		g := r.st.hold("PutHost", false)
+		g := r.st.hold("ClaimHost", false)
 		f := newFakeEngine(200)
 		type result struct {
 			h   *Host
@@ -469,7 +619,7 @@ func TestDialLocalWaitsForFirstPutHost(t *testing.T) {
 		select {
 		case <-g.arrived:
 		default:
-			t.Fatal("Start never reached its first PutHost")
+			t.Fatal("Start never reached its first claim")
 		}
 		dial := f.config().Signaling.Dial
 		dialed := make(chan error, 1)
@@ -483,7 +633,7 @@ func TestDialLocalWaitsForFirstPutHost(t *testing.T) {
 		synctest.Wait()
 		select {
 		case err := <-dialed:
-			t.Fatalf("DialLocal returned (%v) before the first PutHost finished", err)
+			t.Fatalf("DialLocal returned (%v) before the first claim finished", err)
 		default:
 		}
 		g.open()
@@ -494,7 +644,7 @@ func TestDialLocalWaitsForFirstPutHost(t *testing.T) {
 		case err := <-dialed:
 			requireNoError(t, err)
 		default:
-			t.Fatal("DialLocal is still blocked after the first PutHost succeeded")
+			t.Fatal("DialLocal is still blocked after the first claim succeeded")
 		}
 	})
 }
@@ -509,9 +659,10 @@ func TestStartClearsPredecessor(t *testing.T) {
 		requireNoError(t, err)
 		now := time.Now()
 		old := server.HostEntry{Label: defaultLabel, NodeKey: node(100), DiscoKey: disco(100), Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.100:4242")}, PresenceExpires: now.Add(time.Hour)}
-		requireNoError(t, r.mem.PutHost(ctx, old, now))
+		oldOwner := server.NewHostOwner()
+		requireNoError(t, r.mem.ClaimHost(ctx, old, "", oldOwner, now))
 		conf := protocol.Confirmation{Peer: p.NodeKey, DiscoKey: disco(1), Endpoint: netip.MustParseAddrPort("192.0.2.1:1234")}
-		requireNoError(t, r.mem.PutConfirmation(ctx, defaultLabel, ref, &conf, now.Add(time.Hour), now))
+		requireNoError(t, r.mem.PutConfirmation(ctx, defaultLabel, oldOwner, ref, &conf, now.Add(time.Hour), now))
 		r.c.ReloadLocal(ctx, old.NodeKey)
 		if _, ok := r.c.LookupLocal(ctx, old.NodeKey); !ok {
 			t.Fatal("the predecessor's host entry is not in the directory before Start")
@@ -520,9 +671,9 @@ func TestStartClearsPredecessor(t *testing.T) {
 		h, _ := r.start(Config{})
 
 		tr := r.st.trace()
-		del, put := slices.Index(tr, "DeleteHost"), slices.Index(tr, "PutHost")
-		if del < 0 || put < 0 || del > put {
-			t.Fatalf("Start did not delete the previous host entry before its first PutHost: %v", tr)
+		owner, claim := slices.Index(tr, "HostOwner"), slices.Index(tr, "ClaimHost")
+		if owner < 0 || claim < owner || slices.Contains(tr, "DeleteHost") || slices.Contains(tr, "PutHost") {
+			t.Fatalf("Start did not replace the previous host entry with one claim: %v", tr)
 		}
 		hosts := r.hosts()
 		if len(hosts) != 1 || hosts[0].NodeKey != h.Status().NodeKey {
@@ -596,7 +747,8 @@ func TestPublicationOvertakesDeviceRead(t *testing.T) {
 		r := newHostRigRefreshing(t, hostTTL, time.Hour)
 		h, _ := r.start(Config{})
 		key := h.Status().NodeKey
-		requireNoError(t, r.mem.DeleteHost(ctx, defaultLabel))
+		// An expired write removes the entry and keeps the Host's claim on the label.
+		requireNoError(t, r.mem.PutHost(ctx, server.HostEntry{Label: defaultLabel, PresenceExpires: time.Now()}, h.owner, time.Now()))
 		p := principalOf(deviceRef("phone"), key[31])
 		_, err := r.c.Enroll(ctx, p.Ref, p.NodeKey, policyOf(key[31]), nil, p.Expires)
 		requireNoError(t, err)
@@ -634,7 +786,7 @@ func TestStartUnwinds(t *testing.T) {
 	t.Run("store_outage_until_context_ends", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			r := newHostRig(t, hostTTL)
-			r.st.failWith("PutHost", server.ErrUnavailable)
+			r.st.failWith("ClaimHost", server.ErrUnavailable)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			f := newFakeEngine(200)
@@ -642,13 +794,13 @@ func TestStartUnwinds(t *testing.T) {
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("Start = %v, want the context's deadline error", err)
 			}
-			if got := r.st.count("PutHost"); got < 3 {
-				t.Errorf("Start tried PutHost %d times in 3 s, want it to retry", got)
+			if got := r.st.count("ClaimHost"); got < 3 {
+				t.Errorf("Start tried ClaimHost %d times in 3 s, want it to retry", got)
 			}
 			if f.closes() == 0 || r.c.currentHost() != nil {
 				t.Error("a failed Start left its engine open or its Host attached")
 			}
-			r.st.failWith("PutHost", nil)
+			r.st.failWith("ClaimHost", nil)
 			r.start(Config{})
 		})
 	})
@@ -685,7 +837,7 @@ func TestStartRefusesBadConfig(t *testing.T) {
 				// starts. Let that read finish, so the count below is Start's alone.
 				synctest.Wait()
 				reads := func() int {
-					return r.st.count("Hosts") + r.st.count("PutHost") + r.st.count("DeleteHost")
+					return r.st.count("HostOwner") + r.st.count("Hosts") + r.st.count("ClaimHost") + r.st.count("PutHost") + r.st.count("DeleteHost")
 				}
 				before := reads()
 				f := newFakeEngine(200)
@@ -883,8 +1035,8 @@ func TestRestartWaitsForShutdown(t *testing.T) {
 }
 
 // TestShutdownWaitsForStalledRefresh is the stalled-refresh check: a PutHost that
-// the store holds when Shutdown starts must finish before DeleteHost runs, or it
-// writes the entry back after the delete.
+// the store holds when Shutdown starts must return before DeleteHost runs, and no
+// host entry may remain.
 func TestShutdownWaitsForStalledRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newHostRig(t, hostTTL)
@@ -1080,10 +1232,10 @@ func TestConfirmationsPastTheWireLimit(t *testing.T) {
 	})
 }
 
-// TestStartSkipsDeleteWhenPermitEndsDuringRead holds Start's read of the host
-// entries while the packet permit ends: the delete that follows the read would
+// TestStartSkipsClaimWhenPermitEndsDuringRead holds Start's read of the host
+// entries while the packet permit ends: the claim that follows the read would
 // mutate the store after the permit ended, so Start must refuse it.
-func TestStartSkipsDeleteWhenPermitEndsDuringRead(t *testing.T) {
+func TestStartSkipsClaimWhenPermitEndsDuringRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newHostRig(t, hostTTL)
 		// Let the Coordination's own first read of the host entries finish, so the
@@ -1101,7 +1253,10 @@ func TestStartSkipsDeleteWhenPermitEndsDuringRead(t *testing.T) {
 		t.Cleanup(g.open)
 		result := make(chan error, 1)
 		go func() {
-			_, err := start(context.Background(), r.c, cfg, newFakeEngine(200).opener())
+			h, err := start(context.Background(), r.c, cfg, newFakeEngine(200).opener())
+			if h != nil {
+				_ = h.Close()
+			}
 			result <- err
 		}()
 		synctest.Wait()
@@ -1116,8 +1271,8 @@ func TestStartSkipsDeleteWhenPermitEndsDuringRead(t *testing.T) {
 		if err := <-result; !errors.Is(err, errPermitEnded) {
 			t.Fatalf("Start = %v, want errPermitEnded", err)
 		}
-		if got := r.st.count("DeleteHost"); got != 0 {
-			t.Fatalf("Start deleted the previous host entry %d times after the permit ended, want none", got)
+		if claims, deletes := r.st.count("ClaimHost"), r.st.count("DeleteHost"); claims != 0 || deletes != 0 {
+			t.Fatalf("Start made %d claims and %d deletes after the permit ended, want none", claims, deletes)
 		}
 	})
 }
@@ -1298,7 +1453,7 @@ func TestCloseEndsDrainingShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newHostRig(t, hostTTL)
 		h, f := r.start(Config{})
-		deletes := r.st.count("DeleteHost") // Start's own cleanup of a predecessor
+		deletes := r.st.count("DeleteHost")
 		f.setDrain(true)
 		done := make(chan error, 1)
 		go func() { done <- h.Shutdown(context.Background()) }()
@@ -1319,6 +1474,393 @@ func TestCloseEndsDrainingShutdown(t *testing.T) {
 		}
 		if hosts := r.hosts(); len(hosts) != 1 {
 			t.Errorf("host entries after Close = %v, want the Host's own left for its successor", hosts)
+		}
+	})
+}
+
+// TestStartAgainstAnotherClaim moves the label's owner under a starting Host.
+// Start reads the owner and then the entries, so a claim between the two reads
+// is seen: a live entry of another host ends Start, and a label that nobody
+// holds live is claimed over the owner read last.
+func TestStartAgainstAnotherClaim(t *testing.T) {
+	// claimBetweenReads lets another host claim after Start's next read, whichever
+	// of the two comes first.
+	claimBetweenReads := func(r *hostRig) {
+		claim := sync.OnceFunc(func() { r.takeOver() })
+		r.st.on("HostOwner:done", claim)
+		r.st.on("Hosts:done", claim)
+	}
+	// claimAndLeave changes the owner before the claim applies and lists nothing.
+	claimAndLeave := func(r *hostRig) {
+		r.st.on("ClaimHost", func() {
+			if err := r.st.backend().DeleteHost(context.Background(), defaultLabel, r.takeOver()); err != nil {
+				r.t.Error(err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(r *hostRig)
+	}{
+		{"between_the_first_reads", claimBetweenReads},
+		{"between_the_reads_after_a_refusal", func(r *hostRig) {
+			claimAndLeave(r)
+			r.st.on("ClaimHost:done", func() { claimBetweenReads(r) })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newHostRig(t, hostTTL)
+				synctest.Wait() // the Coordination's own first read of the entries
+				tc.setup(r)
+				h, err := start(context.Background(), r.c, Config{}, newFakeEngine(200).opener())
+				if h != nil {
+					t.Cleanup(func() { _ = h.Close() })
+				}
+				if !errors.Is(err, server.ErrStaleHost) {
+					t.Fatalf("Start = %v, want ErrStaleHost: another host is live under the label", err)
+				}
+				r.requireOtherHost()
+			})
+		})
+	}
+	t.Run("predecessor_leaves_before_the_claim", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newHostRig(t, hostTTL)
+			synctest.Wait()
+			claimAndLeave(r)
+			h, _ := r.start(Config{})
+			if hs := r.hosts(); len(hs) != 1 || hs[0].NodeKey != h.Status().NodeKey {
+				t.Errorf("host entries = %v, want only this Host's", hs)
+			}
+			if n := r.st.count("ClaimHost"); n != 2 {
+				t.Errorf("Start claimed %d times, want 2", n)
+			}
+		})
+	})
+	t.Run("another_host_with_the_same_node_key", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newHostRig(t, hostTTL)
+			synctest.Wait()
+			f, other := newFakeEngine(200), server.NewHostOwner()
+			r.st.on("ClaimHost", func() { r.claimAs(f.key, other) })
+			h, err := start(context.Background(), r.c, Config{}, f.opener())
+			if h != nil {
+				t.Cleanup(func() { _ = h.Close() })
+			}
+			if !errors.Is(err, server.ErrStaleHost) {
+				t.Fatalf("Start = %v, want ErrStaleHost: another host is live under the label", err)
+			}
+			if hs := r.hosts(); len(hs) != 1 || hs[0].DiscoKey != disco(100) {
+				t.Errorf("host entries = %v, want only the other host's", hs)
+			}
+		})
+	})
+}
+
+// TestStartWithItsOwnLateClaim delays Start's first claim past the refusal of its
+// repeat: the store lost its records and the old host claimed the label again. A
+// live entry that Start then reads may be its own, so the owner recorded after
+// that read decides.
+func TestStartWithItsOwnLateClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// refused runs once the repeat was refused and the old host claimed again.
+		refused func(r *hostRig, arrive func())
+	}{
+		{"arrives_before_the_reads", func(_ *hostRig, arrive func()) { arrive() }},
+		{"arrives_between_the_reads", func(r *hostRig, arrive func()) { r.st.on("HostOwner:done", arrive) }},
+		{"store_wiped_after_the_entries_read", func(r *hostRig, _ func()) { r.st.on("Hosts:done", r.st.wipe) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newHostRig(t, hostTTL)
+				synctest.Wait() // the Coordination's own first read of the entries
+				old := server.NewHostOwner()
+				r.claimAs(otherKey, old)
+				late := r.st.delayClaim()
+				arrive := func() {
+					if err := late(); err != nil {
+						t.Error(err)
+					}
+				}
+				r.st.on("ClaimHost:done", func() { // the delayed claim
+					r.st.wipe()
+					r.st.on("ClaimHost:done", func() { // its refused repeat
+						r.claimAs(otherKey, old)
+						tc.refused(r, arrive)
+					})
+				})
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				h, err := start(ctx, r.c, Config{}, newFakeEngine(200).opener())
+				if err != nil {
+					t.Fatalf("Start = %v, want nil: no other host holds the label", err)
+				}
+				t.Cleanup(func() { _ = h.Close() })
+				if hs := r.hosts(); len(hs) != 1 || hs[0].NodeKey != h.Status().NodeKey || !h.Status().Ready {
+					t.Errorf("host entries = %v, ready %v; want only this Host's and ready", hs, h.Status().Ready)
+				}
+			})
+		})
+	}
+}
+
+// TestStartWithALateClaim delays the store's answer to the first claim by more
+// than a refresh period. The claim then no longer shows that the entry stands, so
+// Start writes it once more before it is ready.
+func TestStartWithALateClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// during runs while the claim's answer is held.
+		during func(r *hostRig)
+		claims int
+		want   error
+	}{
+		{"repeated_claim_writes_again", func(r *hostRig) {
+			// The held answer is lost, and the repeat is answered.
+			r.st.loseReply("ClaimHost", server.ErrUnavailable)
+			r.st.on("ClaimHost", func() { r.st.loseReply("ClaimHost", nil) })
+		}, 2, nil},
+		{"wiped_store_is_claimed_again", func(r *hostRig) { r.st.wipe() }, 2, nil},
+		{"successor_ends_start", func(r *hostRig) { r.takeOver() }, 1, server.ErrStaleHost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newHostRig(t, hostTTL)
+				g := r.st.holdReply("ClaimHost")
+				t.Cleanup(g.open)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				type result struct {
+					h   *Host
+					err error
+				}
+				started := make(chan result, 1)
+				go func() {
+					h, err := start(ctx, r.c, Config{}, newFakeEngine(200).opener())
+					started <- result{h, err}
+				}()
+				time.Sleep(hostTTL/3 + time.Second)
+				synctest.Wait()
+				tc.during(r)
+				g.open()
+				res := <-started
+				if res.h != nil {
+					t.Cleanup(func() { _ = res.h.Close() })
+				}
+				if !errors.Is(res.err, tc.want) {
+					t.Fatalf("Start = %v, want %v", res.err, tc.want)
+				}
+				if n := r.st.count("ClaimHost"); n != tc.claims {
+					t.Errorf("Start claimed %d times, want %d", n, tc.claims)
+				}
+				if tc.want != nil {
+					r.requireOtherHost()
+					return
+				}
+				hs := r.hosts()
+				if len(hs) != 1 || hs[0].NodeKey != res.h.Status().NodeKey || time.Until(hs[0].PresenceExpires) != hostTTL {
+					t.Errorf("host entries = %v, want this Host's, written for a full presence TTL", hs)
+				}
+				if !res.h.Status().Ready {
+					t.Error("the Host is not ready")
+				}
+			})
+		})
+	}
+}
+
+// TestFailedStartRemovesItsEntry loses the answer of every claim: the store
+// applies them, so the failed Start must remove the entry it left.
+func TestFailedStartRemovesItsEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newHostRig(t, hostTTL)
+		r.st.loseReply("ClaimHost", server.ErrUnavailable)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, err := start(ctx, r.c, Config{}, newFakeEngine(200).opener())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Start = %v, want the context's deadline error", err)
+		}
+		if hs := r.hosts(); len(hs) != 0 {
+			t.Fatalf("host entries after a failed Start = %v, want none", hs)
+		}
+		r.st.loseReply("ClaimHost", nil)
+		r.start(Config{})
+	})
+}
+
+// TestReplacedHost covers a Host whose label another host claimed: it stops
+// publishing for good and keeps serving its connections.
+func TestReplacedHost(t *testing.T) {
+	// replacedRig starts a Host with one enrolled device, whose confirmation the
+	// returned func makes the Host write.
+	replacedRig := func(t *testing.T) (*hostRig, *Host, *fakeEngine, func()) {
+		r := newHostRig(t, hostTTL)
+		p := principalOf(deviceRef("phone"), 1)
+		_, err := r.c.Enroll(context.Background(), p.Ref, p.NodeKey, policyOf(1), nil, p.Expires)
+		requireNoError(t, err)
+		h, f := r.start(Config{})
+		confirm := func() {
+			f.setConfirmations(protocol.Confirmation{Peer: p.NodeKey, DiscoKey: disco(1), Endpoint: netip.MustParseAddrPort("192.0.2.1:1234")})
+			f.events <- engine.LinkEvent{Peer: p.NodeKey}
+			synctest.Wait()
+		}
+		return r, h, f, confirm
+	}
+	requireReplaced := func(t *testing.T, h *Host) {
+		t.Helper()
+		h.mu.Lock()
+		until, err := h.liveUntil, h.publishErr
+		h.mu.Unlock()
+		if !until.IsZero() || !errors.Is(err, server.ErrStaleHost) || h.Status().Ready {
+			t.Errorf("liveUntil = %v, publish error = %v, ready %v; want a replaced Host", until, err, h.Status().Ready)
+		}
+	}
+
+	t.Run("stops_publishing_and_keeps_serving", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, h, f, _ := replacedRig(t)
+			r.takeOver()
+			time.Sleep(hostTTL/3 + time.Second)
+			synctest.Wait()
+			requireReplaced(t, h)
+			r.requireOtherHost()
+			if f.closes() != 0 || f.shutdowns() != 0 {
+				t.Error("a replaced Host stopped its engine")
+			}
+
+			// Not even a store that lost its records brings it back.
+			r.st.wipe()
+			writes := r.st.count("PutHost") + r.st.count("ClaimHost")
+			time.Sleep(hostTTL)
+			synctest.Wait()
+			if n := r.st.count("PutHost") + r.st.count("ClaimHost") - writes; n != 0 || len(r.hosts()) != 0 {
+				t.Errorf("a replaced Host wrote %d times, entries %v; want no write", n, r.hosts())
+			}
+			requireNoError(t, h.Shutdown(context.Background()))
+			if n := r.st.count("DeleteHost"); n != 0 {
+				t.Errorf("a replaced Host removed an entry %d times", n)
+			}
+		})
+	})
+
+	t.Run("shutdown_before_it_learns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, h, _, _ := replacedRig(t)
+			r.takeOver()
+			requireNoError(t, h.Shutdown(context.Background()))
+			r.requireOtherHost()
+		})
+	})
+
+	t.Run("late_success_changes_nothing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, h, _, confirm := replacedRig(t)
+			g := r.st.holdReply("PutHost")
+			t.Cleanup(g.open)
+			time.Sleep(hostTTL/3 + time.Second) // a refresh applies; its answer waits
+			synctest.Wait()
+			r.takeOver()
+			confirm()
+			g.open()
+			synctest.Wait()
+			requireReplaced(t, h)
+		})
+	})
+
+	t.Run("no_claim_after_it_learns", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, h, _, confirm := replacedRig(t)
+			g := r.st.hold("PutHost", true)
+			t.Cleanup(g.open)
+			time.Sleep(hostTTL/3 + time.Second)
+			synctest.Wait()
+			r.takeOver()
+			confirm()
+			r.st.wipe()
+			// A claim reads the entries before it writes.
+			calls := r.st.count("Hosts") + r.st.count("ClaimHost")
+			g.open() // the held refresh finds no record of the label
+			synctest.Wait()
+			if n := r.st.count("Hosts") + r.st.count("ClaimHost") - calls; n != 0 {
+				t.Errorf("a replaced Host made %d store calls of a claim, want none", n)
+			}
+			requireReplaced(t, h)
+		})
+	})
+
+	// A refusal that a claim of this Host has overtaken marks nothing: the store
+	// lost its records, and the claim recorded this Host again.
+	requireListed := func(t *testing.T, r *hostRig, h *Host) {
+		t.Helper()
+		if hs := r.hosts(); len(hs) != 1 || hs[0].NodeKey != h.Status().NodeKey || !h.Status().Ready {
+			t.Errorf("host entries = %v, ready %v; want this Host listed and ready", hs, h.Status().Ready)
+		}
+	}
+
+	t.Run("refusal_older_than_its_claim", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, h, _, confirm := replacedRig(t)
+			r.takeOver()
+			g := r.st.holdReply("PutConfirmation")
+			t.Cleanup(g.open)
+			confirm() // refused for the other owner; the answer waits
+			r.st.wipe()
+			time.Sleep(hostTTL/3 + time.Second) // the refresh finds no record and claims
+			synctest.Wait()
+			g.open()
+			synctest.Wait()
+			requireListed(t, r, h)
+		})
+	})
+
+	t.Run("refusal_while_its_claim_is_under_way", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, h, _, confirm := replacedRig(t)
+			r.st.wipe()
+			g := r.st.hold("ClaimHost", true)
+			t.Cleanup(g.open)
+			time.Sleep(hostTTL/3 + time.Second) // the refresh finds no record; its claim waits
+			synctest.Wait()
+			r.takeOver()
+			confirm() // refused for the other owner
+			r.st.wipe()
+			g.open() // the claim lands
+			synctest.Wait()
+			requireListed(t, r, h)
+		})
+	})
+}
+
+// TestWipedStoreListsHostAgain loses the store's records under a running Host.
+// The refused confirmation makes it claim its label again at once, though its
+// entry did not change.
+func TestWipedStoreListsHostAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		r := newHostRig(t, hostTTL)
+		p := principalOf(deviceRef("phone"), 1)
+		_, err := r.c.Enroll(ctx, p.Ref, p.NodeKey, policyOf(1), nil, p.Expires)
+		requireNoError(t, err)
+		h, f := r.start(Config{})
+		time.Sleep(hostTTL/3 + time.Second) // the loop has now written the entry itself
+		synctest.Wait()
+
+		r.st.wipe()
+		f.setConfirmations(protocol.Confirmation{Peer: p.NodeKey, DiscoKey: disco(1), Endpoint: netip.MustParseAddrPort("192.0.2.1:1234")})
+		f.events <- engine.LinkEvent{Peer: p.NodeKey}
+		synctest.Wait()
+		if hs := r.hosts(); len(hs) != 1 || hs[0].NodeKey != h.Status().NodeKey {
+			t.Fatalf("host entries after the refused confirmation = %v, want the Host's again", hs)
+		}
+		time.Sleep(hostTTL / 3) // the confirmation's retry
+		synctest.Wait()
+		cs, err := r.st.backend().Confirmations(ctx, p.Ref, time.Now())
+		requireNoError(t, err)
+		if _, ok := cs[defaultLabel]; !ok || !h.Status().Ready {
+			t.Errorf("confirmation listed %v, ready %v; want both", ok, h.Status().Ready)
 		}
 	})
 }

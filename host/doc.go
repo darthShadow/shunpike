@@ -30,18 +30,16 @@
 //
 // A live host key has one label. A Host that publishes under a key another label
 // holds replaces that entry, and the server logs a warning when its read before
-// the write shows the other label. A replaced Host that still runs takes the key
-// back at its next write, so two running Hosts with one key alternate, and
-// stopping the old one can leave no host listed until the new one's next
-// successful write, normally within a third of the presence TTL. Stop the old
-// Host before one with the same key starts under a new name.
+// the write shows the other label. The Host under the other label is then
+// replaced, as the Label Ownership section describes.
 //
 // A live host outranks a device for a node key ([server.Store]). Enroll refuses a
 // key that a live host holds with [server.ErrNodeKeyConflict]. A Host that
-// publishes under a key a device holds removes that device from the store and
-// from this process's directory. The device's signaling streams close at once when
-// the directory had a device, a miss or a read in flight for the key, and at the
-// next revocation sweep otherwise.
+// publishes under a key a device holds removes that device from the store. Once
+// the store acknowledges the write, the Host also removes it from this process's
+// directory, and the device's signaling streams close at once when the directory
+// had a device, a miss or a read in flight for the key, and at the next
+// revocation sweep otherwise.
 //
 // Eviction reaches only this process. Another replica sees a change after its own
 // [server.Directory] refresh (a [server.DirectoryOptions] RefreshInterval, 10 s by
@@ -52,6 +50,38 @@
 // key after the other and each read bounded to 10 s, so a degraded store can
 // stretch one pass to N times 10 s for N such keys; a stream's credential expiry
 // is the backstop.
+//
+// # Label Ownership
+//
+// Each [Start] claims its label, and every later write of that Host carries the
+// claim ([server.Store.ClaimHost]). A Start under the same label, on this or
+// another replica, replaces the Host that held it: the store refuses the older
+// Host's writes and its removal, so a slow old process cannot overwrite or remove
+// its successor's entry, but for a claim that the store applies late, described
+// below. A replaced Host learns this only from a write the store refuses. Until
+// then both Hosts may serve and report ready. It then reports not ready, writes
+// nothing more and keeps serving its connections until the program stops it or
+// its packet permit ends ([Host]). To prevent overlap, a program stops the old
+// Host before it starts the next, or gives each Host a packet permit such that no
+// two are open at once. Ready does not ensure this.
+//
+// A Host that gets no answer to a claim in time gives up on it and goes on, and a
+// store can still apply that claim later. Nothing withdraws it, and the store
+// takes it whenever the previous owner it names is the one the store then
+// records, however old the claim is. It can then take the label from the Host
+// that holds it, for a Host that is replaced, was refused, has stopped or never
+// published. It can also record its own Host just before that Host acts on an
+// older refusal, so that the Host takes itself for replaced, or its Start fails,
+// although the store records it. In either case no Host publishes the label
+// afterwards. The entry of a Host that does not publish can stay listed for one
+// presence TTL, a running Host that takes itself for replaced reports not ready
+// and logs "host: another host owns the label, publication ends", a refused Start
+// returns an error that wraps [server.ErrStaleHost], and devices already
+// connected stay connected. Other harm from such a claim is not ruled out. None
+// of this ends by itself: starting a Host again under the label ends it. It takes
+// a store that can apply a claim after its caller stopped waiting, such as one
+// reached over a network. The memory store applies a claim before its call
+// returns.
 //
 // # Directory Capacity
 //

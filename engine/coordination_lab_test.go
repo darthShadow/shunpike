@@ -349,10 +349,16 @@ func (l *lab) startHost(t *testing.T, priv engine.NodePrivate, configure ...func
 		t.Fatal(err)
 	}
 	e.LogDiscovery()
+	owner, err := l.claimHost(ctx, e)
+	if err != nil {
+		cancel()
+		_ = e.Close()
+		t.Fatal(err)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		l.hostLoop(ctx, e, ready)
+		l.hostLoop(ctx, e, owner, ready)
 	}()
 	var once sync.Once
 	h := &host{e: e, cmm: cmm, stop: func() {
@@ -368,7 +374,27 @@ func (l *lab) startHost(t *testing.T, priv engine.NodePrivate, configure ...func
 	return h
 }
 
-func (l *lab) hostLoop(ctx context.Context, e *engine.Engine, ready chan struct{}) {
+// claimHost claims the host label for a new owner, taking it over from the
+// recorded owner: a restarted host finds its predecessor's record in the store.
+func (l *lab) claimHost(ctx context.Context, e *engine.Engine) (server.HostOwner, error) {
+	reg, err := e.Registration()
+	if err != nil {
+		return "", err
+	}
+	srv := l.cur.Load().srv
+	prev, err := srv.HostOwner(ctx, "host")
+	if err != nil {
+		return "", err
+	}
+	owner := server.NewHostOwner()
+	return owner, srv.ClaimHost(ctx, hostEntry(e, reg), prev, owner)
+}
+
+func hostEntry(e *engine.Engine, reg protocol.Registration) server.HostEntry {
+	return server.HostEntry{Label: "host", NodeKey: e.PublicKey(), DiscoKey: e.DiscoKey(), Endpoints: reg.Endpoints}
+}
+
+func (l *lab) hostLoop(ctx context.Context, e *engine.Engine, owner server.HostOwner, ready chan struct{}) {
 	confirmed := map[protocol.NodeKey]bool{}
 	publish := func() {
 		st := l.cur.Load()
@@ -376,15 +402,15 @@ func (l *lab) hostLoop(ctx context.Context, e *engine.Engine, ready chan struct{
 		if err != nil {
 			return
 		}
-		_ = st.srv.PutHost(ctx, server.HostEntry{Label: "host", NodeKey: e.PublicKey(), DiscoKey: e.DiscoKey(), Endpoints: reg.Endpoints})
+		_ = st.srv.PutHost(ctx, hostEntry(e, reg), owner)
 		live := map[protocol.NodeKey]bool{}
 		for _, c := range reg.Confirmations {
-			_ = st.srv.SetConfirmation(ctx, "host", c)
+			_ = st.srv.SetConfirmation(ctx, "host", owner, c)
 			live[c.Peer] = true
 		}
 		for k := range confirmed {
 			if !live[k] {
-				_ = st.srv.ClearConfirmation(ctx, "host", k)
+				_ = st.srv.ClearConfirmation(ctx, "host", owner, k)
 			}
 		}
 		confirmed = live

@@ -28,9 +28,9 @@ const (
 	// server.Options leave PresenceTTL zero. It repeats the default of
 	// coordination/server, which does not export it.
 	defaultPresenceTTL = 90 * time.Second
-	// deleteHostTimeout bounds the removal of the host entry in Shutdown. It runs
-	// detached from Shutdown's context so a drain that used the context up still
-	// removes the entry.
+	// deleteHostTimeout bounds the removal of the host entry, in Shutdown and after
+	// a failed Start. It runs detached from the caller's context, so a drain or a
+	// Start that used the context up still tries to remove the entry.
 	deleteHostTimeout = 5 * time.Second
 )
 
@@ -107,12 +107,13 @@ func (c Config) check() error {
 
 // Status is a snapshot of a Host.
 type Status struct {
-	// Ready is true while the host entry is published, the packet permit is open
-	// and no stop has begun. The entry counts as published for one presence TTL
-	// from the start of the last write the store accepted, so Ready turns false
-	// while writes keep failing and true again with the next accepted one. It may
-	// also turn false for a moment after a slow store write. It does not read the
-	// store, so it does not show an entry that something else replaced or removed.
+	// Ready is true while the host entry is published, the packet permit is open,
+	// the Host is not replaced and no stop has begun. The entry counts as published
+	// for one presence TTL from the start of the last write the store accepted, so
+	// Ready turns false while writes keep failing and true again with the next
+	// accepted one. It may also turn false for a moment after a slow store write.
+	// Once the Host marks itself replaced, Ready stays false. Status does not read
+	// the store.
 	Ready bool
 	// Label is the host entry's label.
 	Label string
@@ -129,7 +130,8 @@ type Status struct {
 	// LastPublish is the time of the last host entry write the store accepted.
 	LastPublish time.Time
 	// PublishErr is the error of the last host entry write, or nil after a
-	// successful one.
+	// successful one. For a replaced Host it stays the refusal that replaced it,
+	// which wraps [server.ErrStaleHost].
 	PublishErr error
 }
 
@@ -191,10 +193,11 @@ func (l liveEngine) serveHTTP3(h http.Handler) (io.Closer, error) {
 //
 // Start refuses while another Host is attached to the Coordination or still
 // stopping. It opens the engine, registers the HTTP/3 handler and the
-// protocols, then removes the previous host entry under the same label with
-// its confirmations, and writes the first host entry. The engine's first dial of
-// the signaling region waits for that write, so a device never finds a host the
-// store does not list. A failed first write closes the engine and detaches.
+// protocols, then claims the label with its first host entry, which replaces the
+// previous entry under the label and its confirmations ([server.Store.ClaimHost]).
+// The engine's first dial of the signaling region waits for that entry, so a
+// device never finds a host the store does not list. A failed Start closes the
+// engine, tries to remove its claim if permitted and detaches.
 //
 // # Publication
 //
@@ -204,23 +207,45 @@ func (l liveEngine) serveHTTP3(h http.Handler) (io.Closer, error) {
 // device changes, and rewrites every confirmation it published every third of
 // the presence TTL, so a link that never changes stays confirmed.
 //
+// # Replacement
+//
+// The Host owns its label until another Host claims it, or takes its node key
+// under another label. A claim that the store applies after its Host gave up on
+// it can also take the label, as the package documentation says under Label
+// Ownership. The store then refuses the Host's writes. A refused write marks the
+// Host replaced, unless a claim of the Host was under way since it sent that
+// write: the Host then writes again. Once replaced, Status().Ready stays false
+// and the Host writes nothing more. Its connections stay until the caller stops
+// it or the packet permit ends. A claim replaces for good: a replaced Host stays
+// replaced even if the Start that claimed the label then fails. A store that lost
+// its records holds no owner: the Host claims its label again at its next write,
+// unless it has learned that it was replaced.
+//
 // # Shutdown and Close
 //
 // Shutdown refuses new signaling, stops both loops and waits for them, drains the
 // engine, closes the signaling streams, removes the host entry if the permit is
-// still open, and detaches. Close is the permit-loss path: it cuts the engine
-// first, never drains and never removes the host entry. After either, the
-// Coordination and its signaling region stay open for the next Start.
+// still open and the Host was not replaced, and detaches. Close is the
+// permit-loss path: it cuts the engine first, never drains and never removes the
+// host entry. After either, the Coordination and its signaling region stay open
+// for the next Start.
 //
-// Removing the host entry takes no generation or fence argument from the store
-// ([server.Store.DeleteHost]). A store shared by several processes keeps a
-// successor's entry safe by fencing its own writes; the Host guarantees only that
-// its loops have ended before the delete and that it never deletes after the
-// permit ended.
+// Every write of the host entry and of a confirmation carries the Host's owner
+// value, and so does the removal, so the store refuses them after a successor
+// claimed the label, but for a claim that the store applies late. The Host's
+// loops have ended before the removal. Once the permit ended, the Host starts no
+// call that writes, and a call under way can still write.
 type Host struct {
 	coord *Coordination
 	att   *attachment
 	label string
+	// owner is this Host's claim on the label, minted once for its Start.
+	owner server.HostOwner
+	// claimSent is set before the first claim goes to the store, so that a failed
+	// Start tries to remove what a claim may have stored. It is read only by abort.
+	claimSent bool
+	// wake asks publishLoop to write at once; capacity 1.
+	wake chan struct{}
 	// origin is the host entry's Origin.
 	origin string
 	home   int
@@ -242,34 +267,65 @@ type Host struct {
 	// closers is set by Start before it returns.
 	closers []io.Closer
 
-	mu       sync.Mutex // guards the fields below
-	eng      hostEngine
-	key      protocol.NodeKey
-	ready    bool
+	mu sync.Mutex // guards the fields below
+	// +checklocks:mu
+	eng hostEngine
+	// +checklocks:mu
+	key protocol.NodeKey
+	// +checklocks:mu
+	ready bool
+	// +checklocks:mu
 	stopping bool
 	// cut is set by a Close that found a stop already running: the stop then
 	// starts no removal of the host entry.
+	// +checklocks:mu
 	cut bool
+	// stale is set for good once the store refuses a write because another host
+	// owns the label ([Host.markStale]).
+	// +checklocks:mu
+	stale bool
+	// claims counts each start and each end of a claim of this Host, so it is odd
+	// while one is under way.
+	// +checklocks:mu
+	claims uint64
 	// cancelDelete cancels the removal of the host entry once Shutdown started it.
+	// +checklocks:mu
 	cancelDelete context.CancelFunc
 	// installed is the peer set last installed in the engine. It is replaced whole,
 	// never changed in place, so a reader may keep it after it unlocks.
-	installed   []engine.Peer
-	peers       int
+	// +checklocks:mu
+	installed []engine.Peer
+	// +checklocks:mu
+	peers int
+	// +checklocks:mu
 	lastPublish time.Time
-	publishErr  error
-	dialed      map[*localConn]struct{}
-	stopErr     error
-	done        chan struct{}
+	// +checklocks:mu
+	publishErr error
+	// +checklocks:mu
+	dialed map[*localConn]struct{}
+	// +checklocks:mu
+	stopErr error
+	// done is made with the Host and never replaced, so it carries no lock mark.
+	done chan struct{}
 
 	// liveUntil is when the last accepted host entry write stops counting. mu
 	// guards it.
+	// +checklocks:mu
 	liveUntil time.Time
 }
 
 // Start attaches a Host to coord, opens its engine and publishes its host entry.
 // It returns once the first host entry is stored. ctx bounds only Start: it
 // retries the store until ctx ends, and the Host outlives it.
+//
+// Start takes the label over from the owner the store records. It fails with an
+// error wrapping [server.ErrStaleHost] when its claim is refused and another Host
+// is live under the label, or when the store refuses, for another owner, the
+// write that follows a slow claim. A Start that fails after it sent a claim then
+// tries to remove what it claimed, if the packet permit is open, which can take
+// 5 s past the end of ctx. A claim still on its way can arrive after that removal
+// and take the label, from another Host too, as the package documentation says
+// under Label Ownership. The entry it stores then expires.
 //
 // Start refuses a Config that cannot work (an error wrapping
 // [protocol.ErrInvalid]), a closed Coordination, and a Coordination that has a
@@ -288,6 +344,8 @@ func start(ctx context.Context, coord *Coordination, cfg Config, open engineOpen
 	h := &Host{
 		coord:    coord,
 		label:    cmp.Or(cfg.Label, defaultLabel),
+		owner:    server.NewHostOwner(),
+		wake:     make(chan struct{}, 1),
 		origin:   cfg.Origin,
 		home:     coord.home,
 		gate:     newPermitGate(cfg.Engine.PacketPermitDeadline),
@@ -333,13 +391,16 @@ func (h *Host) boot(ctx context.Context, cfg Config, open engineOpener) error {
 			return fmt.Errorf("advertised endpoints: %w", err)
 		}
 	}
-	if err := retry(ctx, h.clearPredecessor); err != nil {
-		return fmt.Errorf("clear the previous host entry: %w", err)
+	old, err := h.claimLabel(ctx)
+	if err != nil {
+		return err
 	}
-	if err := retry(ctx, h.putHost); err != nil {
-		return fmt.Errorf("first host entry: %w", err)
+	// Drop the cached predecessor, so the Host never admits it, and any cached
+	// entry of this Host's own key.
+	if old != nil {
+		h.coord.dir.Invalidate(old.NodeKey)
 	}
-	h.coord.dir.Invalidate(h.key)
+	h.coord.dir.Invalidate(h.key) // +checklocksignore: only boot writes key, on this goroutine
 	close(h.dialOpen)
 	h.startLoops()
 	return nil
@@ -374,18 +435,30 @@ func (h *Host) startLoops() {
 	h.syncCancel = scancel
 	h.syncDone.Go(func() { h.syncLoop(sctx) })
 	h.mu.Lock()
-	h.ready = true
+	// A loop may already have found the Host replaced.
+	if !h.stale && !h.stopping {
+		h.ready = true
+	}
 	h.mu.Unlock()
 }
 
 // abort undoes a Start that failed before its loops started: it closes the
-// engine and everything mounted on it, and detaches. It leaves the host entry:
-// a first write that failed may have applied, and the entry then expires.
+// engine and everything mounted on it, tries to remove the host entry a claim may
+// have stored, and detaches. The removal needs an open packet permit; without it
+// the entry expires.
 func (h *Host) abort() {
 	if eng := h.engine(); eng != nil {
 		_ = eng.Close()
 	}
 	h.closeConnections()
+	if h.claimSent && h.gate.open() {
+		ctx, cancel := context.WithTimeout(context.Background(), deleteHostTimeout)
+		defer cancel()
+		// ErrStaleHost: this Host's claim holds nothing.
+		if err := h.coord.srv.DeleteHost(ctx, h.label, h.owner); err != nil && !errors.Is(err, server.ErrStaleHost) {
+			h.log.Warn("host: remove the entry of a failed start", slog.String("label", h.label), slog.Any("error", err))
+		}
+	}
 	h.detach()
 }
 
@@ -481,7 +554,7 @@ func (h *Host) Status() Status {
 	eng := h.engine()
 	h.mu.Lock()
 	s := Status{Label: h.label, NodeKey: h.key, PeerCount: h.peers, LastPublish: h.lastPublish, PublishErr: h.publishErr}
-	ready := h.ready && !h.stopping
+	ready := h.ready && !h.stopping && !h.stale
 	until := h.liveUntil
 	h.mu.Unlock()
 	s.LocalPort = eng.LocalPort()
@@ -524,9 +597,11 @@ func (h *Host) SetAdvertisedEndpoints(eps []netip.AddrPort) error {
 //  3. Drain and close the engine. It waits for the connections to end until ctx
 //     ends, then closes them.
 //  4. Close the local signaling stream and every signaling stream.
-//  5. Remove the host entry if the packet permit is still open. This runs under
-//     its own 5 s timeout and does not stop when ctx has ended, so a drain that
-//     used ctx up still removes the entry. A Close cancels it.
+//  5. Remove the host entry if the packet permit is still open and the Host was
+//     not replaced. A removal that the store refuses because another host owns the
+//     label is not a failure. This runs under its own 5 s timeout and does not
+//     stop when ctx has ended, so a drain that used ctx up still removes the
+//     entry. A Close cancels it.
 //  6. Stop the peer sync.
 //  7. Detach from the Coordination, which then accepts the next Start.
 //
@@ -610,8 +685,14 @@ func (h *Host) wasCut() bool {
 	return h.cut
 }
 
-// stopLoops cancels the publication loops and waits for them to return, so no
-// write of theirs can land after the host entry is removed.
+// stopLoops cancels the publication loops and waits for them to return, so the
+// removal of the host entry starts after their last call returned. A canceled
+// call can still reach the store after that removal. The store refuses a later
+// write of the entry or of a confirmation, since the removal released the owner.
+// It takes a claim whenever the previous owner it names is the one then
+// recorded: none on a label without a record, or another Host's once that Host
+// records it again. Such a claim takes the label and lists this Host until that
+// entry expires.
 func (h *Host) stopLoops() {
 	h.loopCancel()
 	h.loops.Wait()
@@ -624,10 +705,11 @@ func (h *Host) stopSync() {
 	h.syncDone.Wait()
 }
 
-// deleteHostEntry removes the host entry while the packet permit is open and no
-// Close has cut the stop. A Close during the call cancels it.
+// deleteHostEntry removes the host entry while the packet permit is open, the
+// Host is not replaced and no Close has cut the stop. A Close during the call
+// cancels it.
 func (h *Host) deleteHostEntry(ctx context.Context) error {
-	if !h.gate.open() {
+	if h.mayWrite() != nil {
 		return nil
 	}
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteHostTimeout)
@@ -639,8 +721,9 @@ func (h *Host) deleteHostEntry(ctx context.Context) error {
 	}
 	h.cancelDelete = cancel
 	h.mu.Unlock()
-	err := h.coord.srv.DeleteHost(dctx, h.label)
-	if err == nil || errors.Is(err, context.Canceled) && h.wasCut() {
+	err := h.coord.srv.DeleteHost(dctx, h.label, h.owner)
+	// ErrStaleHost: another host owns the label, so there is nothing to remove.
+	if err == nil || errors.Is(err, server.ErrStaleHost) || errors.Is(err, context.Canceled) && h.wasCut() {
 		return nil
 	}
 	return fmt.Errorf("delete host entry: %w", err)

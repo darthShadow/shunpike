@@ -35,6 +35,10 @@ func requireNoError(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+// regionHostOwner is the owner of the fixture's "host" label.
+const regionHostOwner server.HostOwner = "region host"
+
 func newTestServer(t *testing.T, st server.Store, o server.Options) *server.Server {
 	t.Helper()
 	o.Store = st
@@ -104,7 +108,7 @@ func newRegionFixtureWith(t *testing.T, o server.Options) *regionFixture {
 	f.s = newTestServer(t, f.st, o)
 	f.d = server.NewDirectory(f.st, server.DirectoryOptions{})
 	f.p = f.addDevice(t, f.device, f.disco, "first")
-	requireNoError(t, f.st.PutHost(ctx, server.HostEntry{Label: "host", NodeKey: regionNode(f.host), DiscoKey: f.hostDisco, PresenceExpires: time.Now().Add(time.Hour)}, time.Now()))
+	requireNoError(t, f.st.ClaimHost(ctx, server.HostEntry{Label: "host", NodeKey: regionNode(f.host), DiscoKey: f.hostDisco, PresenceExpires: time.Now().Add(time.Hour)}, "", regionHostOwner, time.Now()))
 	f.warm(t, regionNode(f.host))
 	var err error
 	f.r, err = NewRegion(RegionOptions{Server: f.s, Directory: f.d})
@@ -1074,7 +1078,7 @@ func TestForwarderRegistration(t *testing.T) {
 	}
 	f.r.AddForwarder(hk, forwarder)
 	observer := key.NewNode()
-	requireNoError(t, f.st.PutHost(f.ctx, server.HostEntry{Label: "observer", NodeKey: regionNode(observer), DiscoKey: disco(94), PresenceExpires: time.Now().Add(time.Hour)}, time.Now()))
+	requireNoError(t, f.st.ClaimHost(f.ctx, server.HostEntry{Label: "observer", NodeKey: regionNode(observer), DiscoKey: disco(94), PresenceExpires: time.Now().Add(time.Hour)}, "", server.NewHostOwner(), time.Now()))
 	f.warm(t, regionNode(observer))
 	_, received := f.localKey(t, observer)
 	requireNoError(t, f.r.Deliver(f.p.NodeKey, hk, payload))

@@ -97,14 +97,18 @@ func TestKnobChangeKeepsOneEngineAndBothReadsFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = hostEng.Close() })
+	owner := server.NewHostOwner()
+	if err := srv.ClaimHost(ctx, server.HostEntry{Label: "host", NodeKey: hostEng.PublicKey(), DiscoKey: hostEng.DiscoKey()}, "", owner); err != nil {
+		t.Fatal(err)
+	}
 	publish := func() {
 		reg, err := hostEng.Registration()
 		if err != nil {
 			return
 		}
-		_ = srv.PutHost(ctx, server.HostEntry{Label: "host", NodeKey: hostEng.PublicKey(), DiscoKey: hostEng.DiscoKey(), Endpoints: reg.Endpoints})
+		_ = srv.PutHost(ctx, server.HostEntry{Label: "host", NodeKey: hostEng.PublicKey(), DiscoKey: hostEng.DiscoKey(), Endpoints: reg.Endpoints}, owner)
 		for _, c := range reg.Confirmations {
-			_ = srv.SetConfirmation(ctx, "host", c)
+			_ = srv.SetConfirmation(ctx, "host", owner, c)
 		}
 	}
 	feed := func() {
