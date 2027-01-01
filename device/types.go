@@ -230,6 +230,11 @@ type Status struct {
 	// passive telemetry.
 	NetworkCost NetworkCost
 	Actions     []Action
+	// ReceiveBufferBytes is engine.Engine.ReceiveBufferBytes of the running
+	// engine: the receive buffer the operating system says it granted the UDP
+	// socket. Linux reports twice the size it makes usable for data. It is 0
+	// when unknown, as while Engine is off or starting.
+	ReceiveBufferBytes int
 }
 
 // Interface is one network interface of the platform snapshot.

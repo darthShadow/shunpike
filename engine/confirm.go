@@ -9,18 +9,18 @@ import (
 	"tailscale.com/types/key"
 )
 
-// ping sends one disco ping to k and returns the reply. Ready is its caller. It
-// records nothing: magicsock alone probes each leased peer's paths, and what it
-// publishes through directPathPublished is the engine's only source for a direct
-// path and its round trip. A published path ends at its ValidUntil, the end of
+// sendPing sends one disco ping to k, if k holds a lease and the packet permit
+// is open. magicsock calls answered with a reply, possibly before Ping returns
+// and under its own locks, so answered must not block. It records nothing:
+// magicsock alone probes each leased peer's paths, and what it publishes
+// through directPathPublished is the engine's only source for a direct path and
+// its round trip. A published path ends at its ValidUntil, the end of
 // magicsock's silence window after the last pong, or acknowledgment of data sent
-// on the path, that it accepted, and the engine reads no other bound.
-func (e *Engine) ping(ctx context.Context, k key.NodePublic) (*ipnstate.PingResult, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+// on the path, that it accepted, and the engine reads no other bound. The caller
+// holds no lock of the engine.
+func (e *Engine) sendPing(k key.NodePublic, answered func(*ipnstate.PingResult)) error {
 	if !e.packetPermitOpen() {
-		return nil, errPacketPermitEnded
+		return errPacketPermitEnded
 	}
 	e.mu.RLock()
 	n := e.peers[k]
@@ -28,15 +28,27 @@ func (e *Engine) ping(ctx context.Context, k key.NodePublic) (*ipnstate.PingResu
 	valid := !e.closed && time.Now().Before(p.Expires)
 	e.mu.RUnlock()
 	if !n.Valid() || !valid {
-		return nil, fmt.Errorf("no peer lease")
+		return fmt.Errorf("no peer lease")
+	}
+	e.disco.Ping(n, new(ipnstate.PingResult), 0, answered)
+	return nil
+}
+
+// ping sends one disco ping to k and waits for the reply. The package's tests
+// use it.
+func (e *Engine) ping(ctx context.Context, k key.NodePublic) (*ipnstate.PingResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	ch := make(chan *ipnstate.PingResult, 1)
-	e.disco.Ping(n, new(ipnstate.PingResult), 0, func(r *ipnstate.PingResult) {
+	if err := e.sendPing(k, func(r *ipnstate.PingResult) {
 		select {
 		case ch <- r:
 		default:
 		}
-	})
+	}); err != nil {
+		return nil, err
+	}
 	select {
 	case r := <-ch:
 		if r == nil {

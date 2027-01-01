@@ -90,9 +90,9 @@ Shunpike needs behavior that upstream quic-go and Tailscale do not offer. The tw
 A consumer module must add the same two `replace` lines to its own `go.mod`. Go ignores `replace` directives in a dependency's `go.mod`, so the lines in this repository do not reach the consumer.
 
 ```
-replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.0.0-20261225150728-d0b6e09602ee
+replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.9
 
-replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261226165144-cfed4e35ab90
+replace tailscale.com => github.com/darthShadow/tailscale v1.106.7-shunpike.4
 ```
 
 With `Config.GSO` on Linux, the engine sends several packets in one call and the kernel splits them (UDP GSO). Some kernel versions can damage the packets they split: Linux 7.0.0 to 7.0.10, and builds 254 to 298 of the 6.12 kernel in CentOS Stream 10, RHEL 10 and their rebuilds. On these versions the engine keeps the kernel split off, and logs a warning if `Config.Logger` is set. It reads the release of the running kernel, and on Ubuntu the version in `/proc/version_signature`. A container shares its host's kernel, so it is covered. A virtual machine reports its own kernel, so a fault in the host's kernel is not detected.
@@ -101,7 +101,7 @@ If uploads are slow while downloads are normal, set `TS_DEBUG_DISABLE_UDP_GSO=tr
 
 ## Versions and Tags
 
-Shunpike releases use `vX.Y.Z` tags. A fork tag is `<upstream version>-shunpike.<N>`: `v0.64.1-shunpike.1` is the first release over quic-go `v0.64.1`. `N` numbers the fork's releases over that upstream version. Between releases, Shunpike's `main` may pin a commit of a fork's `main` by pseudo-version. At a release, the `replace` lines name the fork tags that the release builds against, except for a fork under its fallback: its `main` sits on an upstream head commit that no upstream release carries yet, its `PATCHES.md` names that commit in its `Base:` line, and the release pins it by pseudo-version with no fork tag. Each fork's `PATCHES.md` says when its `main` may do that. Before tagging a release, run `bash scripts/check-ci.sh --release`; CI runs the same rule when it builds a tag.
+Shunpike releases use `vX.Y.Z` tags. A release candidate `vX.Y.Z-rc.N` comes before a release for programs that test it, and Go's `latest` skips it. A fork tag is `<upstream version>-shunpike.<N>`: `v0.64.1-shunpike.1` is the first release over quic-go `v0.64.1`, where `N` numbers the fork's releases over that upstream version. Shunpike's `main` and every release pin fork tags only, never commits, including when a fork sits on an unreleased upstream commit under its fallback (each fork's `PATCHES.md` states when that fallback applies).
 
 Pin a version. The Go API changes in v0.5, including `host` and `device`. The v0.5 server also accepts the coordination wire format used by v0.2 through v0.4 clients. Upgrade those clients before moving the server to v0.6, which drops that format.
 
@@ -120,7 +120,7 @@ bash scripts/verify-formal.sh
 go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 ```
 
-`scripts/check-ci.sh` checks both fork pins: `go.mod` requires quic-go and Tailscale and replaces each with its fork, at a fork tag built on the required version or at a pseudo-version, and the `replace` lines in [Using Shunpike](#using-shunpike) match `go.mod`. It also checks that `NOTICE` covers every Linux module license. With `--release`, it applies the release rule in [Versions and Tags](#versions-and-tags). `scripts/verify-formal.sh` runs the TLA+ model of the direct-path publication in `formal/path_publication` and fails when the code it models has changed since the model was last checked; its README names the covered files and the resync steps. `govulncheck` fails only when the code calls a vulnerable symbol. CI runs the full workflow on each push and pull request, and every Monday so that a new advisory shows up without a code change.
+`scripts/check-ci.sh` checks both fork pins: `go.mod` requires quic-go and Tailscale and replaces each with its fork, at a fork tag built on the required version, and the `replace` lines in [Using Shunpike](#using-shunpike) match `go.mod`. It also checks that `NOTICE` covers every Linux module license. `scripts/verify-formal.sh` runs the TLA+ model of the direct-path publication in `formal/path_publication` and fails when the code it models has changed since the model was last checked; its README names the covered files and the resync steps. `govulncheck` fails only when the code calls a vulnerable symbol. CI runs the full workflow on each push and pull request, and every Monday so that a new advisory shows up without a code change.
 
 ## License
 

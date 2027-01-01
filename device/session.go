@@ -36,6 +36,8 @@ type session interface {
 	// LocalNetworkDenied reports whether the OS denied a send to a
 	// local-network address since the last NetworkChanged.
 	LocalNetworkDenied() bool
+	// ReceiveBufferBytes is the engine's granted receive buffer, 0 if unknown.
+	ReceiveBufferBytes() int
 	// RoundTripper carries upstream requests over the engine.
 	RoundTripper() http.RoundTripper
 	// Engine is the engine itself, which speed tests dial and watch.
@@ -137,6 +139,8 @@ func (s *liveSession) Rebind() { s.eng.Rebind() }
 func (s *liveSession) RoundTripper() http.RoundTripper { return s.tr }
 
 func (s *liveSession) Engine() *engine.Engine { return s.eng }
+
+func (s *liveSession) ReceiveBufferBytes() int { return s.eng.ReceiveBufferBytes() }
 
 func (s *liveSession) SetPolicy(p engine.Policy) error { return s.tr.SetPolicy(p) }
 

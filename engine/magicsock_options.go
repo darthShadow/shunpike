@@ -44,7 +44,7 @@ func (e *Engine) configurePolicy(o *magicsock.Options) {
 	}
 	o.MaxCallMeMaybeEndpoints = protocol.MaxEndpoints
 	if s := e.config.Signaling; s != nil {
-		id := e.regionIDLocked(s.RegionID)
+		id := e.regionIDLocked(s.RegionID) // +checklocksignore: New runs this before anything else can reach e
 		o.SignalingRegions = map[int]magicsock.SignalingRegion{int(id): {Dial: func(ctx context.Context, _ string) (net.Conn, error) {
 			e.mu.RLock()
 			url := ""
@@ -115,10 +115,10 @@ func (e *Engine) directPathPublished(k key.NodePublic, p magicsock.DirectPath) i
 // last. The floor filters before that pick, so a late acknowledgment of an older
 // packet on one connection does not hide an eligible pair on another.
 //
-// magicsock calls it from a peer's probe timer with none of its locks held, and
-// may still call it after the peer is removed or the engine is closed. Both take
-// k's connections out of the registry, which is all this reads. It takes only
-// e.mu, for reading, which no holder keeps across a wait, so it does not block.
+// magicsock calls it from a peer's probe timer or on a peer event, with none of
+// its locks held, and may do so after the peer is removed or the engine closed.
+// Both take k's connections out of the registry, which is all this reads. It only
+// reads under e.mu, which no holder keeps across a wait, so it does not block.
 func (e *Engine) directPathProgress(k key.NodePublic, sentAfter time.Time) (sentAt, recvAt time.Time, ok bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -182,6 +182,10 @@ func (e *Engine) storeDirectPath(k key.NodePublic, p magicsock.DirectPath) bool 
 		lastPong = prev.lastPong
 	}
 	e.writePathLocked(k, pathStore, directPath{addr: p.Addr, disco: p.Disco, validUntil: p.ValidUntil, lastPong: lastPong}, causeNone)
+	// After the write, so a waiter that wakes reads this record.
+	if lastPong.Equal(now) {
+		e.signalPongLocked(k)
+	}
 	d := e.discovery[k]
 	// Stamp at the first direct push, independently of Path readers.
 	if d.direct.IsZero() && !d.first.IsZero() {

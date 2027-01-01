@@ -31,10 +31,13 @@ const (
 )
 
 const (
-	// probeInterval is how often Ready repeats its two-sided check.
+	// probeInterval is how often Ready repeats its two-sided check, and the
+	// least time from one ping, sent or not, to the next.
 	probeInterval = 100 * time.Millisecond
-	// pingTimeout is how long one Ready attempt waits for its pong.
-	pingTimeout = 500 * time.Millisecond
+	// pingInterval is the time from a ping that left to the next one while
+	// nothing wakes Ready: no answer to a ping and no pong published for the
+	// peer.
+	pingInterval = 500 * time.Millisecond
 )
 
 // unknownMagicIPAddr is 127.3.3.41, which usableEndpoint refuses as it refuses
@@ -60,16 +63,11 @@ func usableEndpoint(a netip.AddrPort) bool {
 	addr := a.Addr()
 	return a.IsValid() && a.Port() != 0 && !addr.IsUnspecified() && !addr.IsMulticast() && addr != tailcfg.DerpMagicIPAddr && addr != unknownMagicIPAddr
 }
-func directPong(p *ipnstate.PingResult) bool {
-	if p == nil || p.Err != "" || p.PeerRelay != "" || p.DERPRegionID != 0 {
-		return false
-	}
-	a, err := netip.ParseAddrPort(p.Endpoint)
-	return err == nil && usableEndpoint(a)
-}
 
 // leasedLocked reports whether k holds an unexpired lease on an open engine whose
 // packet permit is open. The caller holds e.mu.
+//
+// +checklocksread:e.mu
 func (e *Engine) leasedLocked(k key.NodePublic) bool {
 	p, ok := e.peerConfig[k]
 	return ok && !e.closed && time.Now().Before(p.Expires) && e.packetPermitOpen()
@@ -91,6 +89,8 @@ func (r directPath) deadline(now time.Time, monoNow mono.Time) time.Time {
 // permit, the engine and the peer's disco key all still match what magicsock
 // published it under, and ValidUntil has not passed. The caller holds e.mu and
 // returns what it reads inside the same critical section.
+//
+// +checklocksread:e.mu
 func (e *Engine) liveDirectLocked(k key.NodePublic) (directPath, bool) {
 	r, ok := e.paths[k]
 	if !ok || !e.leasedLocked(k) {
@@ -105,6 +105,8 @@ func (e *Engine) liveDirectLocked(k key.NodePublic) (directPath, bool) {
 // pruneLapsedLocked deletes every record whose ValidUntil has passed, which wakes
 // registration and advances the peer's epoch. It is how a lapse reaches
 // registration with no reader; the expiry loop calls it at each record's deadline.
+//
+// +checklocks:e.mu
 func (e *Engine) pruneLapsedLocked() {
 	monoNow := mono.Now()
 	for k, r := range e.paths {
@@ -152,6 +154,8 @@ func (e *Engine) Path(k protocol.NodeKey) PathStatus {
 // allowed it needs a status read: called with a nil sb it reports needStatus, and
 // called with the status it rechecks everything above, so a lease, permit or
 // record that changed during the unlocked read is judged on its current state.
+//
+// +checklocksread:e.mu
 func (e *Engine) pathLocked(peer key.NodePublic, sb *ipnstate.StatusBuilder) (s PathStatus, needStatus bool) {
 	if !e.leasedLocked(peer) {
 		return PathStatus{Class: PathNone}, false
@@ -175,29 +179,107 @@ func (e *Engine) pathLocked(peer key.NodePublic, sb *ipnstate.StatusBuilder) (s 
 	return s, false
 }
 
-// Ready waits for independent direct evidence in both directions. Cancellation,
-// engine closure or an absent lease prevents readiness.
+// readyLocked reports whether k is reachable directly now: a live direct path
+// whose pong time is not before since, and k's confirmation of this engine. The
+// caller holds e.mu, so all of it is one state of the engine.
+//
+// +checklocksread:e.mu
+func (e *Engine) readyLocked(k key.NodePublic, since time.Time) bool {
+	r, ok := e.liveDirectLocked(k)
+	if !ok || r.lastPong.Before(since) {
+		return false
+	}
+	c := e.peerConfig[k].Confirmation
+	return c != nil && c.Peer == e.PublicKey() && c.DiscoKey == e.DiscoKey() && usableEndpoint(c.Endpoint)
+}
+
+// awaitPong makes wake receive a value at each push that moves the pong time of
+// k's direct path, until the returned function runs. wake holds one value, so a
+// push never blocks. It takes e.mu, as the returned function does.
+func (e *Engine) awaitPong(k key.NodePublic, wake chan struct{}) (stop func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pongWaits == nil {
+		e.pongWaits = map[chan struct{}]key.NodePublic{}
+	}
+	e.pongWaits[wake] = k
+	return func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		delete(e.pongWaits, wake)
+	}
+}
+
+// signalPongLocked wakes every awaitPong of k. The caller holds e.mu.
+//
+// +checklocksread:e.mu
+func (e *Engine) signalPongLocked(k key.NodePublic) {
+	for wake, peer := range e.pongWaits {
+		if peer == k {
+			signal(wake)
+		}
+	}
+}
+
+// Ready waits for independent direct evidence in both directions: a live direct
+// path to k with a pong time from this call, and k's confirmation of this
+// engine. The pong time is when magicsock published the pong to the engine, not
+// when the reply arrived, so a reply from just before the call can count. A path
+// published on acknowledged data, with no earlier record to keep a pong time
+// from, counts the same way.
+//
+// It pings k at once. The next ping leaves 500 ms after the last one, or 100 ms
+// after it once a ping's answer or a published pong has woken Ready and k is
+// still not ready. Both run from when the last ping left, so an answer to that
+// ping that takes longer than 100 ms lets the next one leave at once. While no
+// ping can leave, for want of a lease or an open packet permit, Ready tries
+// again every 100 ms.
+//
+// magicsock gives a ping 5 s: a later reply runs no callback and establishes no
+// path. Within 15 s of its ping it still renews the path it was sent on, while
+// magicsock trusts that path, and that publication counts here. Cancelling ctx
+// or closing the engine ends the wait.
 func (e *Engine) Ready(ctx context.Context, k protocol.NodeKey) error {
-	tick := time.NewTicker(probeInterval)
-	defer tick.Stop()
+	start := time.Now()
+	peer := nodePublic(k)
+	// A ping's answer and a pong's publication of the path both send here.
+	// magicsock runs the answer on its own goroutine, so it can arrive first.
+	wake := make(chan struct{}, 1)
+	defer e.awaitPong(peer, wake)()
+	timer := time.NewTimer(probeInterval)
+	defer timer.Stop()
+	var sent time.Time    // when the last ping left, or could not
+	var gap time.Duration // how long after sent the next one may leave
 	for {
-		pingCtx, stop := context.WithTimeout(ctx, pingTimeout)
-		pong, err := e.ping(pingCtx, nodePublic(k))
-		stop()
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("two-sided direct readiness: %w", err)
+		}
+		if e.ctx.Err() != nil {
+			return net.ErrClosed
+		}
 		e.mu.RLock()
-		p, ok := e.peerConfig[nodePublic(k)]
-		reverse := p.Confirmation
-		valid := !e.closed && ok && time.Now().Before(p.Expires) && reverse != nil && reverse.Peer == e.PublicKey() && reverse.DiscoKey == e.DiscoKey() && usableEndpoint(reverse.Endpoint)
+		ready := e.readyLocked(peer, start)
 		e.mu.RUnlock()
-		if err == nil && directPong(pong) && valid && e.Path(k).Class == PathDirect {
+		if ready {
 			return nil
 		}
+		if time.Since(sent) >= gap {
+			sent, gap = time.Now(), pingInterval
+			// With no lease for k no ping leaves, and a later peer update can
+			// bring one, so that is no unanswered ping to wait out.
+			if e.sendPing(peer, func(*ipnstate.PingResult) { signal(wake) }) != nil {
+				gap = probeInterval
+			}
+		}
+		// Every probeInterval also reads what no signal announces: the peer's
+		// confirmation.
+		timer.Reset(min(probeInterval, time.Until(sent.Add(gap))))
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("two-sided direct readiness: %w", ctx.Err())
 		case <-e.ctx.Done():
-			return net.ErrClosed
-		case <-tick.C:
+		case <-wake:
+			gap = probeInterval
+		case <-timer.C:
 		}
 	}
 }

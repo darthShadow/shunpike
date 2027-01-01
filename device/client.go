@@ -347,8 +347,11 @@ func (c *Client) statusLocked() Status {
 	for _, f := range c.state.Facts(now) {
 		st.Facts = append(st.Facts, string(f))
 	}
-	if sess, ok := c.warm.Session(); ok && sess.LocalNetworkDenied() {
-		st.Facts = append(st.Facts, FactLocalNetworkDenied)
+	if sess, ok := c.warm.Session(); ok {
+		st.ReceiveBufferBytes = sess.ReceiveBufferBytes()
+		if sess.LocalNetworkDenied() {
+			st.Facts = append(st.Facts, FactLocalNetworkDenied)
+		}
 	}
 	if c.warm.StartFailed() {
 		st.Facts = append(st.Facts, FactEngineFailed)

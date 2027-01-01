@@ -75,6 +75,7 @@ func (e *Engine) SetPeers(ps []Peer) error {
 	return e.applyPeersLocked(next, now)
 }
 
+// +checklocks:e.applyMu
 func (e *Engine) applyPeersLocked(next map[key.NodePublic]Peer, now time.Time) error {
 	// An ended packet permission admits no peer, whatever the caller passes.
 	if !e.packetPermitOpen() {

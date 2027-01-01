@@ -45,14 +45,14 @@ func TestAdapterPacketLimit(t *testing.T) {
 // discarding oversized datagrams, while retaining real QUIC and magicsock I/O.
 type smallerMTUConn struct {
 	*packetConn
-	limit       int
+	limit       atomic.Int64
 	silent      bool
 	refused     atomic.Uint64
 	acceptedMax atomic.Uint64
 }
 
 func (p *smallerMTUConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	if len(b) > p.limit {
+	if int64(len(b)) > p.limit.Load() {
 		p.refused.Add(1)
 		if p.silent {
 			return len(b), nil
@@ -91,7 +91,8 @@ func TestAdapterPathMTUDiscovery(t *testing.T) {
 			if mode != "1500-link" {
 				limit = 1252
 			}
-			ap := &smallerMTUConn{packetConn: a.packets, limit: limit, silent: mode == "smaller-link-loss"}
+			ap := &smallerMTUConn{packetConn: a.packets, silent: mode == "smaller-link-loss"}
+			ap.limit.Store(int64(limit))
 			var trace Trace
 			qc := testQUICConfig(false)
 			qc.Tracer = trace.New
@@ -145,6 +146,121 @@ func TestAdapterPathMTUDiscovery(t *testing.T) {
 				if ctx.Err() != nil {
 					t.Fatalf("no larger QUIC packet: packet_max=%d, refused=%d", stats.PacketMax, ap.refused.Load())
 				}
+			}
+		})
+	}
+}
+
+// TestAdapterPathMTUShrinkMidTransfer narrows the path from 1452 bytes to 1252
+// while a response is in flight, as a change of network does. The response must
+// finish on the same connection with the sender at a size the path carries, and
+// the connection must keep serving after the path widens again.
+func TestAdapterPathMTUShrinkMidTransfer(t *testing.T) {
+	for _, mode := range []string{"EMSGSIZE", "silent-loss"} {
+		t.Run(mode, func(t *testing.T) {
+			a, b, tlsConfig := engines(t)
+			ap := &smallerMTUConn{packetConn: a.packets, silent: mode == "silent-loss"}
+			ap.limit.Store(1452)
+			prefix := bytes.Repeat([]byte("before the change "), 512)
+			suffix := bytes.Repeat([]byte("after the change "), 1<<14)
+			release := make(chan struct{})
+			var sender atomic.Pointer[quic.Conn]
+			var conns atomic.Int32
+			srv := &http3.Server{TLSConfig: tlsConfig, QUICConfig: testQUICConfig(false),
+				ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
+					conns.Add(1)
+					sender.Store(c)
+					return ctx
+				},
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write(prefix)
+					if r.URL.Path != "/gated" {
+						_, _ = w.Write(suffix)
+						return
+					}
+					w.(http.Flusher).Flush()
+					select {
+					case <-release:
+						_, _ = w.Write(suffix)
+					case <-r.Context().Done():
+					}
+				})}
+			done := make(chan error, 1)
+			go func() { done <- srv.Serve(ap) }()
+			defer func() {
+				_ = srv.Close()
+				if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+					t.Errorf("serve shutdown: %v", err)
+				}
+			}()
+			rt := testRoundTripper(t, b, a)
+			defer func() { _ = rt.Close() }()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			client := &http.Client{Transport: rt}
+			want := append(bytes.Clone(prefix), suffix...)
+			get := func(path string) *http.Response {
+				t.Helper()
+				req, err := http.NewRequestWithContext(ctx, "GET", "https://peerhttp3.invalid"+path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("GET %s: %v", path, err)
+				}
+				return res
+			}
+			transfer := func() {
+				t.Helper()
+				res := get("/whole")
+				got, err := io.ReadAll(res.Body)
+				_ = res.Body.Close()
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("body of %d bytes intact=%t: %v", len(got), bytes.Equal(got, want), err)
+				}
+			}
+
+			for {
+				transfer()
+				mtu := sender.Load().ConnectionStats().MTU
+				if ap.acceptedMax.Load() >= 1430 && mtu >= 1430 {
+					break
+				}
+				if ctx.Err() != nil {
+					t.Fatalf("the path MTU did not reach 1430: MTU %d, accepted %d", mtu, ap.acceptedMax.Load())
+				}
+			}
+
+			res := get("/gated")
+			defer func() { _ = res.Body.Close() }()
+			got := make([]byte, len(prefix))
+			if _, err := io.ReadFull(res.Body, got); err != nil {
+				t.Fatalf("read the response's start: %v", err)
+			}
+			refused := ap.refused.Load()
+			ap.limit.Store(1252)
+			close(release)
+			rest, err := io.ReadAll(res.Body)
+			got = append(got, rest...)
+			mtu := sender.Load().ConnectionStats().MTU
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("the response across the change: %d of %d bytes, intact=%t, sender MTU %d: %v", len(got), len(want), bytes.Equal(got, want), mtu, err)
+			}
+			if ap.refused.Load() == refused {
+				t.Error("the path refused no packet after it narrowed")
+			}
+			if mtu > 1252 {
+				t.Errorf("sender MTU %d after the change, want at most 1252", mtu)
+			}
+			t.Logf("sender MTU %d, %d packets refused", mtu, ap.refused.Load()-refused)
+
+			ap.limit.Store(1452)
+			for range 3 {
+				transfer()
+			}
+			if n := conns.Load(); n != 1 {
+				t.Errorf("%d connections served the transfers, want 1", n)
 			}
 		})
 	}

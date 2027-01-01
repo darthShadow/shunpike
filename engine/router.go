@@ -121,6 +121,8 @@ func (e *Engine) Handle(p Protocol, serve func(*Conn)) (unregister func(), err e
 
 // protocolNamesLocked returns the registered names in order. The caller holds
 // e.mu.
+//
+// +checklocksread:e.mu
 func (e *Engine) protocolNamesLocked() []string {
 	names := make([]string, 0, len(e.protocols))
 	for name := range e.protocols {
@@ -227,7 +229,11 @@ type DialConfig struct {
 // peer whose certificate does not match d.Pin returns an error matching
 // ErrPinMismatch and ErrTransport. A dial that this engine refuses because the
 // peer already holds as many connections as the engine allows returns an error
-// wrapping ErrTransport. A protocol name that is not 1 to 255 bytes, a pin that
+// wrapping ErrTransport. A connection that ends before the engine admits it, as
+// when the peer closes it right after the handshake, is not returned: Dial
+// returns a *CloseError for an application close, ErrProtocolRefused for a
+// refusal, ErrIdleTimeout for an idle timeout, and an error wrapping
+// ErrTransport otherwise. A protocol name that is not 1 to 255 bytes, a pin that
 // is not a base64 SHA-256 digest and a close code of 1<<62 or more return an
 // error before any packet.
 func (e *Engine) Dial(ctx context.Context, peer protocol.NodeKey, d DialConfig) (*Conn, error) {
@@ -252,11 +258,12 @@ func (e *Engine) dial(ctx context.Context, peer protocol.NodeKey, p Protocol, pi
 		return nil, fmt.Errorf("engine: dial policy: %w", err)
 	}
 	k := nodePublic(peer)
-	tr, slot, err := e.reserveDial(k)
+	tr, slot, stored, err := e.reserveDial(k)
 	if err != nil {
 		return nil, err
 	}
 	defer slot.release()
+	defer e.stopAwaiting(k, stored)
 	// Engine.Close ends a dial that started on any context.
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -268,6 +275,10 @@ func (e *Engine) dial(ctx context.Context, peer protocol.NodeKey, p Protocol, pi
 	if adjust != nil {
 		adjust(qc)
 	}
+	// While the peer has no direct path and its relayed data is denied, a flight
+	// is discarded unless magicsock still holds an address for the peer, and
+	// nothing else tells QUIC that a path came up.
+	qc.ResendHandshake = stored
 	start := time.Now()
 	raw, err := tr.Dial(dctx, Addr{Key: peer}, tlsConf, qc)
 	if err != nil {
@@ -288,24 +299,39 @@ func (e *Engine) dial(ctx context.Context, peer protocol.NodeKey, p Protocol, pi
 // reserveDial checks, under e.mu and before the dial touches the transport,
 // that the engine is open and not draining, that k holds a live lease and
 // that k holds fewer than MaxConnsPerPeer connections and handshakes, and
-// reserves a handshake slot for the dial.
-func (e *Engine) reserveDial(k key.NodePublic) (*quic.Transport, *handshakeSlot, error) {
+// reserves a handshake slot for the dial. When k's relayed data is denied, it
+// also returns the channel of awaitStore, which the dial hands to
+// stopAwaiting; otherwise that channel is nil.
+func (e *Engine) reserveDial(k key.NodePublic) (*quic.Transport, *handshakeSlot, chan struct{}, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	switch {
 	case e.draining || e.closed:
-		return nil, nil, ErrShutdown
+		return nil, nil, nil, ErrShutdown
 	case !e.leasedLocked(k):
-		return nil, nil, ErrNoLease
+		return nil, nil, nil, ErrNoLease
 	case e.peerConnCountLocked(k)+e.handshaking[k] >= e.maxConnsPerPeer():
-		return nil, nil, errPeerCap()
+		return nil, nil, nil, errPeerCap()
 	}
-	return e.dialTransportLocked(), e.reserveHandshakeLocked(k), nil
+	var stored chan struct{}
+	if !e.relayedDataAllowed(nodeKey(k)) {
+		stored = e.links.awaitStore(k)
+	}
+	return e.dialTransportLocked(), e.reserveHandshakeLocked(k), stored, nil
+}
+
+// stopAwaiting ends the values on a channel reserveDial returned.
+func (e *Engine) stopAwaiting(k key.NodePublic, stored chan struct{}) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.links.stopAwaiting(k, stored)
 }
 
 // dialTransportLocked returns the engine's QUIC transport, creating it at the
 // first dial of an engine without Serve. quic-go starts nothing until the
 // transport's first dial. The caller holds e.mu.
+//
+// +checklocks:e.mu
 func (e *Engine) dialTransportLocked() *quic.Transport {
 	if e.transport == nil {
 		e.transport = &quic.Transport{Conn: e.packets}

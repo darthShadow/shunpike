@@ -1,41 +1,33 @@
 #!/usr/bin/env bash
 # Checks the fork pins in go.mod, their copy in README.md, and NOTICE.
 #
-#   bash scripts/check-ci.sh            the rules for every commit
-#   bash scripts/check-ci.sh --release  also the release rule; CI applies it when it builds a tag (GITHUB_REF_TYPE=tag)
+#   bash scripts/check-ci.sh
 #
-# Each fork module needs a requirement and a replace to its darthShadow fork. The replace version is either a fork tag
-# vX.Y.Z-shunpike.N whose vX.Y.Z equals the requirement (v1.106.1-shunpike.9 is built on v1.106.1), or a Go
-# pseudo-version, which is checked for its form only. The release rule refuses a pseudo-version unless the pinned fork's
-# PATCHES.md names an upstream head commit in its Base: line, not a release: that fork is under its fallback and has no
-# tag to pin. A replace of one version of a fork module fails: Go would build that one instead of the checked pin. The
-# pins come from go.mod itself, and GOWORK=off keeps a go.work from changing the fork the release rule reads, so a bump
-# needs no edit here.
+# Each fork module needs a requirement and a replace to its darthShadow fork at a fork tag vX.Y.Z-shunpike.N whose
+# vX.Y.Z equals the requirement (v1.106.1-shunpike.9 is built on v1.106.1). A pin that names a commit, such as a Go
+# pseudo-version, fails. A replace of one version of a fork module fails: Go would build that one instead of the checked
+# pin. The examples module builds against its own go.mod, as Go ignores the replace lines of ../go.mod, so
+# examples/go.mod needs the same requirement and the same one replace for each fork module. The pins come from go.mod
+# itself, so a bump needs no edit here. GOWORK=off keeps a go.work from changing the modules that the go commands below
+# load.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export GOWORK=off
 
-release=0
-case ${1:-} in
-'') ;;
---release) release=1 ;;
-*)
-  printf 'usage: bash scripts/check-ci.sh [--release]\n' >&2
+[ $# -eq 0 ] || {
+  printf 'usage: bash scripts/check-ci.sh\n' >&2
   exit 2
-  ;;
-esac
-[ "${GITHUB_REF_TYPE:-}" != tag ] || release=1
-[ $release = 0 ] || printf 'Release rule on: a fork pin must be a fork tag unless the fork is under its fallback.\n'
+}
 
-# Go's pseudo-version pattern (golang.org/x/mod/module/pseudo.go), in ERE.
-pseudo='^v[0-9]+\.(0\.0-|[0-9]+\.[0-9]+-([^+]*\.)?0\.)[0-9]{14}-[A-Za-z0-9]+(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 tag='^(v[0-9]+\.[0-9]+\.[0-9]+)-shunpike\.[0-9]+$'
 
+# mod_lines [FILE]: the requirements and replaces of go.mod, or of FILE.
 # `go mod edit -json` indents with tabs: the Require and Replace lists sit under one-tab keys, their entries under two
 # tabs. The awk prints "require|path|version" for each requirement, "replace|old path|new path|new version" for each
 # replace of a whole module (no old version; the new version is empty for a directory), and "versioned|old path|old
 # version" for each replace of one version.
-mod=$(go mod edit -json | awk '
+mod_lines() {
+  go mod edit -json "$@" | awk '
 function val(s) { sub(/^[^:]*: "/, "", s); sub(/".*$/, "", s); return s }
 /^\t"[A-Za-z]+":/ {
   sec = ""
@@ -57,7 +49,10 @@ sec == "replace" {
   else if ($0 ~ /^\t\t\}/ && oldver == "") printf "replace|%s|%s|%s\n", old, new, newver
   else if ($0 ~ /^\t\t\}/) printf "versioned|%s|%s\n", old, oldver
 }
-')
+'
+}
+mod=$(mod_lines)
+examples=$(mod_lines examples/go.mod)
 
 fail() {
   printf '%s\n' "$1" >&2
@@ -70,23 +65,9 @@ readme_pin() {
     in_sec && $1 == "replace" && $2 == m && $3 == "=>" {print $4 " " $5; exit}' README.md
 }
 
-# base_token MODULE: the backticked token of the first Base: line in the pinned fork's PATCHES.md, read from the
-# module's directory (downloaded first when the module cache lacks it); empty when there is none.
-base_token() {
-  local dir
-  dir=$(go list -mod=readonly -m -f '{{.Dir}}' "$1" 2>/dev/null) || dir=""
-  if [ -z "$dir" ] || [ ! -d "$dir" ]; then
-    go mod download "$1" >&2 || { printf 'go mod download %s failed\n' "$1" >&2; exit 2; }
-    dir=$(go list -mod=readonly -m -f '{{.Dir}}' "$1") || { printf 'go list -m %s failed\n' "$1" >&2; exit 2; }
-  fi
-  [ -f "$dir/PATCHES.md" ] || return 0
-  local bq
-  bq=$(printf '\140') # a backtick
-  { grep -m1 -oE "Base: [A-Za-z-]+ ${bq}[^${bq}]+${bq}" "$dir/PATCHES.md" || true; } | awk -F "$bq" '{print $2}'
-}
-
 check_fork() { # MODULE FORK
-  local module=$1 want="github.com/darthShadow/$2" required versioned pin replace_path replace_version readme base
+  local module=$1 want="github.com/darthShadow/$2" required versioned pin replace_path replace_version readme
+  local root_lines example_lines
   required=$(awk -F'|' -v m="$module" '$1 == "require" && $2 == m {print $3; exit}' <<<"$mod")
   versioned=$(awk -F'|' -v m="$module" '$1 == "versioned" && $2 == m {print $3; exit}' <<<"$mod")
   pin=$(awk -F'|' -v m="$module" '$1 == "replace" && $2 == m {print $3 "|" $4; exit}' <<<"$mod")
@@ -96,11 +77,11 @@ check_fork() { # MODULE FORK
   [ -z "$versioned" ] ||
     fail "go.mod has a replace for $module $versioned only; want one replace of the whole module to $want"
   [ -n "$replace_path" ] ||
-    fail "go.mod has no replace for $module; want $want at a vX.Y.Z-shunpike.N tag or a pseudo-version"
-  if [ "$replace_path" != "$want" ] || ! [[ $replace_version =~ $tag || $replace_version =~ $pseudo ]]; then
-    fail "$module is replaced by $replace_path${replace_version:+ $replace_version}; want $want at a vX.Y.Z-shunpike.N tag or a pseudo-version"
+    fail "go.mod has no replace for $module; want $want at a vX.Y.Z-shunpike.N tag"
+  if [ "$replace_path" != "$want" ] || ! [[ $replace_version =~ $tag ]]; then
+    fail "$module is replaced by $replace_path${replace_version:+ $replace_version}; want $want at a vX.Y.Z-shunpike.N tag, never a commit"
   fi
-  if [[ $replace_version =~ $tag ]] && [ "$required" != "${BASH_REMATCH[1]}" ]; then
+  if [ "$required" != "${BASH_REMATCH[1]}" ]; then
     fail "$module requirement is $required; its replace tag $replace_version names upstream ${BASH_REMATCH[1]}"
   fi
   printf '%s requirement: %s\n' "$module" "$required"
@@ -111,19 +92,22 @@ check_fork() { # MODULE FORK
   [ "$readme" = "$replace_path $replace_version" ] ||
     fail "README.md replaces $module with $readme; go.mod has $replace_path $replace_version"
 
-  if [ $release = 1 ] && ! [[ $replace_version =~ $tag ]]; then
-    base=$(base_token "$module")
-    [ -n "$base" ] || fail "$module: the pinned fork's PATCHES.md has no Base: line"
-    if [[ $base =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      fail "$module is replaced by pseudo-version $replace_version; a shunpike release needs a vX.Y.Z-shunpike.N tag"
-    fi
-    printf '%s: the pinned fork is under its fallback (Base: %s), so a pseudo-version is allowed.\n' "$module" "$base"
-  fi
+  # The root's lines passed above, so equal lines are one requirement and one replace of the whole module at a tag.
+  root_lines=$(awk -F'|' -v m="$module" '$2 == m' <<<"$mod")
+  example_lines=$(awk -F'|' -v m="$module" '$2 == m' <<<"$examples")
+  [ "$example_lines" = "$root_lines" ] || {
+    example_lines=${example_lines//|/ }
+    fail "examples/go.mod differs from go.mod for $module.
+go.mod has:
+${root_lines//|/ }
+examples/go.mod has:
+${example_lines:-nothing}"
+  }
 }
 
 check_fork github.com/quic-go/quic-go quic-go
 check_fork tailscale.com tailscale
-printf 'README.md replace lines match go.mod.\n'
+printf 'README.md and examples/go.mod match go.mod on both forks.\n'
 
 inventory=$(go run scripts/licenses.go)
 printf '%s\n' "$inventory" | sed -n '/^Module: /p' | while IFS= read -r module; do

@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -161,4 +163,83 @@ func panicValue(f func()) (v any) {
 	defer func() { v = recover() }()
 	f()
 	return nil
+}
+
+// A stream whose data and end have all arrived is still read in full after the
+// connection closes, whichever end closed it. A stream still open returns the
+// close error instead.
+func TestStreamReadCompleteAfterClose(t *testing.T) {
+	for _, finished := range []bool{true, false} {
+		for _, closer := range []string{"reader", "writer"} {
+			t.Run(fmt.Sprintf("finished=%t,closed_by_%s", finished, closer), func(t *testing.T) {
+				rig := newRig(t, rigOpts{})
+				accepted := make(chan *Conn, 1)
+				mustHandle(t, rig.host, echoProto, func(c *Conn) {
+					accepted <- c
+					holdHandler(c)
+				})
+				ctx := routerCtx(t)
+				writer := rig.mustDial(t, ctx, echoProto)
+				var reader *Conn
+				select {
+				case reader = <-accepted:
+				case <-ctx.Done():
+					t.Fatal("the connection was not accepted")
+				}
+				out, err := writer.OpenStream(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := out.Write([]byte("ok")); err != nil {
+					t.Fatal(err)
+				}
+				if finished {
+					if err := out.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				in, err := reader.AcceptStream(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := in.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				// Peek returns once the bytes, and for a finished stream their end,
+				// are in the stream's buffer, and consumes nothing.
+				peek, wantErr := make([]byte, 2), error(nil)
+				if finished {
+					peek, wantErr = make([]byte, 3), io.EOF
+				}
+				if n, err := in.raw.Peek(peek); n != 2 || !errors.Is(err, wantErr) {
+					t.Fatalf("Peek = %d, %v; want 2, %v", n, err, wantErr)
+				}
+
+				closing := writer
+				if closer == "reader" {
+					closing = reader
+				}
+				if err := closing.Close(echoProto.CloseCode, "done"); err != nil {
+					t.Fatalf("Close = %v", err)
+				}
+				select {
+				case <-reader.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Fatal("the reader's connection did not end")
+				}
+
+				got, err := io.ReadAll(in)
+				if finished {
+					if err != nil || string(got) != "ok" {
+						t.Errorf("read after the close = %q, %v; want %q and the end of the stream", got, err, "ok")
+					}
+					return
+				}
+				var closed *CloseError
+				if !errors.As(err, &closed) || closed.Code != echoProto.CloseCode || closed.Remote != (closer == "writer") {
+					t.Errorf("read of an open stream after the close = %q, %v; want the close error", got, err)
+				}
+			})
+		}
+	}
 }

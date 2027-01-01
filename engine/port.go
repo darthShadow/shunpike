@@ -100,6 +100,8 @@ func (e *Engine) Rebind() {
 
 // renewNetworkLocked ends the network context and starts the next one. The
 // caller holds e.mu.
+//
+// +checklocks:e.mu
 func (e *Engine) renewNetworkLocked() {
 	e.endNetwork()
 	e.network, e.endNetwork = context.WithCancel(context.Background())
@@ -108,6 +110,8 @@ func (e *Engine) renewNetworkLocked() {
 // dropConfirmationsLocked forgets every direct path the engine holds, which
 // advances the epoch of each peer that had one, and the peers' leased
 // confirmations.
+//
+// +checklocks:e.mu
 func (e *Engine) dropConfirmationsLocked() {
 	for k := range e.paths {
 		e.writePathLocked(k, pathRemove, directPath{}, causeRebind)
@@ -120,6 +124,8 @@ func (e *Engine) dropConfirmationsLocked() {
 
 // resetRTTLocked forgets every peer's minimum round trip: the socket changed, so
 // the old minimum describes a path that is gone.
+//
+// +checklocks:e.mu
 func (e *Engine) resetRTTLocked() {
 	for k, d := range e.discovery {
 		d.minRTT, d.rttAt = 0, netip.AddrPort{}

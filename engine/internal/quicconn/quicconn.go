@@ -3,8 +3,8 @@
 // raw QUIC connection, a dial that takes a QUIC configuration adjustment, the
 // engine's drain channel and its error translation, none of which package
 // engine exports, because the engine's API holds no quic-go type. It also gives
-// them the lease check of a connection's peer and the signals that connections
-// opened before may be dead.
+// them the lease check of a connection's peer, the signals that connections
+// opened before may be dead, and the engine's record of who installed its peers.
 //
 // Go's internal rule limits importers to engine/..., and this package imports
 // no engine package: engine registers its functions in init, so there is no
@@ -14,11 +14,20 @@ package quicconn
 
 import (
 	"context"
+	"sync"
 
 	"github.com/quic-go/quic-go"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
+
+// InstallRecord says whose peers an engine has, for callers that take turns on
+// one engine, such as successive coordination runs. Each holds Mu while it
+// replaces or removes the peers. The zero value is ready.
+type InstallRecord struct {
+	Mu     sync.Mutex
+	Number uint64 // the number of the caller that installed the peers; zero before the first
+}
 
 // Hooks are the functions package engine registers once, in init.
 type Hooks struct {
@@ -35,6 +44,8 @@ type Hooks struct {
 	Network func(eng any) context.Context
 	// Rebound returns a context that ends at the *engine.Engine's next Rebind.
 	Rebound func(eng any) context.Context
+	// Installed returns the InstallRecord of a *engine.Engine.
+	Installed func(eng any) *InstallRecord
 	// LeaseHeld reports whether the peer of a *engine.Conn still holds a lease
 	// on its engine.
 	LeaseHeld func(conn any) bool
@@ -68,6 +79,9 @@ func Network(eng any) context.Context { return hooks.Network(eng) }
 // connection over them that was idle or waiting then may be dead with nothing to
 // say so.
 func Rebound(eng any) context.Context { return hooks.Rebound(eng) }
+
+// Installed returns eng's InstallRecord, which lives as long as eng.
+func Installed(eng any) *InstallRecord { return hooks.Installed(eng) }
 
 // LeaseHeld reports whether the peer of conn, a *engine.Conn, still holds a
 // lease.

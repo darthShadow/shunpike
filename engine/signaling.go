@@ -30,7 +30,8 @@ func secureURL(raw string) error {
 // WebSocketDialer returns a binary DERP stream dialer. Each attempt calls headers
 // afresh; its errors are wrapped. HTTPS, TLS verification and no redirects apply.
 // The dialer uses no proxy and reads no environment variable.
-// A nil headers function supplies no credential headers. The caller closes streams.
+// A nil headers function supplies no credential headers. The caller closes streams;
+// Close drops the connection without a WebSocket close handshake.
 func WebSocketDialer(tlsConfig *tls.Config, headers func(context.Context) (http.Header, error)) func(ctx context.Context, url string) (net.Conn, error) {
 	return WebSocketDialerWithStatus(tlsConfig, headers, nil)
 }
@@ -75,6 +76,16 @@ func WebSocketDialerWithStatus(tlsConfig *tls.Config, headers func(context.Conte
 			_ = c.CloseNow()
 			return nil, errors.New("signaling requires derp subprotocol")
 		}
-		return wsconn.NetConn(context.Background(), c, websocket.MessageBinary, url), nil
+		return &signalingStream{Conn: wsconn.NetConn(context.Background(), c, websocket.MessageBinary, url), socket: c}, nil
 	}
 }
+
+// signalingStream drops the WebSocket on Close. The close handshake first reads
+// the rest of a partly read message with no deadline, and derphttp.Client closes
+// its stream while it holds its lock.
+type signalingStream struct {
+	net.Conn
+	socket *websocket.Conn
+}
+
+func (s *signalingStream) Close() error { return s.socket.CloseNow() }

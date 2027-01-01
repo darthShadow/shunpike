@@ -55,8 +55,9 @@ func (c *Conn) Protocol() string { return c.proto.Name }
 func (c *Conn) Dialed() bool { return c.dialed }
 
 // Context ends when the connection closes. Its cause is a *CloseError for
-// an application close, ErrIdleTimeout for an idle timeout, and an error
-// wrapping ErrTransport otherwise.
+// an application close, ErrIdleTimeout for an idle timeout,
+// ErrProtocolRefused for a refusal, and an error wrapping ErrTransport
+// otherwise.
 func (c *Conn) Context() context.Context { return c.ctx }
 
 // Draining is closed when Engine.Shutdown starts. A handler finishes its
@@ -84,9 +85,15 @@ func (c *Conn) AcceptStream(ctx context.Context) (*Stream, error) {
 
 // SendDatagram returns ErrNoDatagrams unless both ends enabled datagrams,
 // and a *DatagramTooLargeError for a datagram above the path's limit. quic-go
-// checks only the peer's support, so the engine checks this end's too. Once 32
-// datagrams are queued, it waits with no context until a slot frees or the
-// connection closes, so call it off a fixed-rate loop.
+// checks only the peer's support, so the engine checks this end's too. The
+// usable datagram size starts from the 1200-byte initial QUIC packet size
+// minus packet header and tag overhead, and can drop back to that floor after
+// an outage or a path MTU shrink, causing larger datagrams to return
+// *DatagramTooLargeError. After a brief outage the limit usually climbs back
+// as path MTU discovery re-probes; on a narrower path it stays low once
+// discovery finishes, because discovery does not re-probe until another reset.
+// Once 32 datagrams are queued, it waits with no context until a slot frees or
+// the connection closes, so call it off a fixed-rate loop.
 func (c *Conn) SendDatagram(b []byte) error {
 	if !c.datagrams {
 		return ErrNoDatagrams
@@ -167,14 +174,23 @@ func checkCode(code uint64) error {
 	return nil
 }
 
-// probeNow asks the connection to send a path probe at once.
+// probeNow notifies the connection that the peer's direct path was validated
+// or switched. It calls quic.Conn.ProbeNow to send PTO probes in backoff and
+// acknowledge recent 1-RTT packets; see ProbeNow for its limits.
 func (c *Conn) probeNow() { c.raw.ProbeNow() }
 
-// Stream is one bidirectional QUIC stream. Read and Write return a
-// *StreamError after a reset.
+// Stream is one bidirectional QUIC stream. Write returns a *StreamError after
+// a reset, and Read does too unless all stream data through FIN had already
+// arrived before a peer reset (see Read).
 type Stream struct{ raw *quic.Stream }
 
-// Read reads stream data. It returns io.EOF after the peer closes its write side.
+// Read reads stream data. It returns io.EOF after the peer closes its write
+// side. If all stream bytes through the peer's FIN have already arrived before
+// the connection closes (including a local Conn.Close) or before a peer reset,
+// Read still delivers those remaining bytes followed by io.EOF. If the stream
+// is incomplete, Read returns the close or reset error instead. A local
+// CancelRead (including HTTP/3 request cancellation) still stops reads
+// immediately.
 func (s *Stream) Read(p []byte) (int, error) {
 	n, err := s.raw.Read(p)
 	return n, translateError(err)
@@ -248,6 +264,7 @@ func init() {
 			defer e.mu.RUnlock()
 			return e.rebound
 		},
+		Installed: func(eng any) *quicconn.InstallRecord { return &eng.(*Engine).installed },
 		LeaseHeld: func(conn any) bool {
 			c := conn.(*Conn)
 			return c.e.IsPeer(c.Peer())

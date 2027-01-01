@@ -28,6 +28,7 @@ import (
 	"tailscale.com/wgengine/magicsock"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
+	"github.com/darthShadow/shunpike/engine/internal/quicconn"
 )
 
 // NodePrivate holds a clamped X25519 scalar. Its zero value is unconfigured.
@@ -71,7 +72,11 @@ func nodePublic(k protocol.NodeKey) key.NodePublic    { return key.NodePublicFro
 func discoPublic(k protocol.DiscoKey) key.DiscoPublic { return key.DiscoPublicFromRaw32(mem.B(k[:])) }
 
 // Signaling supplies the only connection path to the engine's home region.
-// Dial receives an empty URL until a listed region supplies one.
+// Dial receives an empty URL until a listed region supplies one. The Close of a
+// stream from Dial must not wait for the peer, because the engine calls it while
+// it holds a lock that its signaling sends and receives take. Close must end the
+// Reads and Writes that are blocked, and may be called more than once, also at
+// the same time. The streams of [WebSocketDialer] meet this.
 type Signaling struct {
 	RegionID int
 	Dial     func(ctx context.Context, url string) (net.Conn, error)
@@ -178,8 +183,9 @@ type directDiscovery struct {
 // validUntil is absolute as magicsock pushed it, and zero means none: it is the
 // one bound on the record's life, the end of magicsock's silence window. lastPong
 // is the wall time of the last direct push that a pong made, which
-// LiveConfirmations reports: a push on acknowledged data (FromProgress) keeps
-// it, or sets it if the path has no record, and a hold never moves it.
+// LiveConfirmations reports and Ready requires: a push on acknowledged data
+// (FromProgress) keeps it, or sets it if the path has no record, and a hold
+// never moves it.
 type directPath struct {
 	addr       netip.AddrPort
 	disco      key.DiscoPublic
@@ -192,68 +198,103 @@ type directPath struct {
 type Engine struct {
 	config  Config
 	private NodePrivate
+	// magic is set once, in New, and read without mu, so it carries no lock mark.
 	magic   *magicsock.Conn
 	disco   discoConn
 	packets *packetConn
 	// packetsPtr is packets, set before the network comes up, for callbacks
 	// that magicsock makes from its own goroutines.
-	packetsPtr      atomic.Pointer[packetConn]
-	bus             *eventbus.Bus
-	health          *health.Tracker
-	monitor         *netmon.Monitor
-	unregister      func()
-	ctx             context.Context
-	cancel          context.CancelFunc
-	workers         sync.WaitGroup
-	mu              sync.RWMutex // never held while calling into magicsock; see directPathPublished
-	applyMu         sync.Mutex
-	peers           map[key.NodePublic]tailcfg.NodeView
-	peerConfig      map[key.NodePublic]Peer
-	paths           map[key.NodePublic]directPath
-	discovery       map[key.NodePublic]directDiscovery
-	links           linkState // path epochs, relay-refusal marks and watchers; see link.go
-	regions         []protocol.Region
+	packetsPtr atomic.Pointer[packetConn]
+	bus        *eventbus.Bus
+	health     *health.Tracker
+	monitor    *netmon.Monitor
+	unregister func()
+	ctx        context.Context
+	cancel     context.CancelFunc
+	workers    sync.WaitGroup
+	mu         sync.RWMutex // never held while calling into magicsock; see directPathPublished
+	applyMu    sync.Mutex
+	// +checklocks:mu
+	peers map[key.NodePublic]tailcfg.NodeView
+	// +checklocks:mu
+	peerConfig map[key.NodePublic]Peer
+	// +checklocks:mu
+	paths map[key.NodePublic]directPath
+	// +checklocks:mu
+	discovery map[key.NodePublic]directDiscovery
+	// +checklocks:mu
+	links linkState // path epochs, relay-refusal marks and watchers; see link.go
+	// +checklocks:mu
+	pongWaits map[chan struct{}]key.NodePublic // awaitPong's channels and their peers
+	// +checklocks:mu
+	regions []protocol.Region
+	// +checklocks:mu
 	regionIDs       map[int]tailcfg.DERPRegionID
 	endpointChanged chan struct{}
 	leaseChanged    chan struct{}
-	endpoints       []tailcfg.Endpoint
-	lastPort        uint16
+	// +checklocks:mu
+	endpoints []tailcfg.Endpoint
+	// +checklocks:mu
+	lastPort uint16
+	// +checklocks:mu
 	portDriftLogged bool
 	timerWake       func() // observes deadline firings in clock-controlled tests
 	permitEnded     atomic.Bool
 	once            sync.Once
-	closed          bool
-	closeErr        error
+	// +checklocks:mu
+	closed   bool
+	closeErr error
 
 	// The QUIC endpoint. transport is created in New when Config.Serve is set
 	// and at the first Dial otherwise; listener exists only with Serve. They
 	// and the fields below are guarded by mu.
+	// +checklocks:mu
 	transport *quic.Transport
-	listener  *quic.Listener
+	// +checklocks:mu
+	listener *quic.Listener
+	// +checklocks:mu
 	protocols map[string]*protocolEntry
 	// peerConns is the registry of admitted connections by peer; connCount is
 	// their number. handshaking counts each peer's handshakes in flight.
-	peerConns   map[key.NodePublic]map[ConnID]*Conn
-	connCount   int
+	// +checklocks:mu
+	peerConns map[key.NodePublic]map[ConnID]*Conn
+	// +checklocks:mu
+	connCount int
+	// +checklocks:mu
 	handshaking map[key.NodePublic]int
-	nextConnID  ConnID
+	// +checklocks:mu
+	nextConnID ConnID
 	// draining is set when Shutdown starts, and drainingCh closes with it.
 	// drained closes once the engine is draining or closed and the registry
 	// is empty.
-	draining   bool
+	// +checklocks:mu
+	draining bool
+	// drainingCh is made with the engine and never replaced, so it carries no
+	// lock mark.
 	drainingCh chan struct{}
 	// network ends when the TCP connections opened before may be dead, and
 	// rebound at the next Rebind; each is then replaced, and its cancel function
 	// ends it. All are guarded by mu. See quicconn.Network and quicconn.Rebound.
-	network       context.Context
-	endNetwork    context.CancelFunc
-	rebound       context.Context
-	endRebound    context.CancelFunc
-	drained       chan struct{}
+	// +checklocks:mu
+	network context.Context
+	// +checklocks:mu
+	endNetwork context.CancelFunc
+	// +checklocks:mu
+	rebound context.Context
+	// +checklocks:mu
+	endRebound context.CancelFunc
+	// drained is made with the engine and never replaced, so it carries no lock
+	// mark.
+	drained chan struct{}
+	// +checklocks:mu
 	drainedClosed bool
 	// handlers tracks the goroutines running protocol handlers, apart from
 	// workers, which tracks the engine's own loops.
+	// handlers and installed carry no lock mark: a WaitGroup and an InstallRecord
+	// synchronize themselves.
 	handlers sync.WaitGroup
+	// installed is for the coordination clients; see quicconn.Installed.
+	installed quicconn.InstallRecord
 }
 
 // New validates c and opens ordinary UDP sockets. It returns ErrPortUnavailable
@@ -297,7 +338,8 @@ func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("network monitor: %w", err)
 	}
-	opts := magicsock.Options{Metrics: metrics, DisablePortMapper: !c.PortMapping || c.StaticNetwork, EventBus: e.bus, NetMon: e.monitor, HealthTracker: e.health, Logf: logf, Port: c.Port, EndpointsFunc: e.endpointsUpdated, ControlKnobs: offloadKnobs(c.GSO, c.Logger)}
+	knobs := offloadKnobs(c.GSO, c.Logger)
+	opts := magicsock.Options{Metrics: metrics, DisablePortMapper: !c.PortMapping || c.StaticNetwork, EventBus: e.bus, NetMon: e.monitor, HealthTracker: e.health, Logf: logf, Port: c.Port, EndpointsFunc: e.endpointsUpdated, ControlKnobs: knobs}
 	e.configurePolicy(&opts)
 	if c.TestOnlyPacketListener != nil {
 		opts.TestOnlyPacketListener = adaptPacketListener(c.TestOnlyPacketListener)
@@ -341,7 +383,8 @@ func New(ctx context.Context, c Config) (_ *Engine, retErr error) {
 		return nil, fmt.Errorf("pinned magicsock receive functions: %w", err)
 	}
 	e.packetsPtr.Store(e.packets)
-	e.packets.SetGSO(c.GSO)
+	// No trains on a kernel whose UDP GSO the knobs turn off.
+	e.packets.SetGSO(c.GSO && knobs == nil)
 	e.magic.SetNetworkUp(true)
 	if err := e.magic.SetPrivateKey(c.PrivateKey.private()); err != nil {
 		return nil, err
@@ -381,6 +424,13 @@ func (e *Engine) PublicKey() protocol.NodeKey { return e.private.Public() }
 func (e *Engine) DiscoKey() protocol.DiscoKey {
 	return discoKey(e.disco.DiscoPublicKey())
 }
+
+// ReceiveBufferBytes returns the receive buffer the operating system says it
+// granted the engine's UDP socket, read when the socket was bound or last bound
+// again: the smallest among the IPv4 sockets, or with none the IPv6 socket's.
+// Linux reports twice the size it makes usable for data, as its bookkeeping
+// shares the buffer. It is 0 when unknown, as after Close.
+func (e *Engine) ReceiveBufferBytes() int { return e.magic.ReceiveBufferBytes() }
 
 // LocalPort returns the port the engine's IPv4 UDP socket is bound to.
 func (e *Engine) LocalPort() uint16 { return e.magic.LocalPort() }

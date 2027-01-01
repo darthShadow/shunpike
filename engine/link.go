@@ -157,6 +157,9 @@ type peerLink struct {
 	cause pathCause
 	// refused is set by the first relay refusal since epoch began.
 	refused bool
+	// dials holds the channels awaitStore gave that stopAwaiting has not taken
+	// back.
+	dials map[chan struct{}]struct{}
 }
 
 // linkWatcher is one WatchLinks subscriber. dirty is guarded by Engine.mu; wake
@@ -168,6 +171,10 @@ type linkWatcher struct {
 
 // linkState is the engine's path epochs, relay-refusal marks and watchers. It
 // is guarded by Engine.mu, and its zero value is ready.
+//
+// Neither these fields nor those of peerLink and linkWatcher carry a lock
+// mark: the checker cannot name Engine.mu from these types. The mark on
+// Engine.links checks only the accesses that go through that field.
 type linkState struct {
 	// next is the engine-wide epoch counter. Epochs are values of it, so one
 	// never repeats, whichever peer holds it.
@@ -187,6 +194,27 @@ func (s *linkState) peer(k key.NodePublic) *peerLink {
 		s.peers[k] = pl
 	}
 	return pl
+}
+
+// awaitStore returns a channel that receives a value at each store of a direct
+// path to k that advances its epoch, until stopAwaiting or k leaves the peer
+// set. It holds one value, so a store never blocks. The caller holds Engine.mu.
+func (s *linkState) awaitStore(k key.NodePublic) chan struct{} {
+	pl := s.peer(k)
+	if pl.dials == nil {
+		pl.dials = map[chan struct{}]struct{}{}
+	}
+	stored := make(chan struct{}, 1)
+	pl.dials[stored] = struct{}{}
+	return stored
+}
+
+// stopAwaiting ends the values awaitStore's channel receives. The caller holds
+// Engine.mu.
+func (s *linkState) stopAwaiting(k key.NodePublic, stored chan struct{}) {
+	if pl := s.peers[k]; pl != nil {
+		delete(pl.dials, stored)
+	}
 }
 
 // advance gives k the next epoch and clears its refusal mark.
@@ -226,8 +254,11 @@ func (s *linkState) forget(k key.NodePublic) {
 // writePathLocked is the only writer of e.paths: a store, a hold or a removal.
 // When the write creates, replaces, revives or removes a record it advances k's
 // epoch, records the cause of a removal, wakes registration and marks k dirty
-// for watchers, all under e.mu and without blocking. It reports whether the
-// epoch advanced. The caller holds e.mu.
+// for watchers, all under e.mu and without blocking. A store that advances the
+// epoch also sends on k's awaitStore channels. It reports whether the epoch
+// advanced. The caller holds e.mu.
+//
+// +checklocks:e.mu
 func (e *Engine) writePathLocked(k key.NodePublic, op pathOp, r directPath, cause pathCause) (advanced bool) {
 	switch op {
 	case pathHold:
@@ -238,7 +269,11 @@ func (e *Engine) writePathLocked(k key.NodePublic, op pathOp, r directPath, caus
 		e.paths[k] = r
 		advanced = !live || prev.addr != r.addr || prev.disco != r.disco
 		if advanced {
-			e.links.peer(k).cause = causeNone
+			pl := e.links.peer(k)
+			pl.cause = causeNone
+			for stored := range pl.dials {
+				signal(stored)
+			}
 		}
 	case pathRemove:
 		if _, ok := e.paths[k]; !ok {
@@ -283,6 +318,8 @@ func (e *Engine) noteRelayRefusal(k key.NodePublic) {
 // noPathLocked is the first reason that applies to k, given its path s, in the
 // order the NoPathReason constants list. It is empty for a direct path. The
 // caller holds e.mu.
+//
+// +checklocksread:e.mu
 func (e *Engine) noPathLocked(k key.NodePublic, s PathStatus) NoPathReason {
 	if s.Class == PathDirect {
 		return ""
@@ -302,6 +339,8 @@ func (e *Engine) noPathLocked(k key.NodePublic, s PathStatus) NoPathReason {
 }
 
 // noLeaseLocked reports that the engine is closed or k holds no unexpired lease.
+//
+// +checklocksread:e.mu
 func (e *Engine) noLeaseLocked(k key.NodePublic) bool {
 	p, ok := e.peerConfig[k]
 	return e.closed || !ok || !time.Now().Before(p.Expires)
@@ -310,6 +349,8 @@ func (e *Engine) noLeaseLocked(k key.NodePublic) bool {
 // discoChangedLocked reports that k's record was published under a discovery
 // key k no longer has, or that the last removal was SetPeers dropping it for
 // that reason and no record has been stored since.
+//
+// +checklocksread:e.mu
 func (e *Engine) discoChangedLocked(k key.NodePublic, pl *peerLink) bool {
 	if pl != nil && pl.cause == causeDiscoChanged {
 		return true
@@ -324,6 +365,8 @@ func (e *Engine) discoChangedLocked(k key.NodePublic, pl *peerLink) bool {
 // linkLocked reads k's link, without connections or relayed counts, under e.mu.
 // Called with a nil sb it reports needStatus when the path needs magicsock's
 // status; called with the status it rechecks everything, as pathLocked does.
+//
+// +checklocksread:e.mu
 func (e *Engine) linkLocked(k key.NodePublic, sb *ipnstate.StatusBuilder) (l Link, leased, needStatus bool) {
 	s, need := e.pathLocked(k, sb)
 	if need {
@@ -383,9 +426,11 @@ func (e *Engine) Link(peer protocol.NodeKey) Link {
 // left or changed discovery key, or its data was first refused a relay in its
 // current epoch. It sends no event for the state at the call, so a reader that
 // needs it starts the watch first and then reads Link. A reader that falls
-// behind gets the latest state of each changed peer, never a superseded one,
-// and never slows the engine; it may get a peer's latest state twice. Relayed
-// packet counts are not events; read Link.
+// behind gets the latest state of each changed peer and never slows the engine;
+// it may get a peer's latest state twice. A change racing delivery can leave one
+// older event in flight. The watcher then reports the latest state if changes
+// stop and the reader keeps reading. Relayed packet counts are not events; read
+// Link.
 //
 // The channel closes when ctx ends or the engine closes. WatchLinks never
 // consumes RegistrationChanged.

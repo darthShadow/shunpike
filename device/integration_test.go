@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -253,5 +254,10 @@ func TestKnobChangeKeepsOneEngineAndBothReadsFinish(t *testing.T) {
 	}
 	if n := launches.Load(); n != 1 {
 		t.Fatalf("engine generations = %d, want 1", n)
+	}
+	// The real socket's grant reaches the status, with no logger set. Windows
+	// reports none: the fork asks only a Unix kernel.
+	if n := c.Status().ReceiveBufferBytes; n <= 0 && runtime.GOOS != "windows" {
+		t.Fatalf("Status().ReceiveBufferBytes = %d, want the socket's receive buffer", n)
 	}
 }

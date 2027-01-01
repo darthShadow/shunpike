@@ -11,6 +11,7 @@ package device
 // platform), so none of them runs in parallel.
 
 import (
+	"container/heap"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -71,16 +73,106 @@ type vpacket struct {
 }
 
 // vfabric is a UDP network of hosts with fixed addresses and one fixed one-way
-// latency. It uses timers and channels only, so inside a bubble it runs on the
-// bubble's clock.
+// latency. One goroutine delivers every packet in the order of its arrival time,
+// and packets due at one instant in the order they were sent. A test can shape
+// each direction between two addresses. The goroutine uses one timer and
+// channels only, so inside a bubble it runs on the bubble's clock.
 type vfabric struct {
 	latency time.Duration
-	mu      sync.Mutex
-	hosts   map[netip.Addr]*vhost
+	wake    chan struct{} // holds one token when the next arrival moved earlier
+
+	mu    sync.Mutex
+	hosts map[netip.Addr]*vhost
+	links map[vdirection]*vlink
+	queue vqueue
+	seq   uint64
+	rng   *rand.Rand
+}
+
+type vdirection struct{ from, to netip.Addr }
+
+// vshape is what one direction does to its packets. The zero value delivers
+// every packet after the fabric's latency, in the order sent. The percentages
+// run from 0 to 100.
+type vshape struct {
+	jitter       time.Duration // a packet takes up to this much longer, and stays in order
+	reorderPct   float64       // this share takes reorderDelay longer, so later packets pass it
+	reorderDelay time.Duration
+	dupPct       float64 // this share arrives a second time, 1 ms later
+	corruptPct   float64 // this share arrives with its last byte changed
+	burstStart   uint64  // packets burstStart to burstStart+burstLen-1 are lost,
+	burstLen     uint64  // counted from 0 at the call to shape
+	mtu          int     // a longer datagram is lost
+	// From the call to shape, the first freezeFor of each freezeEvery is a
+	// freeze: the packets due in it arrive together at its end.
+	freezeEvery, freezeFor time.Duration
+	// dropHook, when set, loses the packets it returns true for. It runs under
+	// the fabric's lock, so it must not call the fabric.
+	dropHook func(src, dst netip.AddrPort, data []byte) bool
+}
+
+// vcounts is what one direction's shape did.
+type vcounts struct {
+	maxBatch     int // the most packets one freeze released together
+	reordered    int
+	duplicated   int
+	corrupted    int
+	burstDropped int
+	jittered     int
+	mtuDropped   int
+	hookDropped  int
+}
+
+type vlink struct {
+	shape  vshape
+	since  time.Time // when shape was set
+	sent   uint64    // packets sent since then
+	last   time.Time // the latest arrival given to a jittered packet
+	batch  int       // packets of a freeze in the delivery now being counted
+	counts vcounts
+}
+
+type vdelivery struct {
+	at     time.Time
+	seq    uint64
+	to     *vhost
+	port   uint16
+	p      vpacket
+	frozen *vlink // the link whose freeze held the packet, or nil
+}
+
+// vqueue is a heap of deliveries, the earliest first.
+type vqueue []*vdelivery
+
+func (q vqueue) Len() int { return len(q) }
+
+func (q vqueue) Less(i, j int) bool {
+	if c := q[i].at.Compare(q[j].at); c != 0 {
+		return c < 0
+	}
+	return q[i].seq < q[j].seq
+}
+
+func (q vqueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+
+func (q *vqueue) Push(x any) { *q = append(*q, x.(*vdelivery)) }
+
+func (q *vqueue) Pop() any {
+	old := *q
+	d := old[len(old)-1]
+	old[len(old)-1] = nil
+	*q = old[:len(old)-1]
+	return d
 }
 
 func newVFabric(latency time.Duration) *vfabric {
-	return &vfabric{latency: latency, hosts: map[netip.Addr]*vhost{}}
+	return &vfabric{
+		latency: latency,
+		wake:    make(chan struct{}, 1),
+		hosts:   map[netip.Addr]*vhost{},
+		links:   map[vdirection]*vlink{},
+		rng:     rand.New(rand.NewPCG(1, 2)),
+	}
 }
 
 func (f *vfabric) host(ip string) *vhost {
@@ -91,15 +183,145 @@ func (f *vfabric) host(ip string) *vhost {
 	return h
 }
 
+// shape sets what the direction from one address to another does from now on.
+// Its counts carry over; its packet numbers and freeze periods start again.
+func (f *vfabric) shape(from, to netip.Addr, s vshape) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	d := vdirection{from, to}
+	l := f.links[d]
+	if l == nil {
+		l = &vlink{}
+		f.links[d] = l
+	}
+	l.shape, l.since, l.sent = s, time.Now(), 0
+}
+
+func (f *vfabric) counts(from, to netip.Addr) vcounts {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if l := f.links[vdirection{from, to}]; l != nil {
+		return l.counts
+	}
+	return vcounts{}
+}
+
 func (f *vfabric) send(src, dst netip.AddrPort, data []byte) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	h := f.hosts[dst.Addr().Unmap()]
-	f.mu.Unlock()
 	if h == nil {
 		return
 	}
-	p := vpacket{from: src, data: slices.Clone(data)}
-	time.AfterFunc(f.latency, func() { h.deliver(dst.Port(), p) })
+	now := time.Now()
+	d := vdelivery{at: now.Add(f.latency), to: h, port: dst.Port(), p: vpacket{from: src, data: slices.Clone(data)}}
+	duplicate := false
+	if l := f.links[vdirection{src.Addr(), dst.Addr().Unmap()}]; l != nil {
+		s := l.shape
+		if s.dropHook != nil && s.dropHook(src, dst, data) {
+			l.counts.hookDropped++
+			return
+		}
+		if s.mtu > 0 && len(data) > s.mtu {
+			l.counts.mtuDropped++
+			return
+		}
+		n := l.sent
+		l.sent++
+		if n >= s.burstStart && n-s.burstStart < s.burstLen {
+			l.counts.burstDropped++
+			return
+		}
+		if s.jitter > 0 {
+			if extra := time.Duration(f.rng.Int64N(int64(s.jitter) + 1)); extra > 0 {
+				d.at = d.at.Add(extra)
+				l.counts.jittered++
+			}
+			if d.at.Before(l.last) {
+				d.at = l.last
+			}
+			l.last = d.at
+		}
+		if f.rng.Float64()*100 < s.reorderPct {
+			d.at = d.at.Add(s.reorderDelay)
+			l.counts.reordered++
+		}
+		if f.rng.Float64()*100 < s.corruptPct && len(d.p.data) > 0 {
+			d.p.data[len(d.p.data)-1] ^= 0x55
+			l.counts.corrupted++
+		}
+		if f.rng.Float64()*100 < s.dupPct {
+			duplicate = true
+			l.counts.duplicated++
+		}
+		if s.freezeEvery > 0 {
+			if into := d.at.Sub(l.since) % s.freezeEvery; into < s.freezeFor {
+				d.at = d.at.Add(s.freezeFor - into)
+				d.frozen = l
+			}
+		}
+	}
+	f.push(d)
+	if duplicate {
+		d.at = d.at.Add(time.Millisecond)
+		f.push(d)
+	}
+}
+
+// push queues one delivery and wakes run if it is now the next one. The caller
+// holds f.mu.
+func (f *vfabric) push(d vdelivery) {
+	f.seq++
+	d.seq = f.seq
+	heap.Push(&f.queue, &d)
+	if f.queue[0] != &d {
+		return
+	}
+	select {
+	case f.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run delivers queued packets until ctx ends.
+func (f *vfabric) run(ctx context.Context) {
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	var due []*vdelivery
+	for {
+		f.mu.Lock()
+		now := time.Now()
+		due = due[:0]
+		for len(f.queue) > 0 && !f.queue[0].at.After(now) {
+			due = append(due, heap.Pop(&f.queue).(*vdelivery))
+		}
+		for _, d := range due {
+			if d.frozen != nil {
+				d.frozen.batch++
+			}
+		}
+		for _, d := range due {
+			if l := d.frozen; l != nil {
+				l.counts.maxBatch = max(l.counts.maxBatch, l.batch)
+				l.batch = 0
+			}
+		}
+		var next <-chan time.Time
+		if len(f.queue) > 0 {
+			timer.Reset(f.queue[0].at.Sub(now))
+			next = timer.C
+		}
+		f.mu.Unlock()
+		for _, d := range due {
+			d.to.deliver(d.port, d.p)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-f.wake:
+		case <-next:
+		}
+	}
 }
 
 // vhost is one machine with one public address. Its NAT maps a socket's port to
@@ -201,6 +423,8 @@ type vconn struct {
 	in   chan vpacket
 	done chan struct{}
 	once sync.Once
+	// drops counts the packets lost to a full receive queue.
+	drops atomic.Int64
 
 	mu     sync.Mutex
 	closed bool
@@ -247,6 +471,7 @@ func (c *vconn) push(p vpacket) {
 	select {
 	case c.in <- p:
 	default: // a full receive queue drops, as a kernel does
+		c.drops.Add(1)
 	}
 }
 
@@ -433,12 +658,17 @@ func newVNet(t *testing.T, latency time.Duration) *vnet {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	v := &vnet{f: newVFabric(latency), ctx: ctx, cancel: cancel}
-	addr, closeSTUN := stuntest.ServeWithPacketListener(t, v.f.host("203.0.113.9"))
-	v.stun = addr.AddrPort()
+	var wg sync.WaitGroup
+	wg.Go(func() { v.f.run(ctx) })
+	// Registered first, so it runs last: the engines and the STUN server close
+	// while the network still delivers.
 	t.Cleanup(func() {
 		cancel()
-		closeSTUN()
+		wg.Wait()
 	})
+	addr, closeSTUN := stuntest.ServeWithPacketListener(t, v.f.host("203.0.113.9"))
+	v.stun = addr.AddrPort()
+	t.Cleanup(closeSTUN)
 	return v
 }
 
@@ -1226,4 +1456,112 @@ func rebindStaleRecord(t *testing.T, late bool) {
 	if got.Class == engine.PathDirect {
 		t.Errorf("after Rebind returned, a reads %+v: the pre-rebind direct path, recorded after Rebind's second drop", got)
 	}
+}
+
+// longHeader reports whether data is a QUIC long header packet, as every packet
+// of a handshake is.
+func longHeader(data []byte) bool { return len(data) > 0 && data[0]&0x80 != 0 }
+
+// dialPair is a vpair whose a serves one protocol on maxConns connections per
+// peer, zero meaning the default. accepted counts the connections a hands to
+// the protocol's handler, and flight is when b's first handshake packet left.
+type dialPair struct {
+	*vpair
+	config   engine.DialConfig
+	accepted atomic.Int64
+	flight   atomic.Int64
+}
+
+func newDialPair(t *testing.T, maxConns int) *dialPair {
+	t.Helper()
+	tc, pin := hostTLS(t)
+	p := &dialPair{vpair: newVPair(t, 20*time.Millisecond, func(c *engine.Config) {
+		c.Serve = &engine.ServeConfig{TLS: tc, Policy: engine.DefaultAcceptPolicy(), MaxConnsPerPeer: maxConns}
+	})}
+	p.config = engine.DialConfig{Protocol: engine.Protocol{Name: "dial-test"}, Pin: pin, Policy: engine.DefaultDialPolicy()}
+	if _, err := p.a.Handle(p.config.Protocol, func(c *engine.Conn) {
+		p.accepted.Add(1)
+		<-c.Context().Done()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.v.f.shape(p.hb.ip, p.ha.ip, vshape{dropHook: func(_, _ netip.AddrPort, data []byte) bool {
+		if longHeader(data) {
+			p.flight.CompareAndSwap(0, time.Now().UnixNano())
+		}
+		return false
+	}})
+	return p
+}
+
+// dialOne dials a from b and checks that a hands its handler one connection.
+func (p *dialPair) dialOne(t *testing.T) {
+	t.Helper()
+	c, err := p.b.Dial(t.Context(), p.a.PublicKey(), p.config)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	settle(time.Second)
+	if n := p.accepted.Load(); n != 1 {
+		t.Errorf("a handed %d connections to the handler, want 1", n)
+	}
+	_ = c.Close(0, "")
+}
+
+// TestVirtualTimeDialSendsWhenThePathComesUp dials a peer whose relayed data is
+// denied before the dialer has a direct path to it. Every flight sent until then
+// is discarded, so the dial must send one the instant the path is recorded, not
+// when QUIC's retry timer next fires.
+func TestVirtualTimeDialSendsWhenThePathComesUp(t *testing.T) {
+	virtualTime(t, func(t *testing.T) {
+		p := newDialPair(t, 0)
+		settle(0) // the engines hold each other's lease; no packet has arrived
+		a := p.a.PublicKey()
+		if got := p.b.Path(a); got.Class != engine.PathNone {
+			t.Fatalf("before the dial b reads %+v, want no path", got)
+		}
+		up := make(chan time.Time, 1)
+		links := p.b.WatchLinks(t.Context())
+		go func() {
+			for ev := range links {
+				if ev.Path.Class == engine.PathDirect {
+					up <- time.Now()
+					return
+				}
+			}
+		}()
+
+		p.dialOne(t)
+		if wait := time.Unix(0, p.flight.Load()).Sub(<-up); wait != 0 {
+			t.Errorf("the dial's first flight left %v after the path came up, want 0s", wait)
+		}
+	})
+}
+
+// TestVirtualTimeDialKeepsOneHandshake dials a peer with one connection slot
+// from an engine that has no direct path to it but whose magicsock still sends to
+// the address it held. The first flight arrives and takes the slot, and the path
+// comes up while the handshake is still running, so the dial must finish that
+// handshake: the peer refuses a second one.
+func TestVirtualTimeDialKeepsOneHandshake(t *testing.T) {
+	virtualTime(t, func(t *testing.T) {
+		p := newDialPair(t, 1)
+		p.waitDirect(t, 30*time.Second)
+		settle(2 * time.Second)
+		p.b.Rebind() // drops the record; magicsock keeps the address, untrusted
+		if got := p.b.Path(p.a.PublicKey()); got.Class != engine.PathNone {
+			t.Fatalf("after the rebind b reads %+v, want no path", got)
+		}
+		// a's first flight is lost, so the handshake outlasts the path's return.
+		start := time.Now()
+		p.v.f.shape(p.ha.ip, p.hb.ip, vshape{dropHook: func(_, _ netip.AddrPort, data []byte) bool {
+			return longHeader(data) && time.Since(start) < 100*time.Millisecond
+		}})
+		p.flight.Store(0)
+
+		p.dialOne(t)
+		if wait := time.Unix(0, p.flight.Load()).Sub(start); wait != 0 {
+			t.Errorf("the dial's first flight left %v after the dial, want 0s: b held no address", wait)
+		}
+	})
 }
