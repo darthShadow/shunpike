@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte(`{"version":null,"lease_seconds":10,"refresh_seconds":1,"regions":null,"hosts":null}`)

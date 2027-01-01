@@ -43,6 +43,11 @@ jobs:
       - name: Compile for Windows without cgo
         run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
       - run: go test -race ./...
+      - name: Short fuzz searches
+        run: |
+          go test -run '^$' -fuzz '^FuzzDecodeRegistration$' -fuzztime 10s ./coordination/protocol/
+          go test -run '^$' -fuzz '^FuzzDecodeNetmap$' -fuzztime 10s ./coordination/protocol/
+          go test -run '^$' -fuzz '^FuzzParseAndDecode$' -fuzztime 10s ./engine/speedtest/
       - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
       - run: bash scripts/check-ci.sh
       - run: bash scripts/check-names.sh

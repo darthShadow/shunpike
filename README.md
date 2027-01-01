@@ -111,6 +111,9 @@ for goos in android ios; do
 done
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
 go test -race ./...
+go test -run '^$' -fuzz '^FuzzDecodeRegistration$' -fuzztime 10s ./coordination/protocol/
+go test -run '^$' -fuzz '^FuzzDecodeNetmap$' -fuzztime 10s ./coordination/protocol/
+go test -run '^$' -fuzz '^FuzzParseAndDecode$' -fuzztime 10s ./engine/speedtest/
 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
 bash scripts/check-ci.sh
 bash scripts/check-names.sh
