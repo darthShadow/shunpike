@@ -8,6 +8,8 @@ This directory is a separate Go module (`github.com/darthShadow/shunpike/example
 
 Both commands import only Shunpike packages (`host`, `device`, `engine`, `engine/peerhttp3`, `engine/speedtest`, `coordination/protocol`, `coordination/server`), never the quic-go or Tailscale forks. `examples/go.mod` replaces `github.com/darthShadow/shunpike` with `../` so the examples build against this checkout. Run every `go` command below from the `examples/` directory.
 
+Before embedding Shunpike in a real application, read [What Your Program Must Handle](../README.md#what-your-program-must-handle) in the root README.
+
 ## Example-Only Authentication
 
 Do not reuse `examples/host`'s authentication in a real server.
@@ -183,7 +185,7 @@ Positional commands run in order (with no command, `device` runs `fetch`, so no 
 
 | Command | Behavior |
 |---|---|
-| `fetch` | Waits up to 20 s for a direct path, stages a route for `/meta` and `/stream`, checks the length and SHA-256, and falls back to plain HTTPS if the direct transfer fails or is not direct. |
+| `fetch` | Uses `AwaitPath` (within half of `--timeout`) to wait for a direct path, stages a route for `/meta` and `/stream`, checks the length and SHA-256, and falls back to plain HTTPS if the direct transfer fails or is not direct. |
 | `check` | Waits up to 20 s for a direct path, then asks whether it carries 25 Mbit/s of download (`CheckSpeed`). Prints the verdict and the rate, read by its `kind`. |
 | `check-regular` | Asks the same of the regular HTTPS route, with the same output. |
 | `full` | Waits up to 20 s for a direct path, then measures the download speed it keeps, over at most 8 s or 200 MB (`FullSpeed`). Prints that speed, the first speed that settled and whether the route slowed down. |
