@@ -39,7 +39,8 @@ type Resource struct {
 // match reports whether a request path and raw query are in the resource's scope.
 func (r Resource) match(path, rawQuery string) bool {
 	if r.Child {
-		rest, ok := strings.CutPrefix(path, r.Path+"/")
+		// The root is the only canonical path that ends in a slash.
+		rest, ok := strings.CutPrefix(path, strings.TrimSuffix(r.Path, "/")+"/")
 		if !ok || rest == "" || strings.Contains(rest, "/") {
 			return false
 		}

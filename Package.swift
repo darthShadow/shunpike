@@ -11,6 +11,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "ShunpikeDevice", path: "device/apple", exclude: ["README.md"]),
+        .testTarget(name: "ShunpikeDeviceTests", dependencies: ["ShunpikeDevice"], path: "device/appletest"),
     ],
     // Swift 5 language mode: the glue confines its mutable state to one dispatch queue, which strict concurrency
     // cannot see.

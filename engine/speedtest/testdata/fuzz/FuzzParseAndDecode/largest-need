@@ -1,0 +1,4 @@
+go test fuzz v1
+bool(true)
+string("mode=check&need=10000000000&rtt_ms=Inf&id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+[]byte("{\"verdict\":3,\"reason\":\"bytes_cap\",\"kind\":3,\"bps\":5,\"range_low_bps\":4,\"range_high_bps\":6,\"bytes\":1000,\"duration_ns\":7}")

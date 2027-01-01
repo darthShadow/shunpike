@@ -12,14 +12,15 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
-import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
-import javax.crypto.IllegalBlockSizeException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** A store call failed for a reason that may pass. The stored key, if any, is untouched. */
+/**
+ * A store call failed for a reason that may pass. The stored key, if any, is untouched, except that a failed
+ * [NodeKeyStore.save] on Android 7 to 11 can leave it unreadable (see [NodeKeyStore]).
+ */
 class NodeKeyStoreException(message: String, cause: Throwable) : Exception(message, cause)
 
 /**
@@ -33,12 +34,17 @@ class NodeKeyStoreException(message: String, cause: Throwable) : Exception(messa
  * The key sits in a file under the app's no-backup folder, encrypted with an Android Keystore key, so it never goes to
  * a backup and the file alone is useless. [load] returns null when no key is stored and when the stored key is
  * permanently lost: a Keystore key that is gone (`getKey` returns null) or invalidated (a
- * [KeyPermanentlyInvalidatedException], alone or as the cause of an [UnrecoverableKeyException]), or a file that no
- * longer decrypts. The caller then lets the core make a new key and saves it. Every other Keystore or I/O error, an
- * [UnrecoverableKeyException] with any other cause included, throws [NodeKeyStoreException] and leaves the file alone,
- * because the key may still be there when the error passes: Android's Keystore reports a transient service error
- * from `getKey` as an [UnrecoverableKeyException], and `containsAlias` answers false for it, so the store never asks
- * `containsAlias`.
+ * [KeyPermanentlyInvalidatedException], thrown itself or found among another exception's causes), or a file that is not
+ * in the stored form or fails its authentication tag (an [AEADBadTagException]). The caller then lets the core make a
+ * new key and saves it. Every other Keystore or I/O error throws [NodeKeyStoreException] and leaves the file alone,
+ * because the key may still be there when the error passes.
+ *
+ * What `getKey` answers when the Keystore service fails depends on the Android version. From Android 12 it throws an
+ * [UnrecoverableKeyException]. Android 7 to 11 first ask whether the entry exists, and that question answers false when
+ * the service cannot be reached or reports an error, so `getKey` returns null there: [load] then returns null for a key
+ * that may still be there. [save] then makes a new Keystore key in place of the old one if the service is back by that
+ * point, and if the save fails after that, the stored file no longer opens. `containsAlias` answers false for a failing
+ * service on every version, so the store never asks it.
  */
 class NodeKeyStore internal constructor(private val file: File, private val keys: KeyAccess) {
     constructor(context: Context, storageKey: String) : this(
@@ -50,7 +56,8 @@ class NodeKeyStore internal constructor(private val file: File, private val keys
     @Throws(NodeKeyStoreException::class)
     fun load(): ByteArray? {
         val sealed = try {
-            if (!file.exists()) return null
+            // Before Android 11 an interrupted save can leave only AtomicFile's ".bak" copy, which readFully restores.
+            if (!file.exists() && !File("${file.path}.bak").exists()) return null
             AtomicFile(file).readFully()
         } catch (e: IOException) {
             throw NodeKeyStoreException("the node key file cannot be read", e)
@@ -135,8 +142,9 @@ class NodeKeyStore internal constructor(private val file: File, private val keys
     private class AndroidKeys(private val alias: String) : KeyAccess {
         private fun store(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
-        // getKey returns null for a missing alias. containsAlias answers false when the Keystore service fails, which would
-        // read a transient error as a missing key.
+        // getKey returns null for a missing alias, and on Android 7 to 11 also when the Keystore service fails (see the
+        // class comment). containsAlias answers false for a failing service on every version, so it cannot tell the two
+        // apart.
         override fun existing(): SecretKey? = store().getKey(alias, null) as SecretKey?
 
         override fun create(): SecretKey {
@@ -162,20 +170,16 @@ class NodeKeyStore internal constructor(private val file: File, private val keys
         const val MAX_CAUSE_DEPTH = 8
 
         /**
-         * The failures that mean the stored key will never decrypt again, and nothing else. An [UnrecoverableKeyException] counts
-         * only when a [KeyPermanentlyInvalidatedException] is in its cause chain: the Keystore wraps its transient errors in it too.
+         * The failures that mean the stored key will never decrypt again, and nothing else: a failed authentication tag,
+         * and a [KeyPermanentlyInvalidatedException] anywhere in the cause chain. No other type is proof. Android's
+         * Keystore cipher throws IllegalBlockSizeException from doFinal for every error without a case of its own, a
+         * passing one included, and BadPaddingException for a refused argument; its lookup wraps passing errors in
+         * [UnrecoverableKeyException].
          */
-        fun permanentlyLost(e: Exception): Boolean = when (e) {
-            is KeyPermanentlyInvalidatedException,
-            is AEADBadTagException,
-            is BadPaddingException,
-            is IllegalBlockSizeException,
-            -> true
-            is UnrecoverableKeyException -> generateSequence<Throwable>(e) { it.cause?.takeIf { c -> c !== it } }
+        fun permanentlyLost(e: Exception): Boolean = e is AEADBadTagException ||
+            generateSequence<Throwable>(e) { it.cause?.takeIf { c -> c !== it } }
                 .take(MAX_CAUSE_DEPTH)
                 .any { it is KeyPermanentlyInvalidatedException }
-            else -> false
-        }
 
         /** The lowercase SHA-256 hex of [storageKey]'s UTF-8 bytes: the one name that the file and the Keystore alias share. */
         fun digest(storageKey: String): String {

@@ -76,37 +76,65 @@ type Controller[S Session] struct {
 	cfg Config[S]
 	now func() time.Time
 
-	mu   sync.Mutex
+	mu sync.Mutex
+	// +checklocks:mu
 	sess S
-	has  bool
+	// +checklocks:mu
+	has bool
 	// stale marks a running engine that belongs to a host or a key the client no
 	// longer has. No caller gets it, and the next reconcile releases it whether or
 	// not demand remains.
-	stale    bool
+	// +checklocks:mu
+	stale bool
+	// +checklocks:mu
 	starting bool
 	// startFailed records a failed start; see StartFailed.
+	// +checklocks:mu
 	startFailed bool
 	// cancelStart cancels the start under way; nil when none runs.
-	cancelStart    context.CancelFunc
-	gen            int64
-	closed         bool
-	hidden         bool
-	disabled       bool
-	eligible       bool
-	passive        bool
-	held           bool
-	blockedUntil   time.Time
-	retryAt        time.Time
+	// +checklocks:mu
+	cancelStart context.CancelFunc
+	// +checklocks:mu
+	gen int64
+	// +checklocks:mu
+	closed bool
+	// +checklocks:mu
+	hidden bool
+	// +checklocks:mu
+	disabled bool
+	// +checklocks:mu
+	eligible bool
+	// +checklocks:mu
+	passive bool
+	// +checklocks:mu
+	held bool
+	// +checklocks:mu
+	blockedUntil time.Time
+	// +checklocks:mu
+	retryAt time.Time
+	// +checklocks:mu
 	committedUntil time.Time
-	likelyUntil    time.Time
-	graceUntil     time.Time
-	routes         map[string]struct{}
-	lastTick       time.Time
-	rebindBy       time.Time
+	// +checklocks:mu
+	likelyUntil time.Time
+	// +checklocks:mu
+	graceUntil time.Time
+	// +checklocks:mu
+	routes map[string]struct{}
+	// +checklocks:mu
+	lastTick time.Time
+	// +checklocks:mu
+	rebindBy time.Time
 	// busy counts the starts, releases and reports of a forgotten failure that
 	// have not finished; idle wakes Close when it falls to zero.
+	// +checklocks:mu
 	busy int
 	idle *sync.Cond
+	// syncReleasing counts the closes that a caller waits for and that have not
+	// finished: Restart's, a discarded start's and reconcile's own, but not a
+	// release that demand's end puts on its own goroutine. No engine starts while
+	// it is above zero, and whoever lowers it reconciles afterwards.
+	// +checklocks:mu
+	syncReleasing int
 }
 
 // New returns a Controller with no demand.
@@ -270,6 +298,8 @@ func (c *Controller[S]) MarkStale() {
 
 // staleLocked marks the running engine stale and ends the generation, so a start
 // under way is discarded when it returns, and forgets a failed start.
+//
+// +checklocks:c.mu
 func (c *Controller[S]) staleLocked() {
 	c.gen++
 	c.stale = c.has
@@ -311,6 +341,8 @@ func (c *Controller[S]) StartFailed() bool {
 // every call that can bring demand back while a failure is recorded runs it
 // before that change. MarkEnabled needs none: disabling forgets the failure, and
 // none is recorded while disabled. It reports whether it forgot one.
+//
+// +checklocks:c.mu
 func (c *Controller[S]) forgetEndedLocked() bool {
 	if !c.startFailed || c.wantLocked(c.now()) {
 		return false
@@ -344,6 +376,8 @@ func (c *Controller[S]) Session() (S, bool) {
 }
 
 // currentLocked returns the running session that is not stale.
+//
+// +checklocks:c.mu
 func (c *Controller[S]) currentLocked() (S, bool) {
 	if !c.has || c.stale {
 		var zero S
@@ -353,14 +387,16 @@ func (c *Controller[S]) currentLocked() (S, bool) {
 }
 
 // Restart releases the running engine and, while demand remains, starts a new
-// generation.
+// generation once the old one has closed.
 func (c *Controller[S]) Restart() {
 	c.mu.Lock()
 	old, had := c.detachLocked()
 	c.retryAt = time.Time{}
+	if had {
+		c.syncReleasing++
+	}
 	c.mu.Unlock()
-	c.release(old, had)
-	c.reconcile()
+	c.releaseThenReconcile(old, had)
 }
 
 // Close releases the engine for good. It cancels a start under way and returns
@@ -426,6 +462,7 @@ func (c *Controller[S]) Tick(now time.Time) (gap bool) {
 	return gap
 }
 
+// +checklocks:c.mu
 func (c *Controller[S]) wantLocked(now time.Time) bool {
 	if c.closed || c.hidden || c.disabled || now.Before(c.blockedUntil) {
 		return false
@@ -436,6 +473,8 @@ func (c *Controller[S]) wantLocked(now time.Time) bool {
 // detachLocked takes the running session out of the controller. The caller
 // passes a session it got here to release. The release is counted under the same
 // hold of c.mu that detaches it, so Close never misses one.
+//
+// +checklocks:c.mu
 func (c *Controller[S]) detachLocked() (old S, had bool) {
 	var zero S
 	old, had = c.sess, c.has
@@ -457,6 +496,18 @@ func (c *Controller[S]) release(s S, had bool) {
 	s.CloseIdle()
 	_ = s.Close()
 	c.changed()
+}
+
+// releaseThenReconcile releases a session that the caller counted in
+// syncReleasing while detaching it, and only then lets a successor start.
+func (c *Controller[S]) releaseThenReconcile(s S, had bool) {
+	if had {
+		c.release(s, had)
+		c.mu.Lock()
+		c.syncReleasing--
+		c.mu.Unlock()
+	}
+	c.reconcile()
 }
 
 // done ends one counted start or release.
@@ -486,16 +537,19 @@ func (c *Controller[S]) reconcile() {
 	want := c.wantLocked(now)
 	var old S
 	var had, async bool
-	if c.has && (!want || c.stale) {
-		old, had = c.detachLocked()
-		// A release that demand's end causes runs on its own goroutine, so the
-		// engine's Close does not hold the call that retired the last demand. A
-		// stale engine is released before its successor starts.
-		async = had && !want && !c.cfg.Inline
-	}
 	var ctx context.Context
 	var gen int64
-	if want && !c.has && !c.starting && !now.Before(c.retryAt) {
+	switch {
+	case c.has && (!want || c.stale):
+		// This pass only releases. A release that demand's end causes runs on its
+		// own goroutine, so the engine's Close does not hold the call that retired
+		// the last demand. Any other is counted and waited for here, and a
+		// successor is left to the pass that follows it.
+		old, had = c.detachLocked()
+		if async = !want && !c.cfg.Inline; !async {
+			c.syncReleasing++
+		}
+	case want && !c.has && !c.starting && c.syncReleasing == 0 && !now.Before(c.retryAt):
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(context.Background())
 		c.starting, c.cancelStart = true, cancel
@@ -508,19 +562,16 @@ func (c *Controller[S]) reconcile() {
 		c.changed()
 		c.done()
 	}
-	if async {
+	switch {
+	case async:
 		go c.release(old, had)
-	} else {
-		c.release(old, had)
-	}
-	if ctx == nil {
-		return
-	}
-	if c.cfg.Inline {
+	case had:
+		c.releaseThenReconcile(old, had)
+	case ctx != nil && c.cfg.Inline:
 		c.start(ctx, gen)
-		return
+	case ctx != nil:
+		go c.start(ctx, gen)
 	}
-	go c.start(ctx, gen)
 }
 
 func (c *Controller[S]) start(ctx context.Context, gen int64) {
@@ -548,11 +599,16 @@ func (c *Controller[S]) start(ctx context.Context, gen int64) {
 	keep := gen == c.gen && c.wantLocked(c.now())
 	if keep {
 		c.sess, c.has, c.startFailed = s, true, false
+	} else {
+		c.syncReleasing++
 	}
 	c.mu.Unlock()
 	if !keep {
 		s.CloseIdle()
 		_ = s.Close()
+		c.mu.Lock()
+		c.syncReleasing--
+		c.mu.Unlock()
 	}
 	c.changed()
 	if !keep {

@@ -144,6 +144,7 @@ jobs:
 
   apple-glue:
     runs-on: macos-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: shunpike
@@ -152,3 +153,37 @@ jobs:
         with:
           path: shunpike
       - run: swift build --product ShunpikeDevice
+      - name: Compile for iOS and tvOS
+        run: |
+          xcodebuild -list
+          failed=0
+          for platform in iOS tvOS; do
+            echo "== compile for $platform"
+            xcodebuild -scheme shunpike -destination "generic/platform=$platform" CODE_SIGNING_ALLOWED=NO build || failed=1
+          done
+          exit "$failed"
+      - run: swift test
+        if: ${{ !cancelled() }}
+
+  android-glue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: shunpike
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: shunpike
+      - name: Cache the Android glue test downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+            !~/.gradle/caches/modules-2/**/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+          key: android-glue-${{ runner.os }}-${{ hashFiles('shunpike/device/androidtest/*.gradle.kts', 'shunpike/device/androidtest/gradle.properties', 'shunpike/device/androidtest/gradle/verification-metadata.xml', 'shunpike/device/androidtest/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: Android glue tests
+        working-directory: shunpike/device/androidtest
+        run: JAVA_HOME="$JAVA_HOME_21_X64" ./gradlew --no-daemon test

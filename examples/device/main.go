@@ -19,6 +19,9 @@
 //	wait           print a "waiting" line, then block until one line arrives on
 //	               standard input, so a script can act between two commands
 //
+// A change of the direct path, such as a better address arriving, ends a speed
+// test on it. The test then runs again, up to three times in all.
+//
 // With no command it runs fetch. The exit status is 1 when a command failed.
 // Diagnostics and the live rate of a running speed test go to standard error.
 //
@@ -60,6 +63,10 @@ const tokenEnv = "SHUNPIKE_EXAMPLE_TOKEN"
 
 // neededBps is the rate the check commands ask about, in bits per second.
 const neededBps = 25_000_000
+
+// testAttempts bounds how often one speed test runs while the direct path keeps
+// changing. Each attempt spends data again.
+const testAttempts = 3
 
 // options are the command-line settings.
 type options struct {
@@ -278,6 +285,9 @@ var kinds = map[speedtest.EstimateKind]string{
 // full over the direct path, check-regular over the regular HTTPS route. None of
 // them may use a metered network. While the test runs, its live rate goes to
 // standard error, so standard output keeps one line per command.
+//
+// A test that a change of the direct path ended says nothing about the new path,
+// so it runs again. The limit of --timeout covers all the attempts.
 func (c *client) speedTest(ctx context.Context, cmd string) bool {
 	ctx, cancel := context.WithTimeout(ctx, c.o.timeout)
 	defer cancel()
@@ -285,18 +295,35 @@ func (c *client) speedTest(ctx context.Context, cmd string) bool {
 	if cmd == "check-regular" {
 		route = speedtest.RouteRegular
 	} else {
-		// A test starts no engine: ask for the direct path and wait for it first.
+		// A test starts no engine: ask for the direct path.
 		c.dev.NoteIntent(device.IntentCommitted)
-		c.waitDirect(ctx)
 	}
 	ctx = speedtest.WithProgress(ctx, func(p speedtest.Progress) {
 		fmt.Fprintf(os.Stderr, "%s: %d bit/s after %d ms\n", cmd, p.Bps, p.Duration.Milliseconds())
 	})
-	line := testLine{Cmd: cmd}
+	for attempt := 1; ; attempt++ {
+		if route == speedtest.RouteDirect {
+			c.waitDirect(ctx)
+		}
+		line, moved := c.runTest(ctx, cmd, route)
+		if !moved || attempt == testAttempts {
+			_ = c.out.Encode(line)
+			return line.OK
+		}
+		fmt.Fprintf(os.Stderr, "%s: the direct path changed, testing again\n", cmd)
+	}
+}
+
+// runTest runs one speed test. It returns the output line and reports whether a
+// change of the direct path ended the test: a check says so in its reason, a
+// full test in its error.
+func (c *client) runTest(ctx context.Context, cmd string, route speedtest.Route) (line testLine, moved bool) {
+	line.Cmd = cmd
 	var err error
 	if cmd == "full" {
 		var res speedtest.FullResult
 		res, err = c.dev.FullSpeed(ctx, route, speedtest.Download, false)
+		moved = errors.Is(err, speedtest.ErrPathChanged)
 		line.Bps, line.EarlyBps, line.Slowed = res.KeptBps, res.EarlyBps, res.Slowed
 		line.Bytes, line.ElapsedMs, line.Stop = res.Bytes, res.Duration.Milliseconds(), string(res.StopReason)
 	} else {
@@ -305,6 +332,7 @@ func (c *client) speedTest(ctx context.Context, cmd string) bool {
 		if err == nil {
 			line.Verdict, line.Reason, line.Kind = verdicts[res.Verdict], string(res.Reason), kinds[res.Kind]
 		}
+		moved = res.Reason == speedtest.ReasonPathChanged
 		line.Bps, line.LowBps, line.HighBps = res.RateBps, res.RangeLowBps, res.RangeHighBps
 		line.Bytes, line.ElapsedMs = res.Bytes, res.Duration.Milliseconds()
 	}
@@ -312,8 +340,7 @@ func (c *client) speedTest(ctx context.Context, cmd string) bool {
 	if err != nil {
 		line.Error = err.Error()
 	}
-	_ = c.out.Encode(line)
-	return line.OK
+	return line, moved
 }
 
 // withdraw logs the device out: the host removes its enrollment and closes its

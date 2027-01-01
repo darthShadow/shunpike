@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -389,6 +390,72 @@ func TestReleaseOffCaller(t *testing.T) {
 	}
 	if !sess.closed.Load() {
 		t.Fatal("Close returned with the engine still open")
+	}
+}
+
+// Every close that a caller waits for holds the next start back until it has
+// finished, and then the successor starts with no further call.
+func TestNoEngineStartsBeforeTheOldOneHasClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// retire ends the first engine, or its start, while demand remains;
+		// started lets that start return.
+		retire func(c *Controller[*gatedSession], started func())
+	}{
+		{"restart", func(c *Controller[*gatedSession], started func()) {
+			started()
+			synctest.Wait()
+			go c.Restart()
+		}},
+		{"stale release", func(c *Controller[*gatedSession], started func()) {
+			started()
+			synctest.Wait()
+			go func() {
+				c.MarkStale()
+				c.Reconcile()
+			}()
+		}},
+		{"discarded start", func(c *Controller[*gatedSession], started func()) {
+			c.Restart() // replaces the generation whose start is under way
+			started()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				proceed, closing, open := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				close(open)
+				started := sync.OnceFunc(func() { close(proceed) })
+				closed := sync.OnceFunc(func() { close(closing) })
+				first := &gatedSession{gate: closing}
+				var starts atomic.Int32
+				c := New(Config[*gatedSession]{Start: func(context.Context) (*gatedSession, error) {
+					if starts.Add(1) > 1 {
+						return &gatedSession{gate: open}, nil
+					}
+					<-proceed
+					return first, nil
+				}})
+				defer c.Close()
+				defer closed()
+				defer started()
+
+				c.Open("a")
+				synctest.Wait()
+				tc.retire(c, started)
+				synctest.Wait() // the first engine's Close now waits
+				c.Reconcile()   // another caller arrives meanwhile
+				synctest.Wait()
+				if n := starts.Load(); n != 1 {
+					t.Fatalf("%s: %d starts while the first engine was closing, want 1", tc.name, n)
+				}
+				closed()
+				synctest.Wait()
+				if n := starts.Load(); !first.closed.Load() || n != 2 || c.State() != "active" {
+					t.Fatalf("%s: first engine closed %v, %d starts, state %q; want its successor active",
+						tc.name, first.closed.Load(), n, c.State())
+				}
+			})
+		})
 	}
 }
 

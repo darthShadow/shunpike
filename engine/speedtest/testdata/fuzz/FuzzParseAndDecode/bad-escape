@@ -1,0 +1,4 @@
+go test fuzz v1
+bool(false)
+string("mode=full&x=%zz")
+[]byte("{\"verdict\":1}x")

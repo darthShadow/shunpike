@@ -1,0 +1,4 @@
+go test fuzz v1
+bool(false)
+string("mode=full;x=1")
+[]byte("{\"stop\":\"eof\"}{}")

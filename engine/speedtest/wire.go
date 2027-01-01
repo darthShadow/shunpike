@@ -247,7 +247,7 @@ func formatProgress(p Progress) string {
 // value that formatProgress would not write for a live test.
 func parseProgress(v string) (Progress, bool) {
 	fields := strings.Split(v, ",")
-	if len(fields) != 4 || fields[3] != "0" && fields[3] != "1" {
+	if len(fields) != 4 {
 		return Progress{}, false
 	}
 	var n [3]int64
@@ -260,5 +260,11 @@ func parseProgress(v string) (Progress, bool) {
 	if n[1] > maxTestBytes || time.Duration(n[2]) > fullHorizon {
 		return Progress{}, false
 	}
-	return Progress{Bps: n[0], Bytes: n[1], Duration: time.Duration(n[2]), Settled: fields[3] == "1"}, true
+	p := Progress{Bps: n[0], Bytes: n[1], Duration: time.Duration(n[2]), Settled: fields[3] == "1"}
+	// ParseInt also takes a sign and leading zeros, and any last field but "1"
+	// reads as unsettled. Only the form formatProgress writes passes.
+	if formatProgress(p) != v {
+		return Progress{}, false
+	}
+	return p, true
 }

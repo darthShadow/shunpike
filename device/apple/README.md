@@ -10,3 +10,5 @@ Plain Swift, source only, for an app or a bundle that embeds the device core on 
 A key store is named by an opaque storage key of 1 to 1024 bytes of UTF-8. Only its SHA-256 (lowercase hex) is used: it is the keychain account, under the service `shunpike.node-key`.
 
 Declared platforms in `Package.swift`: iOS 18, tvOS 26, macOS 26 (Swift 5 language mode).
+
+CI cross-compiles the Go library packages for iOS without cgo and runs `swift build --product ShunpikeDevice` and `swift test` on macOS (unit tests in `device/appletest` against in-memory fakes), without running iOS, tvOS or simulator tests.

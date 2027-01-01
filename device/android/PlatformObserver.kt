@@ -64,7 +64,8 @@ class PlatformObserver private constructor(
     // gone, which a callback reports too.
     private val readsOnAvailable = Build.VERSION.SDK_INT < 26
 
-    private val allNetworks = object : ConnectivityManager.NetworkCallback() {
+    // The two callbacks are internal so that a test can deliver the system's events to them.
+    internal val allNetworks = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             if (!readsOnAvailable) return
             connectivity.getLinkProperties(network)?.let { onLinkPropertiesChanged(network, it) }
@@ -81,7 +82,7 @@ class PlatformObserver private constructor(
         }
     }
 
-    private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+    internal val defaultCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             // Until this network's capabilities are known, its cost is unknown.
             val known = if (readsOnAvailable) connectivity.getNetworkCapabilities(network) else null
@@ -89,7 +90,8 @@ class PlatformObserver private constructor(
             synchronized(lock) {
                 defaultNetwork = network
                 capabilities = known
-                // The name of the network left behind does not describe this one.
+                // Before Android 8.0 the name is read here, so that the one of the network left behind does not stay.
+                // Later versions report this network's link properties next, and the old name stays until then.
                 if (readsOnAvailable) defaultName = properties?.interfaceName.orEmpty()
             }
             changed(false)
@@ -214,14 +216,15 @@ class PlatformObserver private constructor(
 
     /**
      * Raises the epoch when the interface snapshot changed, or always when [force] is set, and pushes then or when
-     * the network cost changed.
+     * the network cost or the default network changed.
      */
     private fun changed(force: Boolean) {
         synchronized(lock) {
             if (stopped) return
             val snapshot = snapshotJson()
             val moved = force || snapshot != lastSnapshot
-            if (!moved && cost() == lastCost) return
+            // The network that bindSocket uses can change while the state stays: a new network on the same interface.
+            if (!moved && cost() == lastCost && defaultNetwork == published.network) return
             lastSnapshot = snapshot
             if (moved) epoch++
             push()

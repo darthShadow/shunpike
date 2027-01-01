@@ -4,6 +4,44 @@ import Network
 import UIKit
 #endif
 
+/// What `PlatformObserver` reads from one network path update.
+struct PathState {
+    var satisfied: Bool
+    var expensive: Bool
+    var constrained: Bool
+    /// The preferred interface's name, empty when the path names none.
+    var interfaceName: String
+}
+
+/// The network path monitor `PlatformObserver` watches, so that a test can deliver the updates itself.
+protocol PathSource: AnyObject, Sendable {
+    /// Receives each update on the queue given to `start`. Set it before `start`.
+    var update: (@Sendable (PathState) -> Void)? { get set }
+    func start(queue: DispatchQueue)
+    func cancel()
+}
+
+/// The system's monitor. `update` is written before `start` and only read after it.
+final class SystemPathSource: PathSource, @unchecked Sendable {
+    private let monitor = NWPathMonitor()
+    var update: (@Sendable (PathState) -> Void)?
+
+    func start(queue: DispatchQueue) {
+        let update = self.update
+        monitor.pathUpdateHandler = { path in
+            update?(PathState(
+                satisfied: path.status == .satisfied,
+                expensive: path.isExpensive,
+                constrained: path.isConstrained,
+                interfaceName: path.availableInterfaces.first?.name ?? ""
+            ))
+        }
+        monitor.start(queue: queue)
+    }
+
+    func cancel() { monitor.cancel() }
+}
+
 /// Watches the OS's network, low power switch and app visibility, and pushes the state to a sink as one JSON
 /// object, the platform state of the device core: `low_power`, `foreground`, `route_epoch`, `network_cost` and
 /// `default_route_interface`.
@@ -29,19 +67,23 @@ import UIKit
 public final class PlatformObserver: @unchecked Sendable {
     public static let shared = PlatformObserver()
 
-    // Every field below is read and written on this queue.
-    private let queue = DispatchQueue(label: "shunpike.device.platform")
+    // Every `var` below is read and written on this queue.
+    let queue = DispatchQueue(label: "shunpike.device.platform")
+    private let makePathSource: () -> any PathSource
     private var epoch: Int64 = 0
     private var cost = "unknown"
     private var interfaceName = ""
-    private var monitor: NWPathMonitor?
+    private var monitor: (any PathSource)?
     private var sink: (@Sendable (String) -> Void)?
     private var tokens: [NSObjectProtocol] = []
     private var lowPower = false
     // nil from `start` until the app's state is read: nothing is pushed while it is.
     private var foreground: Bool?
 
-    private init() {}
+    // Apps use `shared`; tests pass their own path source.
+    init(pathSource: @escaping () -> any PathSource = { SystemPathSource() }) {
+        makePathSource = pathSource
+    }
 
     /// Starts watching. `sink` receives each platform state and must not block. A second call while the observer runs
     /// does nothing.
@@ -66,16 +108,16 @@ public final class PlatformObserver: @unchecked Sendable {
             // it is on screen.
             observe(UIApplication.didBecomeActiveNotification) { [self] in setForeground(true) }
             #endif
-            let watcher = NWPathMonitor()
-            watcher.pathUpdateHandler = { [self, weak watcher] path in
+            let watcher = makePathSource()
+            watcher.update = { [self, weak watcher] path in
                 // An update still queued when stop canceled this monitor says nothing about now.
                 guard let watcher, watcher === monitor else { return }
-                if path.status != .satisfied {
+                if !path.satisfied {
                     cost = "unknown"
                     interfaceName = ""
                 } else {
-                    cost = path.isExpensive || path.isConstrained ? "metered" : "unmetered"
-                    interfaceName = path.availableInterfaces.first?.name ?? ""
+                    cost = path.expensive || path.constrained ? "metered" : "unmetered"
+                    interfaceName = path.interfaceName
                 }
                 epoch += 1
                 push()

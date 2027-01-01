@@ -2,9 +2,9 @@
 // to a logical host over a caller-supplied upstream transport.
 //
 // A route holds a random token and a list of resources. A request is served
-// only when its path starts with /d/<token>/, the path is canonical, and the
-// rest of the path, the method and the query fall inside one of the route's
-// resources; anything else gets a local 404 and no upstream request. The
+// only when its path starts with /d/<token>/, the path under the token is
+// canonical, and that path, the method and the query match one of the route's
+// resources. Anything else gets a local 404 and no upstream request. The
 // gateway forwards exactly the path it checked, to the route's host, with the
 // request's end-to-end headers. It never follows a redirect.
 package gateway
@@ -134,6 +134,9 @@ type Spec struct {
 	Headers http.Header
 }
 
+// route is one route the gateway holds. Its fields carry no lock mark: the
+// checker cannot name Gateway.mu from a route. The marks on Gateway.routes,
+// tokens and stages check those maps, not a route taken from them.
 type route struct {
 	id        string
 	serial    uint64
@@ -180,21 +183,28 @@ type request struct {
 
 // Gateway serves loopback requests for its routes.
 type Gateway struct {
-	cfg    Config
-	log    *slog.Logger
-	now    func() time.Time
-	pool   sync.Pool
-	mu     sync.Mutex
-	ln     net.Listener
-	srv    *http.Server
+	cfg  Config
+	log  *slog.Logger
+	now  func() time.Time
+	pool sync.Pool
+	mu   sync.Mutex
+	// +checklocks:mu
+	ln net.Listener
+	// +checklocks:mu
+	srv *http.Server
+	// +checklocks:mu
 	routes map[string]*route
+	// +checklocks:mu
 	tokens map[string]*route
 	// stages holds the staged routes by token. A stage is not served, but it holds
 	// the listener open, because its URLs name the port.
+	// +checklocks:mu
 	stages map[string]*route
+	// +checklocks:mu
 	closed bool
 	// suspended is set by Shutdown and cleared by Resume; Stage binds nothing
 	// while it is set.
+	// +checklocks:mu
 	suspended bool
 	// drains counts the servers detached when idle that have not finished
 	// draining. cutDrains ends drainCtx, which closes their connections at once.
@@ -433,6 +443,7 @@ func SetListenerForTest(open func() (net.Listener, error)) (restore func()) {
 	return func() { testListener.Store(prev) }
 }
 
+// +checklocks:g.mu
 func (g *Gateway) listenLocked() error {
 	if g.ln != nil {
 		return nil
@@ -455,6 +466,8 @@ func (g *Gateway) listenLocked() error {
 
 // revokeLocked removes rt and cancels its open requests. It accepts nil. The ID
 // stays when a newer route has replaced rt under it.
+//
+// +checklocks:g.mu
 func (g *Gateway) revokeLocked(rt *route) {
 	if rt == nil {
 		return
@@ -498,6 +511,8 @@ func (g *Gateway) Close(ref RouteRef) {
 // and returns the function that closes it, for the caller to run after it
 // releases g.mu. The listener stops accepting at once; a response still being
 // written finishes first, because the caller may be that response's own handler.
+//
+// +checklocks:g.mu
 func (g *Gateway) detachIdleLocked() func() {
 	if len(g.routes) > 0 || len(g.stages) > 0 || g.srv == nil {
 		return nil
@@ -626,7 +641,7 @@ func (g *Gateway) Has(id string) bool {
 // reports false for every request outside every scope.
 func (g *Gateway) lookup(r *http.Request) (rt *route, res Resource, rest string, inject http.Header, ok bool) {
 	u := r.URL
-	if u == nil || u.RawPath != "" || u.Path == "" || path.Clean(u.Path) != u.Path {
+	if u == nil || u.RawPath != "" || u.Path == "" {
 		return nil, Resource{}, "", nil, false
 	}
 	p, found := strings.CutPrefix(u.Path, "/d/")
@@ -638,6 +653,11 @@ func (g *Gateway) lookup(r *http.Request) (rt *route, res Resource, rest string,
 		return nil, Resource{}, "", nil, false
 	}
 	token, rest := p[:i], p[i:]
+	// The path under the token is the one forwarded, so it is the one that has
+	// to be canonical. Its root is "/", though the whole path then ends in one.
+	if path.Clean(rest) != rest {
+		return nil, Resource{}, "", nil, false
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return nil, Resource{}, "", nil, false
 	}

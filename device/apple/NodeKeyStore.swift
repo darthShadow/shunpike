@@ -12,23 +12,51 @@ public struct NodeKeyStoreError: Error, Equatable, CustomStringConvertible {
     public var description: String { "node key store: \(operation) failed with OSStatus \(status)" }
 }
 
+/// The Keychain calls `NodeKeyStore` makes, so that a test can stand in for the Keychain.
+protocol KeychainAccess: Sendable {
+    func copyMatching(_ query: CFDictionary, _ result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    func update(_ query: CFDictionary, _ attributesToUpdate: CFDictionary) -> OSStatus
+    func add(_ attributes: CFDictionary, _ result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+}
+
+/// The Keychain itself, and the only place in this folder that calls a `SecItem` function.
+struct SystemKeychain: KeychainAccess {
+    func copyMatching(_ query: CFDictionary, _ result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
+        SecItemCopyMatching(query, result)
+    }
+
+    func update(_ query: CFDictionary, _ attributesToUpdate: CFDictionary) -> OSStatus {
+        SecItemUpdate(query, attributesToUpdate)
+    }
+
+    func add(_ attributes: CFDictionary, _ result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
+        SecItemAdd(attributes, result)
+    }
+}
+
 /// Keeps a device's node private key for one server and one account, named by the app's opaque `storageKey`.
 ///
 /// The key is a generic password item in the data protection keychain, readable after the first unlock and never
 /// restored to another device (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`). `load` returns nil only when no
-/// item exists; every other Keychain error throws and leaves the item alone, because the key is still there when
-/// the error passes. The caller then lets the core make a new key and saves it.
+/// item exists. The caller then lets the core make a new key and saves it. Every other Keychain error throws and
+/// leaves the item alone, because the key is still there when the error passes.
 public final class NodeKeyStore: Sendable {
     private static let service = "shunpike.node-key"
     private let account: String
+    private let keychain: any KeychainAccess
 
     /// `storageKey` is any string of 1 to 1024 bytes of UTF-8; the characters do not matter, because only its SHA-256
     /// (lowercase hex) names the Keychain account. Another `storageKey` never reads this one's key; the same one always
     /// does. An invalid `storageKey` returns nil.
-    public init?(storageKey: String) {
+    public convenience init?(storageKey: String) {
+        self.init(storageKey: storageKey, keychain: SystemKeychain())
+    }
+
+    init?(storageKey: String, keychain: any KeychainAccess) {
         let bytes = Data(storageKey.utf8)
         guard (1...1024).contains(bytes.count) else { return nil }
         account = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        self.keychain = keychain
     }
 
     /// Returns the stored key, or nil when there is none.
@@ -37,7 +65,7 @@ public final class NodeKeyStore: Sendable {
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let status = keychain.copyMatching(query as CFDictionary, &item)
         switch status {
         case errSecSuccess:
             guard let data = item as? Data else { throw NodeKeyStoreError(status: errSecInternalError, operation: "load") }
@@ -51,7 +79,7 @@ public final class NodeKeyStore: Sendable {
 
     /// Stores `key`, replacing any earlier one.
     public func save(_ key: Data) throws {
-        let update = SecItemUpdate(identity() as CFDictionary, [kSecValueData as String: key] as CFDictionary)
+        let update = keychain.update(identity() as CFDictionary, [kSecValueData as String: key] as CFDictionary)
         switch update {
         case errSecSuccess:
             return
@@ -59,7 +87,7 @@ public final class NodeKeyStore: Sendable {
             var item = identity()
             item[kSecValueData as String] = key
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let status = SecItemAdd(item as CFDictionary, nil)
+            let status = keychain.add(item as CFDictionary, nil)
             guard status == errSecSuccess else { throw NodeKeyStoreError(status: status, operation: "save") }
         default:
             throw NodeKeyStoreError(status: update, operation: "save")
