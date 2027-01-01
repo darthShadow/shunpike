@@ -121,7 +121,7 @@ The edges are the whole relation: in each part every state has exactly one edge 
 
 The device engine replay sends a request as the code does: with the engine's own header and status hooks on the path `signal`, and with the run's `TaggedHeaders` and `Result` on the path `result`.
 
-State that is not compared shows through a later outcome from the same state. The tests refuse a field of `warm.Controller` or `device.Client` that they do not list, since a new field can carry history that the model lacks, and a change of a field they list as fixed.
+State that is not compared shows through a later outcome from the same state. The tests refuse a field of `warm.Controller` or `device.Client` that they do not list, since a new field can carry history that the model lacks, and a change of a field they list as fixed. `TestGatewayExplore` in `device/internal/gateway` audits the fields of `gateway.Gateway`.
 
 There is no generated table.
 

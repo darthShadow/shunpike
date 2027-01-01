@@ -175,6 +175,7 @@ jobs:
   # The explorers walk the real code through every event order within their bounds.
   # go test -race, in verify, leaves out the explorer files that build only without
   # the race detector, and runs TestEnvelopeSequences short of its full depth.
+  # device/internal/warm's walk takes the longest, so it has a job of its own.
   explore:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -192,7 +193,26 @@ jobs:
         with:
           go-version-file: shunpike/go.mod
           cache-dependency-path: shunpike/go.sum
-      - run: go test -count=1 -timeout 18m -run 'Explore|^TestEnvelopeSequences$' ./...
+      - run: go test -count=1 -timeout 18m -run 'Explore|^TestEnvelopeSequences$' -skip '^TestExploreInlineController$' ./...
+
+  explore-warm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: shunpike
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: shunpike
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: shunpike/go.mod
+          cache-dependency-path: shunpike/go.sum
+      - run: go test -count=1 -timeout 18m -run Explore ./device/internal/warm/
 
   android-glue:
     runs-on: ubuntu-latest
