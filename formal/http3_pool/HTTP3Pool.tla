@@ -102,8 +102,10 @@ Release(q, q2, cs) ==
 (* With Full = FALSE, Settle keeps only what a later step or property reads: *)
 (* it forgets a connection that is over, out of the pool and unused, and     *)
 (* then a host transport that is over, out of the map and named by no        *)
-(* request or kept connection; it blanks what nothing reads again; and it    *)
-(* sorts the requests and the connections that nothing names.                *)
+(* request or kept connection; it blanks what nothing reads again; it sorts  *)
+(* the requests; and it numbers the host transports and connections in the   *)
+(* order in which the sorted requests name them, not the order they were     *)
+(* made in.                                                                  *)
 (*                                                                           *)
 (* Sorting merges states that differ only in which request is which, and     *)
 (* IdentityChange with Rename = TRUE those that differ only in which         *)
@@ -117,29 +119,55 @@ Release(q, q2, cs) ==
 (* The reasons for which a connection in use may close. *)
 Allowed == {"none", "identity", "close", "net"}
 
+(* Everything of a connection but whether it was dialed and why it closed,  *)
+(* which Settle leaves alike in all that no request uses.                    *)
 ConnKey(x) ==
     (CASE x.st = "starting" -> 0 [] x.st = "dialing" -> 1 [] x.st = "open" -> 2
        [] x.st = "closed" -> 3 [] OTHER -> 4)
-    + 5 * x.ent + (IF x.repl THEN 64 ELSE 0) + (IF x.coi THEN 128 ELSE 0)
-    + (IF x.armed THEN 256 ELSE 0) + (IF x.dropped THEN 512 ELSE 0)
+    + (IF x.repl THEN 5 ELSE 0) + (IF x.coi THEN 10 ELSE 0)
+    + (IF x.armed THEN 20 ELSE 0) + (IF x.dropped THEN 40 ELSE 0) + 80 * x.ent
 
-(* Two requests with one key only cost a merge, never a state. *)
 ReqKey(x) ==
     LET pc == CASE x.pc = "new" -> 0 [] x.pc = "resolved" -> 1 [] x.pc = "resolving" -> 2
                 [] x.pc = "admitted" -> 3 [] x.pc = "retry" -> 4 [] x.pc = "dialwait" -> 5
                 [] x.pc = "sent" -> 6 [] x.pc = "held" -> 7 [] x.pc = "failed" -> 8 [] OTHER -> 9
-        stale == (IF 1 \in x.stale THEN 1 ELSE 0) + (IF 2 \in x.stale THEN 2 ELSE 0)
-                 + (IF 3 \in x.stale THEN 4 ELSE 0)
-    IN pc + 10 * (x.id + 3 * (x.attempt + 3 * ((IF x.checked THEN 1 ELSE 0) + 2 * (x.ent
-       + 8 * (x.conn + 16 * (x.prior + 16 * stale))))))
+    IN pc + 10 * (x.id + 3 * (x.attempt + 3 * (IF x.checked THEN 1 ELSE 0)))
 
-(* The request x without what nothing reads again: Answer replaces the      *)
-(* identity and the stale list of a request that waits for it; no dial       *)
-(* follows a response or a second send; and only a first attempt is followed *)
-(* by another.                                                               *)
-Unread(x) ==
-    CASE x.pc = "resolving" -> [x EXCEPT !.id = 0, !.stale = {}]
+(* ReqKey with what x names in e and k in place of the numbers, so that     *)
+(* requests sort alike however those are numbered. Two requests with one     *)
+(* key only cost a merge, never a state.                                     *)
+SortKey(x, e, k) ==
+    LET Of(c) == IF c = 0 THEN 0
+                 ELSE 1 + (IF e[k[c].ent].cur = c THEN 1 ELSE 0) + 2 * ConnKey([k[c] EXCEPT !.ent = 0])
+        host == IF x.ent = 0 THEN 0
+                ELSE 1 + e[x.ent].id + 4 * ((IF e[x.ent].closed THEN 1 ELSE 0)
+                     + 2 * (CASE e[x.ent].place = "hosts" -> 0 [] e[x.ent].place = "retired" -> 1
+                              [] OTHER -> 2))
+    IN ReqKey(x) + 200 * (Of(x.conn) + 161 * (Of(x.prior) + 161 * (host + 25 * Cardinality(x.stale))))
+
+(* The identities the resolver can change to. The WideNew*Drain*.cfg files   *)
+(* replace it with LaterIdentities, so that with two identities there is at  *)
+(* most one change.                                                          *)
+NextIdentities == Ids \ {ident}
+LaterIdentities == {i \in Ids : i > ident}
+
+(* The identity that no change can follow, or 0. *)
+Last == IF NextIdentities = {} THEN ident ELSE 0
+
+(* The request x without what nothing reads again. over says that no        *)
+(* request is admitted any more: then one that is not counted can only end,  *)
+(* touching nothing on its way, and a counted one is followed by no second   *)
+(* attempt. Neither is one under the identity last: AskAfterFailure retries  *)
+(* only under another. So a failed request is done there, and a counted one  *)
+(* counts as in its second attempt. Answer replaces the identity and the     *)
+(* stale list of a request that waits for it; no dial follows a response or  *)
+(* a second send; and only a first attempt is followed by another.           *)
+Unread(x, over, last) ==
+    CASE over /\ x.pc \notin Counted -> Gone
+      [] x.pc = "failed" /\ x.id = last -> Gone
+      [] x.pc = "resolving" -> [x EXCEPT !.id = 0, !.stale = {}]
       [] x.pc = "held" \/ (x.pc = "sent" /\ x.prior # 0) -> [x EXCEPT !.id = 0, !.attempt = 0]
+      [] x.pc \in Counted /\ (over \/ x.id = last) -> [x EXCEPT !.id = 0, !.attempt = 2]
       [] x.pc \in Counted /\ x.attempt # 1 -> [x EXCEPT !.id = 0]
       [] OTHER -> x
 
@@ -147,38 +175,66 @@ Unread(x) ==
 (* and TLC then stops with an error.                                         *)
 At(s, i) == CHOOSE n \in DOMAIN s : s[n] = i
 
-Settle(q, e, k) ==
+(* The numbers of the sequence s but 0, each where it comes first.           *)
+FirstOfEach(s) ==
+    LET first == TLCEval(SelectSeq([i \in 1..Len(s) |-> i],
+                                   LAMBDA i : s[i] # 0 /\ \A j \in 1..(i - 1) : s[j] # s[i]))
+    IN [n \in 1..Len(first) |-> s[first[n]]]
+
+(* The requests q in the order order, with the host transports es of e and   *)
+(* the connections cs of k numbered as those requests name them. The others  *)
+(* follow: host transports as they were made, then pooled connections, then  *)
+(* the rest by ConnKey. The numbers change and nothing else. A step or a     *)
+(* property asks whether two of them are equal, which renumbering keeps, and *)
+(* never which is larger.                                                    *)
+Numbered(q, e, es, k, cs, order) ==
+    LET n == Cardinality(Reqs)
+        eseq == TLCEval(FirstOfEach(TLCEval([i \in 1..n |-> q[order[i]].ent]
+                                     \o SelectSeq([i \in 1..Len(e) |-> i], LAMBDA i : i \in es))))
+        refs == TLCEval([i \in 1..(2 * n) |->
+                           IF i % 2 = 1 THEN q[order[(i + 1) \div 2]].conn
+                           ELSE q[order[i \div 2]].prior])
+        curs == TLCEval([i \in 1..Len(eseq) |->
+                           IF e[eseq[i]].cur \in cs THEN e[eseq[i]].cur ELSE 0])
+        named == TLCEval(FirstOfEach(TLCEval(refs \o curs)))
+        k2 == TLCEval([c \in DOMAIN k |->
+                         IF c \in cs THEN [k[c] EXCEPT !.ent = At(eseq, @)] ELSE k[c]])
+        loose == SortSeq(SelectSeq([i \in 1..Len(k) |-> i],
+                                   LAMBDA i : i \in cs /\ \A j \in DOMAIN named : named[j] # i),
+                         LAMBDA a, b : ConnKey(k2[a]) < ConnKey(k2[b]))
+        cseq == TLCEval(named \o loose)
+        Host(x) == IF x = 0 THEN 0 ELSE At(eseq, x)
+        Conn(c) == IF c = 0 THEN 0 ELSE At(cseq, c)
+    IN [rq |-> [r \in Reqs |->
+                  [q[order[r]] EXCEPT !.ent = Host(@), !.conn = Conn(@), !.prior = Conn(@),
+                                      !.stale = {At(eseq, x) : x \in @}]],
+        ent |-> [i \in 1..Len(eseq) |->
+                   [e[eseq[i]] EXCEPT !.cur = IF @ \in cs THEN At(cseq, @) ELSE 0]],
+        conn |-> [i \in 1..Len(cseq) |-> k2[cseq[i]]]]
+
+Settle(q, e, k, shut, last) ==
     LET cs == TLCEval({c \in DOMAIN k : Live(k[c]) \/ ~k[c].dropped \/ Holders(q, c) # {}})
         es == TLCEval({x \in DOMAIN e : \/ e[x].place # "out"
                                         \/ ~e[x].closed
                                         \/ Requests(q, x) # {}
                                         \/ \E c \in cs : k[c].ent = x})
-        eseq == TLCEval(SelectSeq([i \in 1..Len(e) |-> i], LAMBDA i : i \in es))
-        named == TLCEval(cs \cap ({q[r].conn : r \in Reqs} \cup {q[r].prior : r \in Reqs}
-                                    \cup {e[x].cur : x \in es}))
         \* dialed is read by HTTP3PoolTrace alone, by only for a reason that is not allowed, and repl of a
         \* connection that is over only together with such a reason.
         k2 == TLCEval([c \in DOMAIN k |->
                  IF c \notin cs THEN k[c]
                  ELSE [k[c] EXCEPT
-                         !.ent = At(eseq, @),
                          !.dialed = FALSE,
                          !.repl = @ /\ (Live(k[c]) \/ (k[c].by \notin Allowed /\ Holders(q, c) # {})),
                          !.by = IF @ \in Allowed \/ Holders(q, c) = {} THEN "none" ELSE @]])
-        loose == SortSeq(SelectSeq([i \in 1..Len(k) |-> i], LAMBDA i : i \in cs \ named),
-                         LAMBDA a, b : ConnKey(k2[a]) < ConnKey(k2[b]))
-        cseq == TLCEval(SelectSeq([i \in 1..Len(k) |-> i], LAMBDA i : i \in named) \o loose)
-        Conn(c) == IF c = 0 THEN 0 ELSE At(cseq, c)
-        q2 == [r \in Reqs |->
-                 [Unread(q[r]) EXCEPT
-                    !.ent = IF @ = 0 THEN 0 ELSE At(eseq, @),
-                    !.conn = Conn(@),
-                    !.prior = Conn(@),
-                    !.stale = {At(eseq, x) : x \in {y \in @ \cap es : ~e[y].closed}}]]
-    IN [rq |-> SortSeq(q2, LAMBDA a, b : ReqKey(a) < ReqKey(b)),
-        ent |-> [n \in 1..Len(eseq) |->
-                   [e[eseq[n]] EXCEPT !.cur = IF @ \in cs THEN At(cseq, @) ELSE 0]],
-        conn |-> [n \in 1..Len(cseq) |-> k2[cseq[n]]]]
+        \* Only once the pool is done with: a drain that found it idle leaves it open until DrainClose, and
+        \* Refuse happens there.
+        over == TLCEval(shut /\ (InFlight(q) # {} \/ \A x \in DOMAIN e : e[x].place = "hosts" => e[x].closed))
+        u == TLCEval([r \in Reqs |->
+                 [Unread(q[r], over, last) EXCEPT !.stale = {y \in @ \cap es : ~e[y].closed}]])
+        key == TLCEval([r \in Reqs |-> SortKey(u[r], e, k2)])
+        order == TLCEval(SortSeq([i \in 1..Cardinality(Reqs) |-> i],
+                                 LAMBDA a, b : key[a] < key[b]))
+    IN Numbered(u, e, es, k2, cs, order)
 
 (* How many connections a request in the state x may still ask for. *)
 Left(x) ==
@@ -200,13 +256,23 @@ WithinBound(q, k) ==
     IN /\ \A r \in Reqs : Left(q[r]) + (IF r \in asks THEN 1 ELSE 0) <= Left(rq[r])
        /\ Len(k) <= Len(conn) + Cardinality(asks)
 
-(* The step to q, e and k, which also broke the rules in more. *)
-PutBroken(q, e, k, more) ==
+(* The step to q, e and k, which also broke the rules in more. shut says     *)
+(* that no request is admitted after it.                                     *)
+PutAs(shut, q, e, k, more) ==
     /\ IF Full
        THEN rq' = q /\ ent' = e /\ conn' = k
        ELSE \E q0 \in {Table(q)}, e0 \in {Table(e)}, k0 \in {Table(k)} :
-                \E s \in {Settle(q0, e0, k0)} : rq' = s.rq /\ ent' = s.ent /\ conn' = s.conn
+                \E s \in {Settle(q0, e0, k0, shut, Last)} : rq' = s.rq /\ ent' = s.ent /\ conn' = s.conn
     /\ broken' = broken \cup more \cup (IF WithinBound(q, k) THEN {} ELSE {"InvConnBound"})
+
+(* The guard of Admit. The reduction asks it too: what it drops once no     *)
+(* request is admitted would otherwise hide a guard that admitted one.       *)
+Admits(closed, drains) == ~closed /\ ~drains
+
+(* Drain, Watch and TransportClose, which change what PutBroken reads here,  *)
+(* call PutAs themselves. IdentityChange without Rename hands Put nothing:   *)
+(* it can change Last only to an identity that no request holds.             *)
+PutBroken(q, e, k, more) == PutAs(~Admits(tclosed, draining), q, e, k, more)
 
 Put(q, e, k) == PutBroken(q, e, k, {})
 
@@ -296,8 +362,7 @@ Refuse(r) ==
 Admit(r) ==
     /\ rq[r].pc = "resolved"
     /\ ~MustAsk(r)
-    /\ ~tclosed
-    /\ ~draining
+    /\ Admits(tclosed, draining)
     /\ LET id == rq[r].id
            idle == IF rebound THEN {e \in Hosts : Requests(rq, e) = {}} ELSE {}
            moved == IF rebound THEN Hosts \ idle ELSE {}
@@ -470,12 +535,6 @@ AskAfterFailure(r) ==
                    sconn, closing, phase, leased, ranRevoked, made>>
 
 ----------------------------------------------------------------------------
-(* The identities the resolver can change to. The Wide*.cfg files replace it *)
-(* with LaterIdentities, so that with two identities there is at most one    *)
-(* change.                                                                   *)
-NextIdentities == Ids \ {ident}
-LaterIdentities == {i \in Ids : i > ident}
-
 (* With Rename = TRUE the change renames the identities the requests and    *)
 (* host transports hold, and the resolver's answer keeps its number.        *)
 IdentityChange ==
@@ -491,18 +550,43 @@ IdentityChange ==
     /\ UNCHANGED <<rebound, draining, watched, tclosed,
                    sconn, closing, phase, leased, ranRevoked, made>>
 
+(* Whether a later step may admit the request x. Once none may, none may    *)
+(* again.                                                                    *)
+MayAdmit(x) ==
+    x.pc \in {"new", "resolved", "resolving", "failed"} \/ (x.pc \in Counted /\ x.attempt = 1)
+Admitting == \E r \in Reqs : MayAdmit(rq[r])
+
+(* The VIEW of every configuration with Full = FALSE. Admit and Rebind's    *)
+(* guard alone read rebound, so once no request can be admitted it tells no  *)
+(* two states apart. No invariant may read it.                               *)
+PoolView == <<ident, rebound /\ Admitting, draining, watched, tclosed, rq, ent, conn,
+              sconn, closing, phase, leased, ranRevoked, made, broken>>
+
 (* With Full = FALSE, rebound does not outlast the next admission or Close, *)
 (* and Rebind and Drain have no step where nothing reads them afterwards.   *)
 Rebind ==
     /\ ~QuicOnly
     /\ Reqs # {}
     /\ ~rebound
-    /\ Full \/ (~draining /\ ~tclosed)
+    /\ Full \/ (~draining /\ ~tclosed /\ Admitting)
     /\ made
     /\ rebound' = TRUE
     /\ UNCHANGED <<ident, draining, watched, tclosed, rq, ent, conn,
                    sconn, closing, phase, leased, ranRevoked, made, broken>>
 
+(* Transport.watchDrain, which closes the pool only once nothing is in      *)
+(* flight.                                                                   *)
+Watch ==
+    /\ watched' = TRUE
+    /\ LET es == IF InFlight(rq) = {} THEN Hosts ELSE {}
+       IN PutAs(~Admits(tclosed, TRUE), rq, CloseEnts(ent, es), CloseConns(conn, es, "drain"), {})
+
+(* With Full = FALSE the watcher runs at once while requests are in flight. *)
+(* A later run would change watched alone: the step that ends the last of    *)
+(* them closes the pool (Finish), and nothing is admitted to open it again.  *)
+(* It is the watcher's own step, so that one that closed too early would     *)
+(* close here. With nothing in flight the watcher stays a step of its own,   *)
+(* and the state it leads to has watched for InvDrainedPoolClosed.           *)
 Drain ==
     /\ ~QuicOnly
     /\ Reqs # {}
@@ -510,18 +594,20 @@ Drain ==
     /\ Full \/ ~tclosed
     /\ draining' = TRUE
     /\ rebound' = (Full /\ rebound)
-    /\ UNCHANGED <<ident, watched, tclosed, rq, ent, conn,
-                   sconn, closing, phase, leased, ranRevoked, made, broken>>
+    /\ IF Full
+       THEN UNCHANGED <<watched, rq, ent, conn, broken>>
+       ELSE IF InFlight(rq) # {}
+       THEN Watch
+       ELSE UNCHANGED watched /\ PutAs(~Admits(tclosed, TRUE), rq, ent, conn, {})
+    /\ UNCHANGED <<ident, tclosed, sconn, closing, phase, leased, ranRevoked, made>>
 
-(* Transport.watchDrain, started by the first admission. *)
+(* The watcher of the first admission's Transport.watchDrain. *)
 DrainClose ==
     /\ draining
     /\ ~watched
     /\ ~tclosed
     /\ made
-    /\ watched' = TRUE
-    /\ LET es == IF InFlight(rq) = {} THEN Hosts ELSE {}
-       IN Put(rq, CloseEnts(ent, es), CloseConns(conn, es, "drain"))
+    /\ Watch
     /\ UNCHANGED <<ident, rebound, draining, tclosed,
                    sconn, closing, phase, leased, ranRevoked, made>>
 
@@ -540,7 +626,7 @@ TransportClose ==
     /\ ~tclosed
     /\ tclosed' = TRUE
     /\ LET es == {e \in DOMAIN ent : ent[e].place \in {"hosts", "retired"}}
-       IN Put(rq, CloseEnts(ent, es), CloseConns(conn, es, "close"))
+       IN PutAs(~Admits(TRUE, FALSE), rq, CloseEnts(ent, es), CloseConns(conn, es, "close"), {})
     \* Nothing reads these after Close when Full = FALSE.
     /\ rebound' = (Full /\ rebound)
     /\ draining' = (Full /\ draining)
@@ -795,12 +881,15 @@ NoShutdownWhileEntering ==
     ~(phase = "stopping" /\ \E s \in SConns : sconn[s] = "entering")
 
 ----------------------------------------------------------------------------
-(* The parts of the three-request search. Each Wide*.cfg sets one PartNew   *)
-(* and one PartDrain as ACTION_CONSTRAINTS. The identity changes at most    *)
-(* once there, and the drain starts at most once and never after Close, so   *)
-(* every behavior is in the part that its change and its drain name          *)
+(* The parts of the three-request search. Each WideNew*Drain*.cfg sets one   *)
+(* PartNew and one PartDrain as ACTION_CONSTRAINTS. The identity changes at  *)
+(* most once there, and the drain starts at most once and never after Close, *)
+(* so every behavior is in the part that its change and its drain name       *)
 (* (README.md). No request becomes "new" again or stops being "done", and    *)
-(* neither count depends on the order of the requests.                       *)
+(* neither count depends on the order of the requests. With Full = FALSE the *)
+(* step that starts the drain can leave several more requests done. So the   *)
+(* cap on them before the drain reads the state after the step, which lets   *)
+(* that step pass it, and the drain's guard reads the state before.          *)
 NewCount == Cardinality({r \in Reqs : rq[r].pc = "new"})
 DoneCount == Cardinality({r \in Reqs : rq[r].pc = "done"})
 Changes == ident' # ident
@@ -819,7 +908,7 @@ PartNew3 == ChangesWithNew(3)
 DrainsWithDone(n) ==
     /\ Drains => DoneCount = n
     /\ Closes => draining
-    /\ (~draining /\ ~tclosed) => DoneCount' <= n
+    /\ (~draining' /\ ~tclosed') => DoneCount' <= n
 PartDrain0 == DrainsWithDone(0)
 PartDrain1 == DrainsWithDone(1)
 (* The drain starts while two or more are done, or never. *)

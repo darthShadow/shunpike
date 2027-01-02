@@ -52,26 +52,30 @@ The numbers of requests, connections and host transports also move from step to 
 | The identity and stale list of a request that waits for an answer. | `Answer` replaces both. |
 | The identity of a request in its second attempt, and the identity and attempt number of one that holds a response or was sent a second time. | `Fail` reads the attempt and `AskAfterFailure` the identity only to decide on a second attempt. |
 | Stale transports that are closed or left out. | `InvStaleResolveNoCloseNewer` reads the list when the request is admitted, and admission closes only open transports. |
-| The order of the connections that no request or host transport names. | No step and no property names a connection by its number there. |
+| The order in which host transports and connections were made. They are numbered as the sorted requests name them. | No step and no property names one by its number. They ask whether two numbers are equal, which renumbering keeps, and never which is larger. |
+| A request that is not counted, once the guard `Admits` admits no more and a request is in flight or every pooled transport is closed. It counts as done. | Only `Admit` counts a request, and nothing else such a request does touches the pool. The properties read counted requests and responses alone. `Admit` asks the same `Admits`, so a guard that lets one in after a drain or `Close` also keeps these requests. |
+| Whether a counted request can have a second attempt, once no request is admitted, or when its identity is the resolver's and no change can follow. A failed request with that identity counts as done. | `AskAfterFailure` retries only under another identity, and once no request is admitted a second attempt can only be refused. |
+| `watched` staying `FALSE` while requests are in flight after a drain: `Drain` runs the watcher at once. | A later run would change `watched` alone, since `Finish` closes the pool when the last request ends and nothing opens it again. The step is the watcher's own, so a watcher that closed a busy pool still does. `InvDrainedPoolClosed` asks only in states with `watched` `TRUE`, and those are the states kept. |
+| `rebound`, once no request can be admitted again. Every such search sets the `VIEW` `PoolView`. | `Admit` and `Rebind` alone read it, and no property does. |
 | The step of a second request with the same record as an earlier one. | It leads to the same states with the two requests exchanged. |
 
-Also with `Full = FALSE`, `Rebind` and `Drain` have no step once nothing would read them, and `Close` resets what nothing reads after it. This was compared once, as scratch, with `QuicOnly = FALSE` and `SConns = {}`: the search with `Full = TRUE`, each state put through the module's reduction, gave exactly the states of the search with `Full = FALSE` and the same steps between them, but for steps that change nothing. The sizes were one request with two identities (2,902 reduced states and 15,812 steps, from 106,310 full states), the same with `Rename = TRUE` (1,451 and 7,901, from 106,310) and two requests with one identity (22,365 and 126,390, from 466,589). For larger sizes the module and this file give the argument. Nothing in the repository repeats the comparison.
+Also with `Full = FALSE`, `Rebind` and `Drain` have no step once nothing would read them, and `Close` resets what nothing reads after it. This was compared once, as scratch, with `QuicOnly = FALSE` and `SConns = {}`: each state of the search with `Full = TRUE` was put through the module's reduction, and the states of both searches were then numbered one way. Both had the same states and the same steps between them, but for steps that change nothing. The sizes were one request with two identities (1,582 reduced states and 8,214 steps, from 106,310 full states), the same with `Rename = TRUE` (791 and 4,104, from 106,310), the same with `LaterIdentities` (370 and 1,398, from 10,368) and two requests with one identity (4,873 and 23,658, from 466,589). Leaving out the order of creation, requests that are not counted, second attempts, `watched` and `rebound` was also compared on two requests with two identities and `LaterIdentities`: a search that keeps all five, put through the module's reduction, had the same 25,655 states and the same 143,081 steps that change something as the module's search, from 119,028 states. Three requests with one identity were compared the same way on the states with at most two connections: the same 15,423 states and 74,875 steps, from 54,479 states. No comparison covers three requests with more than two connections. For larger sizes the module and this file give the argument. Nothing in the repository repeats these comparisons.
 
 ## Configurations
 
 | File | Bounds | Checks | Distinct States |
 |---|---|---|---|
-| `Pool.cfg` | 2 requests, 2 identities | The whole client pool, safety. | 1,207,750 |
+| `Pool.cfg` | 2 requests, 2 identities | The whole client pool, safety. | 291,296 |
 | `Retry.cfg` | 2 requests, 1 identity, the fork's pool alone | The retry that replaces a connection, and `EventualRetiredClose` with a fair grace timer. | 11,986 |
 | `EdgeEnum.cfg` | Those of `Retry.cfg` | Prints the edges that the replay takes. | 11,986 |
 | `RetrySafety.cfg` | 3 requests, 1 identity, the fork's pool alone | The safety properties of the retry, and the safety form of `EventualRetiredClose`. | 2,261,457 |
 | `Server.cfg` | 2 server connections | Admission and shutdown. | 180 |
-| `WideNew*Drain*.cfg`, 12 files | 3 requests, 2 identities, at most one change of identity | The properties of `Pool.cfg` with a third request. | Not counted |
-| `WideIds.cfg` | 1 request, 3 identities | The properties of `Pool.cfg` with a third identity. | 6,792 |
+| `WideNew*Drain*.cfg`, 12 files | 3 requests, 2 identities, at most one change of identity | The properties of `Pool.cfg` with a third request. | 138,117 to 1,250,418 each |
+| `WideIds.cfg` | 1 request, 3 identities | The properties of `Pool.cfg` with a third identity. | 3,771 |
 
-Times vary with the machine. On 4 CPUs `Pool.cfg`, with its witnesses, takes a little under 5 minutes and `RetrySafety.cfg` a little over 3 minutes, each on 4 workers, and `Retry.cfg` and `Server.cfg`, each with its witnesses, under half a minute. `WideIds.cfg` takes 2 s. The job of `EdgeEnum.cfg` takes about a minute, with the replay on 2 processors. These times are from the lab host. No part of the release search has been timed to its end. A release run gives each part's job 60 minutes.
+Times vary with the machine. On 4 CPUs `Pool.cfg`, with its witnesses, takes under 2 minutes and `RetrySafety.cfg` a little over 3 minutes, each on 4 workers, and `Retry.cfg` and `Server.cfg`, each with its witnesses, under half a minute. `WideIds.cfg` takes about 2 s. The job of `EdgeEnum.cfg` takes about a minute, with the replay on 2 processors. These times are from the lab host. A release run gives each part's job 60 minutes. On 4 CPUs of the lab host the parts take 34 s to 321 s.
 
-Two requests are not shown to be wide enough. No run compares the states and steps of two and three requests, since three are too many to list; the release run holds three.
+Two requests are not shown to be wide enough. No run compares the states and steps of two and three requests; the release run holds three.
 
 Two identities are not wide enough: with one request, a third adds states and steps. The release run holds three with one request (`WideIds.cfg`); no run compares two and three with two requests. Two server connections are wide enough: with three, the states and steps of any two of them are those of two. The three requests of `RetrySafety.cfg` are not shown to be wide enough: a search with four did not end in 3 minutes, and nothing searches four.
 
@@ -95,12 +99,12 @@ In this search the identity changes at most once, and the drain starts at most o
 The 12 files are the combinations. Each sets one `PartNew` and one `PartDrain` as `ACTION_CONSTRAINTS`:
 
 - `PartNew<n>` allows no step that leaves fewer than `n` requests new before the change, and allows the change only while `n` are new.
-- `PartDrain0` and `PartDrain1` allow no step that leaves more than their number done before the drain, allow the drain only with exactly that number done, and allow `Close` only after the drain.
+- `PartDrain0` and `PartDrain1` allow no step that leaves more than their number done before the drain, allow the drain only with exactly that number done, and allow `Close` only after the drain. The step that starts the drain may itself leave more done, because requests that are not counted can then count as done.
 - `PartDrainLate` allows the drain only with two or more done.
 
 Every step of a behavior passes the two constraints that name its values, so the behavior is in that part. A part has no behavior that the whole search lacks, since a constraint only removes steps. The parts together therefore reach exactly the states of the whole search. They share the states before the change and the drain, so their counts add up to more than the whole's.
 
-With two requests in place of three, the whole search and every part end. Compared state by state, the 12 parts together hold exactly its 119,028 states. No step passes `PartNew3` there, so the three `New3` parts hold only the first state and the comparison does not test them. Nothing in the repository repeats it.
+With two requests in place of three, the whole search and every part end. Compared state by state without the `VIEW`, which no constraint reads, the 12 parts together hold exactly its 26,232 states. No step passes `PartNew3` there, so the three `New3` parts hold only the first state and the comparison does not test them. Nothing in the repository repeats it.
 
 ## Tie to the Code
 
