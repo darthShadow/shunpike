@@ -1,14 +1,33 @@
 # Apple Glue
 
-Plain Swift, source only, for an app or a bundle that embeds the device core on iOS, tvOS or macOS. The repository root's `Package.swift` exposes this directory as the `ShunpikeDevice` SwiftPM library product, so add this repository as a package dependency at the same shunpike version as the Go module instead of copying the Swift files. The glue calls no generated binding: the embedding code connects `PlatformObserver` to `SetPlatformJSON` and `NodeKeyStore` to `Config.NodeKey`. A speed test over regular HTTPS needs no glue of its own: leave `Config.RegularTransport` nil and set `Config.RegularAuth` to add the app's auth headers. A test that may use only an unmetered network binds its sockets to the observer's `default_route_interface`.
+Plain Swift source files for an iOS, tvOS, or macOS application or binding module that embeds Shunpike's `device` core. The repository root's [`Package.swift`](../../Package.swift) exposes this directory as the `ShunpikeDevice` SwiftPM library product; depend on this repository at the same Shunpike version as your Go module instead of copying the Swift files.
 
-| File | What it does |
-|---|---|
-| `PlatformObserver.swift` | Watches `NWPathMonitor`, the low power switch (iPhone and iPad; tvOS and macOS report `low_power: false`) and app visibility (iOS and tvOS, read at `start` through `UIApplication.shared`, which an app extension does not have, and followed from then on; `foreground` is false while the app's state is the background one, which is also where a scene-based app is at launch; nothing is handed over before that state is read; macOS stays `foreground: true`), and hands the platform state as JSON to a function you give it. `route_epoch` rises on every path update. `network_cost` is `metered` when the path is expensive or constrained (cellular, personal hotspot or Low Data Mode), `unmetered` on another satisfied path, and `unknown` whenever `status != .satisfied` and after `stop()`. `default_route_interface` is the first of the path's `availableInterfaces`, the preferred one (a VPN's when the VPN is preferred), and empty without a satisfied path and after `stop()`; it goes out in the same push as `network_cost`. An app that stays active in the background tells each core client with `Client.SetBackgroundActive`; that claim is per client, not part of this state. Pass the JSON to `SetPlatformJSON`. `reportNetworkChange()` raises `route_epoch` for a change the OS does not announce, such as a granted Local Network permission. |
-| `NodeKeyStore.swift` | Keeps the device's node private key as a data protection keychain item, readable after the first unlock and never restored to another device. `load` returns nil only when no item exists; any other error throws and leaves the item alone. On macOS the process must be signed and provisioned, or the keychain answers `-34018`. |
+The glue calls no generated binding directly. Your embedding layer connects two hooks:
 
-A key store is named by an opaque storage key of 1 to 1024 bytes of UTF-8. Only its SHA-256 (lowercase hex) is used: it is the keychain account, under the service `shunpike.node-key`.
+- `PlatformObserver` -> `device.SetPlatformJSON`
+- `NodeKeyStore` -> `device.Config.NodeKey`
 
-Declared platforms in `Package.swift`: iOS 18, tvOS 26, macOS 26 (Swift 5 language mode).
+Speed tests over regular HTTPS need no extra glue: leave `device.Config.RegularTransport` nil and set `device.Config.RegularAuth` to add your request auth headers. A regular-route speed test that requires an unmetered network binds its sockets to the observer's `default_route_interface`.
 
-CI cross-compiles the Go library packages for iOS without cgo and runs `swift build --product ShunpikeDevice` and `swift test` on macOS (unit tests in `device/appletest` against in-memory fakes), without running iOS, tvOS or simulator tests.
+## Files
+
+### `PlatformObserver.swift`
+
+Watches `NWPathMonitor`, Low Power Mode, and app visibility, and pushes platform state as JSON to your callback:
+
+- **Lifecycle and power:** On iOS and tvOS, visibility reads `UIApplication.shared` at `start` (unavailable in app extensions) and tracks transitions thereafter; `foreground` is `false` while in the background (including scene-based app launch), and nothing is pushed until visibility is read. macOS stays `foreground: true`. Apps that stay active in the background tell each `device.Client` with `SetBackgroundActive`. Low Power Mode maps to `low_power` on iOS and iPadOS; tvOS and macOS report `low_power: false`.
+- **Network cost and interface:** `network_cost` is `metered` when the path is expensive or constrained (cellular, personal hotspot, or Low Data Mode), `unmetered` on any other satisfied path, and `unknown` when `status != .satisfied` or after `stop()`. `default_route_interface` is the preferred interface (first in `availableInterfaces`, including a preferred VPN) or empty without a satisfied path or after `stop()`, pushed together with `network_cost`.
+- **Route changes:** `route_epoch` increments on every path update. Call `reportNetworkChange()` to bump `route_epoch` for changes the OS does not announce, such as a granted Local Network permission.
+
+### `NodeKeyStore.swift`
+
+Stores the device's 32-byte node private key as a data-protection keychain item, readable after first unlock and never restored to another device. `load` returns `nil` only when no item exists; any other error throws and leaves the item untouched. On macOS, the process must be signed and provisioned or the keychain returns `-34018`.
+
+## Requirements and Key Storage
+
+- **Declared SwiftPM platforms (`Package.swift`):** iOS 18, tvOS 26, macOS 26 (Swift 5 language mode).
+- **Key naming:** A key store takes an opaque UTF-8 storage key (1 to 1,024 bytes) and uses only its lowercase hex SHA-256 as the keychain account under service `shunpike.node-key`.
+
+## Testing Limits
+
+CI cross-compiles Shunpike's Go library packages for iOS without cgo, builds `ShunpikeDevice` unsigned for iOS and tvOS, and runs `swift build --product ShunpikeDevice` and `swift test` on macOS (unit tests in `device/appletest` against in-memory fakes). Neither CI nor this release runs tests on simulators or real iPhones, iPads, or Apple TVs.

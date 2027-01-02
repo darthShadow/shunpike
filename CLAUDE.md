@@ -2,7 +2,7 @@
 
 ## Related Docs
 
-- [README.md](README.md) -- read `Goals` before speed changes, `Versions and Tags` before breaking changes, and `Checks` before commits.
+- [README.md](README.md) -- read `Goals` before speed changes and `Versions and Tags` before breaking changes; read [CONTRIBUTING.md](CONTRIBUTING.md) (`Checks`) before commits.
 - [docs/NETWORKS.md](docs/NETWORKS.md) -- read before editing path liveness, probing, recovery, or MTU handling.
 - [coordination/SPEC.md](coordination/SPEC.md) -- read before editing wire types, limits, or decoders.
 - `formal/<model>/README.md` -- each lists the files its TLA+ model covers. Search them for a file's path before editing it, and read the README of each model that covers it.

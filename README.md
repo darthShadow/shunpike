@@ -1,22 +1,79 @@
 # Shunpike
 
-Shunpike is a Go library that connects peers over a direct UDP path and runs QUIC across it, carrying HTTP/3 and any protocol an application registers. A coordination service tells each device which peers it may contact. The engine turns that peer list into direct QUIC connections.
+Shunpike lets two programs on different networks talk to each other directly, even when both sit behind home routers, instead of sending all traffic through a server in the middle. Direct connections avoid relay bandwidth costs and extra network hops.
 
-If a direct connection is slow or drops, see [`docs/NETWORKS.md`](docs/NETWORKS.md) for known causes, limits, and what to collect.
+Shunpike is a Go library that you embed in your own programs -- it is not a standalone app, a VPN, or a hosted relay service. You still run a small server of your own to introduce the two sides (behind your own login and permissions), and your program keeps a normal HTTPS or TCP route for networks where a direct connection cannot work.
+
+## Start Here
+
+- **Evaluating Shunpike?** Read [How It Works](#how-it-works), [What to Expect](#what-to-expect), and [Performance and Reliability](docs/PERFORMANCE.md).
+- **Using an app or server powered by Shunpike?** Read [What to Expect](#what-to-expect) and [Networks, Limits, and Troubleshooting](docs/NETWORKS.md).
+- **Embedding Shunpike in a program?** Jump to [Using Shunpike](#using-shunpike), [Packages](#packages), [Getting Started](docs/GETTING-STARTED.md), and [What Your Program Must Handle](docs/INTEGRATION.md).
+- **Working on Shunpike itself?** Read [CONTRIBUTING.md](CONTRIBUTING.md) and [Forks](#forks).
 
 ## Status
 
-Shunpike is pre-1.0. The exported Go API and the coordination wire protocol can change in any release before 1.0. It is a general-purpose Go transport library for direct connections between a host and its devices: one QUIC endpoint per engine that dials and accepts HTTP/3 and any registered ALPN protocol, with no engine TCP client and no built-in data relay. HTTP/1.1 runs on each platform's own stack, except in `engine/speedtest`, whose regular-route tests use Go's `net/http`. Shunpike builds against forks of quic-go and Tailscale (see [Forks](#forks)).
+Shunpike is pre-1.0. Both the exported Go API and the coordination wire format can change before 1.0, so pin a release version.
+
+Two library-wide limits apply today:
+
+- **No built-in data relay or TCP fallback:** Shunpike does not ship a data relay or a TCP fallback path. Your program must keep its own regular HTTPS or TCP route for networks where a direct connection cannot work.
+- **Not tested on real phones:** Automated checks run on Linux, macOS, and simulated networks, not on physical Android or iOS devices.
+
+## How It Works
+
+Two programs behind home routers or firewalls usually cannot open a direct connection on their own because each router hides internal addresses behind NAT (Network Address Translation). Shunpike coordinates the introduction over HTTPS, punches a direct UDP (User Datagram Protocol) path between the two machines, and runs encrypted QUIC (a UDP-based transport that carries HTTP/3 or custom protocols) across that path:
+
+```text
+                HTTPS (your existing server)
+          +--------------------------------------+
+          |  Coordination  +  Optional Signaling |
+          |  (keys, leases, endpoints, discovery)|
+          +-------------------+------------------+
+                     ^                 ^
+            netmap & |                 | discovery pings
+          signaling  |                 | (when needed)
+                     v                 v
+        +----------------+         +----------------+
+        |   Host Engine  | <=====> |  Client Engine |
+        |   (UDP / QUIC) |  direct |   (UDP / QUIC) |
+        +----------------+  HTTP/3 +----------------+
+               |                               |
+               +--- regular HTTPS fallback ----+
+                    (owned by your program)
+```
+
+1. **Coordination (HTTPS):** Your server embeds `host.Coordination` (or implements `coordination/server`) behind your own login and authorization. Authorized clients register their public keys and candidate UDP addresses, and fetch a netmap (peer directory) listing the live hosts in that store.
+2. **Discovery and NAT traversal (UDP, STUN, and optional signaling):** Each peer runs an `engine.Engine`, which uses Tailscale's magicsock to discover local and public addresses, exchange discovery pings, and punch a direct UDP path through NAT. Because Shunpike ships no default STUN servers (small lookup servers that tell a program its router's public address), peers that do not already have a reachable or advertised public address need STUN servers configured on both ends. An optional discovery-only signaling WebSocket (`coordination/signaling`) helps peers find each other when both sit behind NAT; it carries small discovery messages, not bulk data.
+3. **Transport (QUIC + TLS 1.3):** Once a direct UDP path is up, the engine runs one QUIC endpoint over it. Clients verify the host using an SPKI pin (the SHA-256 hash of the host's TLS public key). On top of QUIC, `engine/peerhttp3` carries HTTP/3, or you can register any custom protocol by its ALPN (Application-Layer Protocol Negotiation) name with `Engine.Handle`.
+
+## What to Expect
+
+**What works well:**
+
+- Peers behind typical home routers, as well as destination-dependent NAT pairs exercised in lab suites, punch direct UDP paths without manual port forwarding when STUN servers are configured.
+- If a router rebinds a UDP port mid-transfer, the engine follows the new address without dropping the QUIC connection.
+- The default congestion controller (adaptive BBRv3) learns steady independent or few-packet-burst link loss instead of collapsing throughput the way fixed low loss thresholds can.
+- After a link cut or a drop in the path's maximum packet size (MTU), the engine probes immediately to resume the connection and resets packet sizes instead of waiting out long backoffs.
+- Direct QUIC connections require TLS 1.3 and check the host's pinned public key.
+
+**What to watch out for:**
+
+- On networks that block UDP, no direct path forms. A network that throttles UDP may still form a slow path; the application decides when to use its regular route.
+- On clean short links, plain HTTPS over TCP is slightly faster than Shunpike and sends no background liveness pings. On a long 350 ms link with packet loss, Shunpike climbs slowly in the first 10 seconds and trails HTTPS tuned with BBR and 128 MiB buffers on both ends.
+- On links with repeated short outages (tens of milliseconds, as seen on some satellite lines), some transfers can settle far below post-loss speed even though steady random loss and few-packet bursts hold up. See [Performance and Reliability](docs/PERFORMANCE.md#steady-loss-bursts-jitter-and-shallow-queues).
+- Active direct paths exchange roughly 4 pings and 4 pongs per second in each direction (about 2 per second when idle). See [Networks, Limits, and Troubleshooting](docs/NETWORKS.md#path-liveness-and-ping-costs).
+- Real phones and several network shapes (including carrier-grade NAT, VPNs, IPv6-to-IPv4 translation, and external data relays) do not have automated verification yet. See [Networks, Limits, and Troubleshooting](docs/NETWORKS.md#ordinary-networks).
 
 ## Goals
 
-On a clean, short path, a transfer over Shunpike should cost as close as possible to a single HTTP/1.1 or HTTP/2 stream over TCP: bytes on the wire, requests, connections and CPU per second of transfer. On a lossy or long path it should deliver better throughput, startup and seek times than that stream. Judge each change to the engine, `peerhttp3` or the forks against both conditions.
+On a clean, short path, a transfer over Shunpike should cost as close as possible to a single HTTP/1.1 or HTTP/2 stream over TCP: wire bytes, requests, connections, and CPU per second of transfer. On a lossy or long path, it should deliver better throughput, startup, and seek times than that stream. Every change to `engine`, `peerhttp3`, or the forks is judged against both goals.
 
-Shunpike picks reasonable defaults rather than adding options, and every kept option must justify itself. Generic opt-in transport features belong in `engine`, and generic client features belong in `device`.
+Shunpike prefers sensible defaults over configuration knobs. Each option needs a concrete use case. Generic opt-in transport features belong in `engine`, and generic client features belong in `device`.
 
 ## Using Shunpike
 
-A consumer module must add the same two `replace` lines to its own `go.mod`. Go ignores `replace` directives in a dependency's `go.mod`, so the lines in this repository do not reach the consumer.
+Add Shunpike to your Go module and copy the same two `replace` lines into your own `go.mod`. Go ignores `replace` directives inside dependencies, so the lines in this repository do not carry over automatically.
 
 ```
 replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.9
@@ -24,114 +81,59 @@ replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shu
 replace tailscale.com => github.com/darthShadow/tailscale v1.106.7-shunpike.4
 ```
 
+Two v0.4.0 integration limits apply when you embed Shunpike:
+
+- If you pass untrusted peer keys straight to `Engine.SetPeers` outside the coordination protocol decoders, validate them yourself first.
+- Give any listed relay region a DNS hostname rather than an IP address, because dialing a relay by IP skips checking that its certificate matches that address.
+
+To run a complete host and client locally in a few minutes, follow [Getting Started](docs/GETTING-STARTED.md) or [`examples/README.md`](examples/README.md). Before shipping an integration, read [What Your Program Must Handle](docs/INTEGRATION.md).
+
 ## Packages
 
-Start with `host` and `device` to embed direct connections, `engine` for custom protocols, or `coordination` to run a coordination service or store.
+Start with `host` and `device` to add direct HTTP/3 to a server and its clients, `engine` for custom QUIC protocols, or `coordination` to build a custom coordination service or storage backend.
 
-| Package | What it does |
+| Package | What It Does |
 |---|---|
-| `host` | Server kit for embedding a coordinator (`Coordination`, no UDP socket, runs on any replica) and one running engine generation (`Host`) over a `server.Store`. Mount `speedtest.NewHandler` on both HTTP/3 and HTTPS to serve speed tests. |
-| `device` | Client core for embedding in an app to reach one host over direct GET and HEAD requests through a token-scoped loopback gateway (headers stay in memory), manage engine warm-up and fallback actions, and run `CheckSpeed`, `FullSpeed`, `PlaybackSpeed`, and opt-in `SetSpeedWatch`. Platform glue lives in [`device/android`](device/android/README.md) and [`device/apple`](device/apple/README.md). |
-| `engine` | Owns one Tailscale magicsock bind and one QUIC endpoint (`SetPeers`, `SetAdvertisedEndpoints`, `Handle`, `Dial`, `Ready`, `Path`, `Endpoints`, `Link`, `WatchLinks`, `Shutdown`, `Close`). Relayed data stays denied unless `Config.RelayedDataAllowed` permits the peer. Also provides explicit local probes (`ProbeCapabilities`, `ProbeNAT`, `ProbePortMapping`), which disable Tailscale network namespace binding for the process. |
-| `engine/peerhttp3` | Serves and dials HTTP/3 as one protocol on an engine's QUIC endpoint. Servers re-check peer leases on every request; clients pin the peer's SPKI SHA-256 digest. |
-| `engine/speedtest` | Tests whether direct HTTP/3 or regular HTTP/1.1 carries a needed rate (`Check`, `Watch`) or measures kept speed (`FullSpeed`, about 8 s, at most 200 MB; live updates via `WithProgress`). Never uses HTTP/2 or a relayed path, and knows nothing about metered networks. |
-| `engine/coordclient` | Keeps an engine registered with a coordination service and follows its netmap (`Run`). |
-| `engine/cmd/peerhttp3` | Standalone command serving or timing `/media` and `/bench` over `peerhttp3` with a static peer graph. |
-| `coordination/protocol` | Standard-library wire types, strict decoding, canonical `NetmapVersion` hashing, and signaling `CheckFrame`. |
-| `coordination/server` | `Store` interface (including per-label host ownership), an in-memory store, `Server`, and `Directory` cache; imports no Tailscale packages. |
+| `host` | Server kit combining a coordinator (`Coordination`, no UDP socket, runs on any replica) and one running engine generation (`Host`) over a `server.Store`. |
+| `device` | Client core for reaching one host over direct GET and HEAD requests through a token-scoped loopback gateway, managing warm-up and fallback advice, and running speed tests (`CheckSpeed`, `FullSpeed`, `PlaybackSpeed`, `SetSpeedWatch`). Platform glue lives in [`device/android`](device/android/README.md) and [`device/apple`](device/apple/README.md). |
+| `engine` | Owns one magicsock UDP bind and one QUIC endpoint (`SetPeers`, `Handle`, `Dial`, `Ready`, `Path`, `Link`, `WatchLinks`, `Shutdown`, `Close`), plus local probes (`ProbeCapabilities`, `ProbeNAT`, `ProbePortMapping`, which disable Tailscale network namespace binding for the whole process). |
+| `engine/peerhttp3` | Serves and dials HTTP/3 over an engine's QUIC endpoint, re-checking peer leases on every server request and pinning the peer's SPKI SHA-256 digest on the client. |
+| `engine/speedtest` | Checks whether direct HTTP/3 or regular HTTP/1.1 meets a needed rate (`Check`, `Watch`; 5 s transfer window / 10 s total ceiling) or measures sustained throughput (`FullSpeed`; 8 s transfer window / 15 s total ceiling, up to 200 MB). |
+| `engine/coordclient` | Registers an engine with a coordination service and keeps its peers and regions synced to the netmap. |
+| `engine/cmd/peerhttp3` | Standalone binary for serving or timing `/bench` and `/media` over `peerhttp3` with a static peer graph. |
+| `coordination/protocol` | Standard-library-only wire types, strict JSON decoders, canonical `NetmapVersion` hashing, and signaling `CheckFrame` rules. See [`coordination/SPEC.md`](coordination/SPEC.md). |
+| `coordination/server` | `Store` interface (including host label ownership), an in-memory store, `Server`, and `Directory` cache. Imports no Tailscale packages. |
 | `coordination/signaling` | Discovery-only DERP `Region` for a `Server` and its `Directory`. |
-| `coordination/server/storetest` | Clock-independent conformance test suite (`storetest.Run`) for `Store` implementations, covering device admission, key uniqueness, host label ownership, retention, and concurrent writes. |
-| `examples` | Separate Go module with `examples/host`, `examples/device`, and `examples/e2e`, importing only Shunpike packages. See [`examples/README.md`](examples/README.md). |
+| `coordination/server/storetest` | Clock-independent conformance suite (`storetest.Run`) for custom `Store` implementations. |
+| `examples` | Separate Go module with runnable `examples/host`, `examples/device`, and end-to-end tests. See [`examples/README.md`](examples/README.md). |
 
-`coordination/SPEC.md` states the wire rules and limits, and `coordination/vectors/` pins them. Authentication and account policy belong to the embedding application.
+Authentication and account policy stay in your application, not in Shunpike.
 
-## What Your Program Must Handle
+## Performance and Reliability
 
-- **Fallback route:** Keep an external fallback route. Shunpike has no built-in data relay and no engine TCP client.
-- **Caller authentication:** `Conn.Peer()` and `peerhttp3.ConnFromContext` map incoming packets by source IP and port and do not cryptographically prove who called. Authenticate protected requests in your application handlers (`host/doc.go`).
-- **Mid-transfer retries:** Decide which requests are safe to retry after path loss or key changes (`peerhttp3.Transport`).
-- **Datagram size and blocking:** Handle `*engine.DatagramTooLargeError` (usable payload starts below 1,200 bytes and can drop temporarily after a brief outage) and note that `SendDatagram` blocks without a context once 32 datagrams are queued (`engine/conn.go`).
-- **Store trust domain and netmap caps:** One `server.Store` is one trust domain capped at 256 live hosts and 1 MiB per encoded netmap (`host/doc.go`, `coordination/protocol/validate.go`). `Server.ClaimHost` and `Server.PutHost` do not refuse a 257th live host, after which `protocol.DecodeNetmap` rejects the netmap for every `DecodeNetmap` and `coordclient` client of that store (existing connections do not drop immediately).
-- **Store host ownership:** A custom `server.Store` keeps one `HostOwner` record per label and fences `PutHost`, `PutConfirmation`, and `DeleteHost` by it (`coordination/server/store.go`). `HostOwner` reads the active owner without creating a record; `ClaimHost` atomically replaces `prev` (`""` matches only an absent or expired record; repeating the current `owner` is a no-op; empty `owner` or mismatched `prev` returns `ErrStaleHost`) and immediately hides any earlier owner's entry and confirmations from `Hosts` and `Confirmations`. `PutHost` and `PutConfirmation` return `ErrStaleHost` for an empty or mismatched owner and `ErrHostUnclaimed` when a non-empty owner finds no active record; `DeleteHost` hides the entry and confirmations and rotates the owner to a fresh unheld random value (never `""`), returning `ErrStaleHost` when `owner` is empty or does not match the recorded owner (including an absent record). Owner and tombstone records stay held until the greatest retention deadline since the current claim (`HostOwnerRetention`, 1 hour, past `max(deadline, now)` of the claim, each `PutHost`, and each live `PutConfirmation` write; no later shorter write or deletion lowers it), and multi-process stores must use one clock for that retention. Concurrent writes serialize per label and live node key, and a live host outranks devices (`PutDeviceReplacing` returns `ErrNodeKeyConflict`) and evicts any device or other label holding its key (rotating a displaced live host's owner; a lapsed entry goes alone). Verify custom stores with `storetest.Run` (`coordination/server/storetest`).
-- **Host replacement:** Each `host.Start` claims its label (`host/doc.go`, `host/host.go`). When another host claims the label or takes its node key under another label, the replaced host learns this only after the store refuses a write (`ErrStaleHost`), because `Status()` does not read the store; until then both hosts may serve and report `Status().Ready` true. Once marked replaced, `Status().Ready` stays false, `Status().PublishErr` keeps the `ErrStaleHost` error, both publication loops stop, it makes no further host or confirmation writes, and `Shutdown` does not delete the label's host entry -- yet it keeps serving existing connections until you stop it or its packet permit ends. Stop the old host before starting the next, or use non-overlapping `PacketPermitDeadline` functions, if overlap is not allowed. A claim replaces the prior host for good: it stays replaced even if the `Start` that claimed the label then fails. (If a store loses all records and holds no owner, a host that has not learned it was replaced reclaims its label on its next write; on a networked store, a timed-out claim applied late can still take the label and stop publication until a new `Start` runs.)
-- **Device scope and platform state:** `device` serves one host over GET and HEAD only, expects signaling region ID 0 when explicit regions are listed (`device/doc.go`), and refuses speed tests with `ErrMetered` unless the call sets `allowMetered` whenever the process never calls `SetPlatform` (leaving network cost unknown).
-- **Blocking receive queue:** `Policy.BlockReceiveQueue` applies only to non-serving engines and pauses sibling peers on the same socket while waiting (`engine/policy.go`).
-- **Speed test byte budgets and slots:** `engine/speedtest` moves up to 200 MB per full run with no cumulative per-caller byte cap (add a server rate limit if needed). An early-stopped HTTP/3 download check can leave its slot taken for a few seconds, so retry shortly after a busy refusal.
-- **Persistent node identity:** `engine.GenerateNodePrivate` is non-exportable; generate and save 32 random bytes yourself and pass them to `NodePrivateFromBytes` (`engine/engine.go`).
-- **Multi-replica registration without signaling:** When signaling is off, route `/registration` to the replica with the attached `Host` or call `Coordination.ReloadLocal` (`host/doc.go`).
+On an emulated Linux link (single connection, both ends on one machine, not the open internet), Shunpike `v0.4.0-rc.1` holds over 900 Mbit/s on a 40 ms 1 Gbit/s link even at 4% packet loss, where plain HTTPS with stock Linux CUBIC drops near 1 Mbit/s, and resumes in under half a second after a 3 s or 12 s link cut. Plain HTTPS with stock CUBIC is slightly faster on clean short and 100 Mbit/s links, and BBR HTTPS with 128 MiB buffers on both ends beats Shunpike on long 350 ms lossy links, where Shunpike climbs slowly in the first 10 seconds.
 
-## Networks
-
-See [`docs/NETWORKS.md`](docs/NETWORKS.md) for ordinary and damaged network coverage, outage recovery behavior, path liveness and ping costs, Linux UDP GSO kernel faults and workarounds, and what to collect when Direct is slow.
+See [Performance and Reliability](docs/PERFORMANCE.md) for the full tables, conditions, formal verification, and gaps, and [Networks, Limits, and Troubleshooting](docs/NETWORKS.md) for network behavior and diagnostics.
 
 ## Versions and Tags
 
-Shunpike releases use `vX.Y.Z` tags. A release candidate `vX.Y.Z-rc.N` comes before a release for programs that test it, and Go's `latest` skips it. A fork tag is `<upstream version>-shunpike.<N>`: `v0.64.1-shunpike.1` is the first release over quic-go `v0.64.1`, where `N` numbers the fork's releases over that upstream version. Shunpike's `main` and every release pin fork tags only, never commits, including when a fork sits on an unreleased upstream commit under its fallback (each fork's `PATCHES.md` states when that fallback applies).
+Shunpike releases use `vX.Y.Z` tags. Pre-releases use `vX.Y.Z-rc.N`, which Go's `latest` ignores. Fork tags follow `<upstream-version>-shunpike.<N>` (for example, `v0.66.0-shunpike.9` is the ninth fork release on top of quic-go `v0.66.0`). Shunpike's `main` branch and every release pin fork tags only, never raw commits.
 
-Pin a version. v0.5 is the planned overhaul; its server is planned to accept the v0.2--v0.4 format and v0.6 is not, so move every client to v0.5 before any server to v0.6, and use your regular route whenever the revision you receive is not one you know.
+Pin a version before depending on Shunpike. v0.5 is the planned overhaul of the Go and wire surfaces. A v0.5 server is planned to still accept the v0.2--v0.4 coordination format while v0.6 will not, so plan to upgrade clients to v0.5 before moving servers to v0.6, and fall back to your regular route whenever a server reports an unknown `protocol.Revision`.
 
-## What Is Planned
-
-Future work focuses on simplifying the public Go and wire surfaces, reducing fork maintenance, broadening reach across restrictive networks and additional platforms, and expanding automated network coverage and documentation. None of this direction carries a committed schedule or fixed order.
+Future work focuses on simplifying the public Go and wire surfaces, reducing fork maintenance, broadening reach across restrictive networks and platforms, and expanding automated network coverage and documentation. None of this direction carries a committed schedule or fixed order.
 
 ## Forks
 
-Shunpike carries required transport and path-recovery changes as patch series on the `main` branch of two forks. `PATCHES.md` in each fork lists every patch, opt-in boundary, and test.
+Shunpike builds against maintained forks of `quic-go` and `tailscale` because it needs transport and path-recovery changes that are not in upstream releases. Because Go applies module `replace` directives across your whole module, those forks also apply their default behavior changes to any other code in your module that imports `quic-go` or `tailscale`, even if it sets no Shunpike option. Each fork documents every patch, opt-in boundary, default change, and test in its `PATCHES.md`.
 
-### quic-go
-
-[github.com/darthShadow/quic-go](https://github.com/darthShadow/quic-go) patches `v0.66.0` for opt-in BBRv3 with a quiche-based pacer and a self-adjusting loss limit (`Config.BBRLossThresholdPercent = BBRLossThresholdAutomatic`), ACK decimation, PMTU black-hole recovery, non-UDP DF/GSO adapters and scaled stream gap limits, receive subscriptions, a waiting receive queue (`Config.BlockReceiveQueue`), connection delivery-rate/MTU/ack stats, `Conn.ProbeNow`, and handshake resend (`Config.ResendHandshake`).
-
-Changes affecting callers setting no option or recovery limits to know:
-
-- `Conn.ProbeNow` requests up to two PING-only 1-RTT probes in PTO backoff with outstanding data and, after handshake confirmation, queues a 1-RTT ACK whenever the highest-numbered received application-data packet arrived within the last 1 s. If that highest-numbered packet is older than 1 s (for example, when the two ends return more than about 1 s apart and no higher-numbered packet arrived in that window), no ACK is queued. If that single ACK is lost, recovery still waits for the next PTO or hits the idle timeout (10 s by default).
-- Three upstream stream fixes apply to all callers: concurrent `AcceptStream` calls no longer miss a wake-up (#6457), and stream-limit errors no longer race on the limit (#6456). After a connection close or a peer reset, a stream whose data and FIN have all arrived still delivers the remaining bytes and `io.EOF` (#6535); incomplete streams still fail and `CancelRead` still stops reads at once.
-- Always-on runtime and HTTP/3 changes: the 42,000-packet congestion-window ceiling, an app-limited signal (ignored by the default sender), non-UDP value-address comparisons, timer-reset deduplication, buffer release for refused packets, full first HTTP/3 DATA packets with stream resets after cut-off responses, 128 KiB `io.ReaderFrom` copies, `EnableFullDuplex`, closing each HTTP/3 `Transport` request body exactly once on every path (including request end, failed `RoundTrip`, and failed header writes even when a response arrives), HTTP/3 header encoding, `100 Continue`, and `http.NoBody` fixes, HTTP/3 connection-pool cleanup, and loss-timer, packet-number decode, and client first-RTT handshake PTO backoff fixes (see the fork's `PATCHES.md`).
-
-### Tailscale
-
-[github.com/darthShadow/tailscale](https://github.com/darthShadow/tailscale) patches `v1.106.7` for per-peer relayed-data policy and accounting, authenticated DERP signaling streams, socket Don't Fragment (`SupportsDF`), IPv6 port (`Conn.LocalPort6`), and granted UDP receive buffer (`Conn.ReceiveBufferBytes`) reporting, CallMeMaybe endpoint capping, `DirectPathRecovery` (with `DirectPathProgress` and `DirectPathFunc`), Android local-network `EPERM` handling, and UDP GSO packet trains (`SendSegments`).
-
-Changes affecting callers setting no option include the DERP connect watchdog (a connect whose watchdog fired fails, over TCP too), single-heartbeat-timer enforcement per peer, the closed-bind receive lifetime fix, static-endpoint and home-region locking, QUIC handshake-retry mirror filtering, Android-only local-network `EPERM` handling, netcheck and local IPv6 endpoint port fixes, avoiding repeated batches after a rebind retry without UDP GSO, reading `AssumeNetworkUp` once, separate relay discovery queues, and `wsconn` wrong-type `CloseNow` and deadline fixes (see the fork's `PATCHES.md`).
+- **[github.com/darthShadow/quic-go](https://github.com/darthShadow/quic-go)** (on `v0.66.0`, [`PATCHES.md`](https://github.com/darthShadow/quic-go/blob/main/PATCHES.md)): adds opt-in adaptive BBRv3 congestion control with a quiche-based pacer, ACK decimation, PMTU black-hole recovery, non-UDP DF/GSO adapters, scaled stream gap limits, a blocking receive queue for dial-only engines, connection delivery-rate/MTU/ACK stats, immediate probing (`Conn.ProbeNow`), handshake resend on direct-path discovery, and several HTTP/3 and stream fixes.
+- **[github.com/darthShadow/tailscale](https://github.com/darthShadow/tailscale)** (on `v1.106.7`, [`PATCHES.md`](https://github.com/darthShadow/tailscale/blob/main/PATCHES.md)): adds per-peer relayed-data policy and accounting, authenticated WebSocket DERP signaling streams, socket Don't Fragment / IPv6 port / receive-buffer reporting, CallMeMaybe endpoint capping, `DirectPathRecovery` (including liveness extension from acknowledged QUIC data), Android local-network `EPERM` handling, and UDP GSO packet trains.
 
 ## Working on Shunpike
 
-Read [`CLAUDE.md`](CLAUDE.md) for contributor rules, [`coordination/SPEC.md`](coordination/SPEC.md) for the wire contract, [`examples/README.md`](examples/README.md) for runnable examples, and the `README.md` in each folder under [`formal/`](formal/) for what that model checks.
-
-### Checks
-
-Before a commit, run the checks CI runs on pushes and pull requests from the repository root with `GOTOOLCHAIN=local` and `GOWORK=off`:
-
-```sh
-go vet ./...
-go build ./...
-for goos in android ios; do
-  pkgs=$(CGO_ENABLED=0 GOOS=$goos GOARCH=arm64 go list -e -f '{{if ne .Name "main"}}{{.ImportPath}}{{end}}' ./...)
-  CGO_ENABLED=0 GOOS=$goos GOARCH=arm64 go build $pkgs
-done
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
-go test -race ./...
-go test -run '^$' -fuzz '^FuzzDecodeRegistration$' -fuzztime 10s ./coordination/protocol/
-go test -run '^$' -fuzz '^FuzzDecodeNetmap$' -fuzztime 10s ./coordination/protocol/
-go test -run '^$' -fuzz '^FuzzParseAndDecode$' -fuzztime 10s ./engine/speedtest/
-go test -count=1 -timeout 18m -run 'Explore|^TestEnvelopeSequences$' -skip '^TestExploreInlineController$' ./...
-go test -count=1 -timeout 18m -run Explore ./device/internal/warm/
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
-bash scripts/check-ci.sh
-bash scripts/check-names.sh
-go run scripts/checkapi.go
-(cd examples && go vet ./... && go test -race -count=1 ./...)
-bash scripts/verify-formal.sh
-go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
-swift build --product ShunpikeDevice
-swift test
-(cd device/androidtest && ./gradlew --no-daemon test)
-```
-
-`go test -race ./...` skips the six explorer test files that build only without `-race` (`//go:build !race`) and runs `TestEnvelopeSequences` at reduced depth, so the two `Explore` commands run those walks without the race detector. `scripts/check-ci.sh` verifies that both fork pins in `go.mod` are fork tags ([Versions and Tags](#versions-and-tags)), that `examples/go.mod` and [Using Shunpike](#using-shunpike) match them, third-party license coverage in `NOTICE`, that `examples` import no fork packages, and `go tool checklocks -test=false -inferred=false ./...`. `checklocks` checks only `+checklocks` annotations in product code built for the current target and build tags. It does not catch unlocked access to unmarked fields or packages, fields reached through a pointer or helper struct guarded by another struct's lock, code in test files (`-test=false`) or on `+checklocksignore` lines, files built only for other operating systems or build tags, state guarded by a channel, or lock-ordering mistakes. `scripts/check-names.sh` refuses product-specific names in tracked and unignored Go, Markdown, JSON, shell, Kotlin, Swift, XML, and `go.mod` files (excluding `NOTICE`, `.github/workflows/ci.yml`, and `scripts/testdata/names-bad.*`; other file types such as `.tla` and `.cfg` are not scanned). `scripts/checkapi.go` fails if any exported API leaks a fork type on the current target platform. `scripts/verify-formal.sh` (requiring Java 11 or newer) checks every TLA+ model under `formal/`: it verifies each model's `Fingerprint:` against its `Covered Code` files, runs TLC with step-coverage and witness checks for each configuration in `configs`, and runs the Go edge-replay and trace tests (`--model NAME` checks one model; `--model NAME --fingerprint` recomputes its fingerprint). `swift build --product ShunpikeDevice` and `swift test` run on macOS; `device/androidtest` requires JDK 21 or newer.
-
-CI runs all of these on every push and pull request (`apple-glue` on macOS, the rest on Linux, with `formal` split into parallel matrix jobs from `scripts/verify-formal.sh --list-jobs-json`, each with `-Xmx10g -XX:+UseParallelGC`). In [`.github/workflows/ci.yml`](.github/workflows/ci.yml), the `apple-glue` job also compiles the Swift package for iOS and tvOS unsigned (step "Compile for iOS and tvOS"). A weekly run (Mondays at 05:23 UTC), a pushed tag, or a manual run (`workflow_dispatch`) adds a `formal` job for every release search listed in `wide_configs` across `formal/*/model.conf` (60-minute job timeout). Start a release run in CI by hand from the GitHub Actions tab for the `CI` workflow or with `gh workflow run ci.yml --ref <branch>`, or run one model's release searches locally with `bash scripts/verify-formal.sh --model NAME --wide`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the repository layout, build requirements, and the full list of checks CI runs. Contributor design rules live in [`CLAUDE.md`](CLAUDE.md).
 
 ## License
 
-Shunpike is licensed under BSD-3-Clause. See `LICENSE`. `NOTICE` lists the licenses of third-party modules.
+Shunpike is licensed under BSD-3-Clause. See [`LICENSE`](LICENSE). Third-party module licenses are listed in [`NOTICE`](NOTICE).
